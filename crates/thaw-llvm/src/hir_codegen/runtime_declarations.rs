@@ -3359,6 +3359,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.context.ptr_type(AddressSpace::default()).into(),
                     self.context.f64_type().into(),
                     self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
                 ],
                 false,
             ),
@@ -3370,6 +3371,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 &[
                     self.context.ptr_type(AddressSpace::default()).into(),
                     self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
                 ],
                 false,
             ),
@@ -3381,6 +3383,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 &[
                     self.context.ptr_type(AddressSpace::default()).into(),
                     self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
                 ],
                 false,
             ),

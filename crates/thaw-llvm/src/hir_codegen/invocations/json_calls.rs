@@ -1306,10 +1306,16 @@ impl<'ctx> HirCompiler<'ctx> {
                 return Ok(self.context.i8_type().const_zero().into());
             }
             "__thaw_json_own_number" | "__thaw_json_field_length" | "__thaw_json_element_number" => {
-                let operands = args
+                let mut operands = args
                     .iter()
                     .map(|arg| self.compile_expr(arg).map(BasicMetadataValueEnum::from))
                     .collect::<Result<Vec<_>, _>>()?;
+                // the length of a literal key saves measuring it on every read; `u64::MAX` for a computed one
+                let length = match args.last() {
+                    Some(HirExpr::Lit(HirLit::Str(key))) => key.len() as u64,
+                    _ => u64::MAX,
+                };
+                operands.push(self.context.i64_type().const_int(length, false).into());
                 return self
                     .builder
                     .build_call(self.module.get_function(&name[2..]).unwrap(), &operands, "json_own_number")

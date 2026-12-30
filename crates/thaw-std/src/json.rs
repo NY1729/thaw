@@ -9662,10 +9662,26 @@ pub unsafe extern "C" fn thaw_json_index_get_mut(value: *mut Value, index: f64) 
 /// `value[key]` for a plain object's own numeric field, or the `length` of an array or string, without boxing
 /// it: NaN for everything else (absent, not a number, a wrapper or other receiver), and the caller takes the
 /// general path.
+/// A key passed with its byte length, or with `usize::MAX` for one to be measured.
+///
+/// # Safety
+/// `key` must be a live native string, of `length` bytes unless that is `usize::MAX`.
+unsafe fn key_bytes<'a>(key: *const c_char, length: usize) -> &'a [u8] {
+    if length == usize::MAX {
+        unsafe { CStr::from_ptr(key) }.to_bytes()
+    } else {
+        unsafe { std::slice::from_raw_parts(key.cast(), length) }
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) -> f64 {
-    // SAFETY: compiled code passes a NUL-terminated key.
-    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+pub extern "C" fn thaw_json_own_number(
+    value: *const Value,
+    key: *const c_char,
+    length: usize,
+) -> f64 {
+    // SAFETY: compiled code passes a native key, with its byte length when it is a literal.
+    let bytes = unsafe { key_bytes(key, length) };
     let value = match unsafe { value.as_ref() } {
         Some(value @ Value::Object(_)) => value,
         Some(Value::Array(items)) if bytes == b"length" => {
@@ -9706,6 +9722,7 @@ pub extern "C" fn thaw_json_element_number(
     value: *const Value,
     index: f64,
     key: *const c_char,
+    length: usize,
 ) -> f64 {
     let Some(Value::Array(items)) = (unsafe { value.as_ref() }) else {
         return f64::NAN;
@@ -9716,17 +9733,23 @@ pub extern "C" fn thaw_json_element_number(
     // `as` saturates, so an index past any array just misses
     shared_array_ref(items)
         .get(index as usize)
-        .map_or(f64::NAN, |element| thaw_json_own_number(element, key))
+        .map_or(f64::NAN, |element| {
+            thaw_json_own_number(element, key, length)
+        })
 }
 
 /// `value[key].length` when `value` is a plain object whose field is a stored string or array, else NaN.
 #[no_mangle]
-pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char) -> f64 {
+pub extern "C" fn thaw_json_field_length(
+    value: *const Value,
+    key: *const c_char,
+    length: usize,
+) -> f64 {
     let Some(value @ Value::Object(_)) = (unsafe { value.as_ref() }) else {
         return f64::NAN;
     };
-    // SAFETY: compiled code passes a NUL-terminated key.
-    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    // SAFETY: compiled code passes a native key, with its byte length when it is a literal.
+    let bytes = unsafe { key_bytes(key, length) };
     if matches!(bytes, b"length" | b"size")
         || is_branded_wrapper(value)
         || error_ref(value).is_some()
@@ -20814,7 +20837,7 @@ mod own_number_tests {
         let object = leak(serde_json_object_for_test());
         let read = |key: &str| {
             let key = std::ffi::CString::new(key).unwrap();
-            thaw_json_own_number(object, key.as_ptr())
+            thaw_json_own_number(object, key.as_ptr(), key.as_bytes().len())
         };
         assert_eq!(read("a"), 2.0);
         assert!(read("text").is_nan() && read("missing").is_nan() && read("length").is_nan());
