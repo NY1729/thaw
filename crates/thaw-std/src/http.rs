@@ -827,6 +827,11 @@ struct ServerResponse {
     /// `response.setTimeout(ms[, callback])`.
     set_timeout: *const NativeClosure,
     set_timeout_with_callback: *const NativeClosure,
+    /// `response.on("error", cb)` whose listener takes the Json error (typed and `any` receivers).
+    on_error: *const NativeClosure,
+    on_error_json: *const NativeClosure,
+    /// `response._send("")`: commits the head, like `flushHeaders`.
+    send: *const NativeClosure,
 }
 
 #[derive(Clone)]
@@ -1012,6 +1017,10 @@ struct RequestContext {
     res_write_head_dynamic: NativeClosure,
     res_flush_headers: NativeClosure,
     res_on: NativeClosure,
+    res_send: NativeClosure,
+    /// `on` again, for `__thaw_onError`: a dynamic value wraps one closure with one signature, and the
+    /// listener types of the two differ.
+    res_on_error: NativeClosure,
     res_once: NativeClosure,
     res_off: NativeClosure,
     res_destroy: NativeClosure,
@@ -1129,6 +1138,9 @@ impl RequestContext {
                 writable_corked: 0.0,
                 set_timeout: std::ptr::null(),
                 set_timeout_with_callback: std::ptr::null(),
+                on_error: std::ptr::null(),
+                on_error_json: std::ptr::null(),
+                send: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -1274,6 +1286,8 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             res_on: NativeClosure::new(response_on as *const c_void, std::ptr::null_mut()),
+            res_send: NativeClosure::new(response_send as *const c_void, std::ptr::null_mut()),
+            res_on_error: NativeClosure::new(response_on as *const c_void, std::ptr::null_mut()),
             res_once: NativeClosure::new(response_once as *const c_void, std::ptr::null_mut()),
             res_off: NativeClosure::new(response_off as *const c_void, std::ptr::null_mut()),
             res_destroy: NativeClosure::new(
@@ -1423,6 +1437,8 @@ impl RequestContext {
             &mut context.res_write_head_dynamic,
             &mut context.res_flush_headers,
             &mut context.res_on,
+            &mut context.res_send,
+            &mut context.res_on_error,
             &mut context.res_once,
             &mut context.res_off,
             &mut context.res_destroy,
@@ -1438,6 +1454,9 @@ impl RequestContext {
         context.response.write_head_dynamic = &context.res_write_head_dynamic;
         context.response.flush_headers = &context.res_flush_headers;
         context.response.on = &context.res_on;
+        context.response.on_error = &context.res_on_error;
+        context.response.on_error_json = &context.res_on_error;
+        context.response.send = &context.res_send;
         context.response.once = &context.res_once;
         context.response.off = &context.res_off;
         context.response.destroy = &context.res_destroy;
@@ -2329,7 +2348,9 @@ fn queue_response_event(context: &mut RequestContext, event: ResponseEvent) {
         if entry.event != event {
             return true;
         }
-        due.push(entry.listener.clone());
+        let mut listener = entry.listener.clone();
+        listener.json_arg |= event == ResponseEvent::Error;
+        due.push(listener);
         !entry.once
     });
     if event == ResponseEvent::Close {
@@ -2511,6 +2532,10 @@ fn add_response_listener(
         ResponseEvent::Close => {
             context.response.writable_ended != 0 && context.response_listeners.is_empty()
         }
+        // `end()` queued `finish` but it has not been delivered yet (`closed` flips right after it).
+        ResponseEvent::Finish => {
+            context.response.writable_ended != 0 && context.response.closed == 0
+        }
         _ => false,
     };
     let listener = RequestListener::new(callback as usize);
@@ -2524,6 +2549,17 @@ fn add_response_listener(
         });
     }
     true
+}
+
+/// `response._send(data)`: Node's internal "head first, then these bytes unframed". Only the empty form, which
+/// commits the head, is supported; other data returns false.
+// ponytail: raw unframed writes need a path around the chunk framer; add it when a caller needs one.
+unsafe extern "C" fn response_send(environment: *const c_void, chunk: *const c_char) -> bool {
+    let empty = string_from_ptr(chunk).is_empty();
+    if empty {
+        response_flush_headers(environment);
+    }
+    empty
 }
 
 unsafe extern "C" fn response_on(
@@ -2829,6 +2865,25 @@ unsafe fn write_head_checked(
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
         crate::coded_error::headers_sent("write");
+        return false;
+    }
+    // Node: `statusCode | 0` must be a three digit code.
+    let code = if status.is_finite() {
+        status.trunc()
+    } else {
+        0.0
+    };
+    if !(100.0..=999.0).contains(&code) {
+        let shown = match status {
+            s if s.is_nan() => "NaN".to_string(),
+            s if s.is_infinite() => format!("{}Infinity", if s < 0.0 { "-" } else { "" }),
+            s => s.to_string(),
+        };
+        crate::coded_error::throw_coded_error(
+            "RangeError",
+            "ERR_HTTP_INVALID_STATUS_CODE",
+            &format!("Invalid status code: {shown}"),
+        );
         return false;
     }
     if let Some(shown) = crate::http_glue::odd_header_array(headers).filter(|_| strict) {
@@ -3154,6 +3209,8 @@ unsafe extern "C" fn response_end_with_callback(
                         frame,
                     ))
                 });
+                // Node emits `error` as well, after the callback.
+                queue_write_after_end(context);
             } else {
                 type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
                 let code = *(callback as *const *const c_void);
@@ -6416,6 +6473,7 @@ struct Server {
     on_connection: *const NativeClosure,
     /// `on('clientError', (error, socket) => ...)`: the same `server_on`, typed with both parameters.
     on_client_error: *const NativeClosure,
+    remove_all_listeners: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -6981,6 +7039,41 @@ unsafe extern "C" fn server_remove_listener(
     server_record(state)
 }
 
+/// `server.removeAllListeners(event)`. The `createServer(listener)` argument stays, as it does for `listenerCount`.
+unsafe extern "C" fn server_remove_all_listeners(
+    environment: *const c_void,
+    event: *const c_char,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let owner = closure.context as usize;
+    let event = string_from_ptr(event);
+    match event.as_str() {
+        "listening" => state.listening_listeners.lock().unwrap().clear(),
+        "close" => state.close_listeners.lock().unwrap().clear(),
+        "timeout" => state.timeout_listeners.lock().unwrap().clear(),
+        "error" => state.error_listeners.lock().unwrap().clear(),
+        "request" => REQUEST_LISTENERS
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.0 != owner),
+        "checkContinue" | "checkExpectation" => EXPECT_LISTENERS
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.0 != owner || entry.1 != (event == "checkContinue")),
+        "upgrade" | "connect" => UPGRADE_LISTENERS
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.0 != owner || entry.1 != (event == "connect")),
+        _ => {}
+    }
+    SERVER_EVENTS
+        .lock()
+        .unwrap()
+        .retain(|entry| entry.0 != owner || entry.1 != event);
+    server_record(state)
+}
+
 /// `server.listenerCount(event)`.
 unsafe extern "C" fn server_listener_count(
     environment: *const c_void,
@@ -7136,6 +7229,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let listen_path_with_callback = extra(server_listen_path_with_callback as *const c_void);
     let on_connection = extra(server_on as *const c_void);
     let on_client_error = extra(server_on as *const c_void);
+    let remove_all_listeners = extra(server_remove_all_listeners as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -7176,6 +7270,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         listen_path_with_callback,
         on_connection,
         on_client_error,
+        remove_all_listeners,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     // The server record is never freed (it lives as long as the program), but its address must count as an owner.
@@ -7214,6 +7309,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         listen_path_with_callback as *mut NativeClosure,
         on_connection as *mut NativeClosure,
         on_client_error as *mut NativeClosure,
+        remove_all_listeners as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }

@@ -1,0 +1,6 @@
+{
+  "name": "a native http server commits its head on _send and drops listeners with removeAllListeners",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import http from 'node:http';\nfunction main() {\n  const server = http.createServer((req, res) => {\n    res.sendDate = false;\n    res.writeHead(200, { 'Content-Type': 'text/plain' });\n    res._send('');\n    res.end('hello');\n  });\n  server.on('custom', () => console.log('never'));\n  server.removeAllListeners('custom');\n  console.log(server.listenerCount('custom'));\n  server.listen(0, () => {\n    http.get({ port: server.address().port }, (res) => {\n      console.log(res.statusCode, res.headers['content-type']);\n      res.on('data', (chunk) => console.log('got', String(chunk)));\n      res.on('end', () => server.close());\n    });\n  });\n}\nmain();\n"
+}

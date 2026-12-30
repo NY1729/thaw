@@ -1138,7 +1138,7 @@ impl<'a> FnLowerer<'a> {
                     && call.args.len() <= 1
                     && matches!(self.peek_type_without_lowering(&member.obj), Some(HirType::Object(fields))
                         if fields.iter().any(|(name, _)| name == "__thaw_onError")
-                            && !fields.iter().any(|(name, _)| name == "setEncoding"))
+                            && !fields.iter().any(|(name, _)| name == "setEncoding" || name == "__thaw_writeHead"))
                 {
                     return self.lower_expr(&member.obj);
                 }
@@ -1425,6 +1425,13 @@ impl<'a> FnLowerer<'a> {
                             // `res.write(x)` / `res.end(x)` with an `any` chunk: a byte view goes out byte for byte (a string
                             // conversion would corrupt it), and `write` rejects anything else as Node does.
                             ("write" | "end", 1, Some(HirType::Json | HirType::JsValue)) if !first_is_bytes => {
+                                any_chunk_dispatch(call, method_name)
+                            }
+                            // A chunk that can never be text or bytes takes the same runtime check, so it throws like
+                            // Node instead of being written as its string form. (`number[]` is a byte chunk here.)
+                            ("write" | "end", 1, Some(ref chunk @ (HirType::Array(_) | HirType::Tuple(_) | HirType::Bool | HirType::F64)))
+                                if !first_is_bytes && !matches!(chunk, HirType::Array(element) if **element == HirType::F64) =>
+                            {
                                 any_chunk_dispatch(call, method_name)
                             }
                             ("end", 1, _) if first_is_bytes => Some(rename("__thaw_endBytes")),
@@ -8507,7 +8514,7 @@ fn any_chunk_dispatch(call: &CallExpr, method_name: &str) -> Option<CallExpr> {
     let snippet = if method_name == "write" {
         "const __thaw_chunk = (c: any) => { if (c === null) { const e: any = new TypeError('May not write null values to stream'); e.code = 'ERR_STREAM_NULL_VALUES'; throw e; } if (typeof c !== 'string' && (typeof c !== 'object' || typeof c.byteLength !== 'number')) { const r: any = c === undefined ? 'undefined' : typeof c === 'object' ? 'an instance of ' + (c.constructor ? c.constructor.name : 'Object') : typeof c === 'function' ? 'function ' + c.name : 'type ' + typeof c + ' (' + String(c) + ')'; const e: any = new TypeError('The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + r); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; } return typeof c === 'string' ? __thaw_r.write(String(c)) : __thaw_r.__thaw_writeBytes(c); };"
     } else {
-        "const __thaw_chunk = (c: any) => c !== null && typeof c === 'object' && typeof c.byteLength === 'number' ? __thaw_r.__thaw_endBytes(c) : __thaw_r.end(String(c ?? ''));"
+        "const __thaw_chunk = (c: any) => { if (c !== null && c !== undefined && typeof c !== 'string' && (typeof c !== 'object' || typeof c.byteLength !== 'number')) { const e: any = new TypeError('The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView.'); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; } return c !== null && typeof c === 'object' ? __thaw_r.__thaw_endBytes(c) : __thaw_r.end(String(c ?? '')); };"
     };
     let module = thaw_parser::parse_typescript(snippet).ok()?;
     let Some(ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration)))) = module.body.first() else { return None };

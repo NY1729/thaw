@@ -1,0 +1,6 @@
+{
+  "name": "a dynamic native response keeps separate signatures for its error and finish listeners",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import http from 'node:http';\nfunction attach(res, done) {\n  res.on('error', (error) => console.log('error', error.code));\n  res.on('finish', () => { console.log('finish'); done(); });\n}\nfunction main() {\n  const server = http.createServer((req, res) => {\n    attach(res, () => server.close());\n    res.end('x');\n    res.end('y');\n  });\n  server.listen(0, () => {\n    http.get({ port: server.address().port }, (res) => res.resume());\n  });\n}\nmain();\n"
+}
