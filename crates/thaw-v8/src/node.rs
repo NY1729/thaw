@@ -54,7 +54,83 @@ fn fail(scope: Scope, message: &str) {
     scope.throw_exception(error);
 }
 
+/// The members of `process` that only the running program knows (the preludes ran when thaw was built).
+fn process(scope: Scope) {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "process").unwrap();
+    let Some(process) = global
+        .get(scope, key.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let string = |scope: Scope, text: &str| -> v8::Global<v8::Value> {
+        let text: v8::Local<v8::Value> = v8::String::new(scope, text).unwrap().into();
+        v8::Global::new(scope, text)
+    };
+    let set =
+        |scope: Scope, object: v8::Local<v8::Object>, name: &str, value: v8::Local<v8::Value>| {
+            let name = v8::String::new(scope, name).unwrap();
+            object.set(scope, name.into(), value);
+        };
+    let env = v8::Object::new(scope);
+    for (name, value) in std::env::vars_os() {
+        let value = string(scope, &value.to_string_lossy());
+        let value = v8::Local::new(scope, value);
+        set(scope, env, &name.to_string_lossy(), value);
+    }
+    set(scope, process, "env", env.into());
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // Node's `[node, script, ...args]`: the executable stands for the script too
+    let argv: Vec<v8::Local<v8::Value>> = [exe.clone(), exe.clone()]
+        .into_iter()
+        .chain(
+            std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        )
+        .map(|a| v8::String::new(scope, &a).unwrap().into())
+        .collect();
+    let argv = v8::Array::new_with_elements(scope, &argv);
+    set(scope, process, "argv", argv.into());
+    let exe = v8::String::new(scope, &exe).unwrap();
+    set(scope, process, "execPath", exe.into());
+    for (name, id) in [
+        ("pid", std::process::id()),
+        ("ppid", std::os::unix::process::parent_id()),
+    ] {
+        let id = v8::Integer::new_from_unsigned(scope, id);
+        set(scope, process, name, id.into());
+    }
+    crate::host::natives!(scope, process,
+        "cwd" => |s, a, r| {
+            let dir = std::env::current_dir().map_or_else(|_| "/".into(), |d| d.display().to_string());
+            ret(s, &mut r, &dir);
+        }
+        "chdir" => |s, a, r| {
+            let to = text(s, &a, 0);
+            if let Err(e) = std::env::set_current_dir(&to) {
+                let from = std::env::current_dir().map_or_else(|_| "/".into(), |d| d.display().to_string());
+                let code = fs::fs_code(&e);
+                let message = v8::String::new(s, &format!("{code}: {e}, chdir '{from}' -> '{to}'")).unwrap();
+                let error = v8::Exception::error(s, message);
+                if let Ok(object) = v8::Local::<v8::Object>::try_from(error) {
+                    for (name, value) in [("code", &code[..]), ("syscall", "chdir"), ("path", &from[..]), ("dest", &to[..])] {
+                        let name = v8::String::new(s, name).unwrap();
+                        let value = v8::String::new(s, value).unwrap();
+                        object.set(s, name.into(), value.into());
+                    }
+                }
+                s.throw_exception(error);
+            }
+        }
+    );
+}
+
 pub(crate) fn install(scope: Scope) {
+    process(scope);
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
         "__thaw_fs" => |s, a, r| {
@@ -154,6 +230,7 @@ mod tests {
              if (JSON.parse(__thaw_fs('read', '/dev/null', '', true)).bin !== true || __thaw_fs_take().byteLength) throw new Error('read');
              const h = __thaw_zlib_stream_create('compress', 'gzip');
              const z = __thaw_zlib_stream_write(h, new Uint8Array([104, 105]), true);
+             if (!(process.pid > 0) || process.cwd() === '/' || !process.env.PATH) throw new Error('process');
              if (new Uint8Array(__thaw_zlib_hex('decompress', 'gzip', new Uint8Array(z))).join() !== '104,105') throw new Error('zlib');",
         )
         .unwrap();

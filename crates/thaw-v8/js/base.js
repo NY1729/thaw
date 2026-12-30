@@ -57,7 +57,7 @@ globalThis.process = {
   versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
   config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
   exitCode: undefined, _exiting: false, nextTick,
-  emitWarning() {}, cwd: () => '/',
+  emitWarning() {},
   stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
 };
 // `process` events; only `exit` is emitted by the host.
@@ -105,6 +105,7 @@ globalThis.process = {
 }
 }
 // internals thaw-js's preludes reach for
+globalThis.__thaw_report_uncaught = (error) => { if (!process.emit('uncaughtException', error, 'uncaughtException')) throw error; };
 globalThis.__thaw_set_timeout_ref = (f, delay, refed) => { const t = setTimeout(f, delay); if (!refed) t.unref(); return t; };
 globalThis.__thaw_set_timer_ref = (t, refed) => { if (t) { if (refed) t.ref(); else t.unref(); } };
 globalThis.__thaw_ta_nsub = function (start, end) {
