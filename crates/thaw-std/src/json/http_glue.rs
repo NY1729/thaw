@@ -45,7 +45,7 @@ pub(crate) fn undefined_json() -> *mut Value {
 pub(crate) fn shared_undefined_json() -> *mut Value {
     // A plain heap box owned by this cache for the thread's lifetime: `leak` hands out arena-owned boxes once resets
     // run, which a reset would free under the cached pointer.
-    thread_local!(static UNDEFINED: *mut Value = Box::into_raw(Box::new(napi_undefined_value())));
+    thread_local!(static UNDEFINED: *mut Value = std::rc::Rc::into_raw(std::rc::Rc::new(napi_undefined_value())).cast_mut());
     UNDEFINED.with(|pointer| *pointer)
 }
 

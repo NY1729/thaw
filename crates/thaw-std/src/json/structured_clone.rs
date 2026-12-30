@@ -756,7 +756,7 @@ mod tests {
     }
 
     fn destroy(value: Value) {
-        unsafe { thaw_json_destroy(Box::into_raw(Box::new(value))) };
+        unsafe { thaw_json_destroy(std::rc::Rc::into_raw(std::rc::Rc::new(value)).cast_mut()) };
     }
 
     #[test]

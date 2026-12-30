@@ -2787,7 +2787,7 @@ thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its
     // address while a Host release callback reenters this thread.
     static NEXT_ARENA_OWNED_JSON_ROOT: Cell<u64> = const { Cell::new(0) };
-    static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64)>> = RefCell::new(PtrMap::default());
+    static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64, u32)>> = RefCell::new(PtrMap::default());
     // Boxes not yet in `ARENA_OWNED_JSON_ROOTS`: most are destroyed by generated code soon after they are made, and
     // registering one costs an arena token and two tables. They are registered when this list fills, before the
     // table is read, and before an arena reset.
@@ -2938,7 +2938,7 @@ fn register_waiting_json_roots() {
 }
 
 /// `ARENA_OWNED_JSON_ROOTS`, with every box in it.
-fn arena_owned_roots<R>(read: impl FnOnce(&RefCell<PtrMap<(usize, bool, u64)>>) -> R) -> R {
+fn arena_owned_roots<R>(read: impl FnOnce(&RefCell<PtrMap<(usize, bool, u64, u32)>>) -> R) -> R {
     register_waiting_json_roots();
     ARENA_OWNED_JSON_ROOTS.with(read)
 }
@@ -2947,8 +2947,18 @@ fn untrack_arena_owned_json_root(value: *mut Value) {
     if take_waiting_json_root(value) {
         return;
     }
-    let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow_mut().remove(&(value as usize)));
-    if removed.is_some() {
+    let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        match roots.get_mut(&(value as usize)) {
+            Some(entry) if entry.3 > 1 => {
+                entry.3 -= 1;
+                false
+            }
+            Some(_) => roots.remove(&(value as usize)).is_some(),
+            None => false,
+        }
+    });
+    if removed {
         thaw_arena::forget_references(value as usize);
     }
 }
@@ -2959,7 +2969,7 @@ fn untrack_arena_owned_json_root(value: *mut Value) {
 unsafe fn consume_owned_json_value(value: *mut Value) -> Value {
     untrack_typed_decode_child(value);
     untrack_arena_owned_json_root(value);
-    *unsafe { Box::from_raw(value) }
+    Rc::unwrap_or_clone(unsafe { Rc::from_raw(value) })
 }
 
 fn exception_json_root_is_pinned(value: *const Value) -> bool {
@@ -3006,7 +3016,7 @@ fn reset_arena_owned_json_roots(tracing: bool) {
         roots
             .borrow()
             .iter()
-            .filter_map(|(&value, &(token, was_traced, serial))| {
+            .filter_map(|(&value, &(token, was_traced, serial, _))| {
                 let reclaimed = !tracing || !was_traced || thaw_arena::was_reclaimed(token);
                 if !reclaimed {
                     return None;
@@ -3065,8 +3075,18 @@ fn register_json_root(value: *mut Value) -> *mut Value {
     if value.is_null() {
         return value;
     }
-    take_waiting_json_root(value);
-    if ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize))) {
+    let was_waiting = take_waiting_json_root(value);
+    let known = ARENA_OWNED_JSON_ROOTS.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        let entry = roots.get_mut(&(value as usize));
+        let known = entry.is_some();
+        // a second handle on the same cell (one that was still waiting): the reset has to end it too
+        if let Some(entry) = entry.filter(|_| was_waiting) {
+            entry.3 += 1;
+        }
+        known
+    });
+    if known {
         return value;
     }
     let traced = thaw_arena::is_tracing();
@@ -3093,7 +3113,7 @@ fn register_json_root(value: *mut Value) -> *mut Value {
     ARENA_OWNED_JSON_ROOTS.with(|roots| {
         roots
             .borrow_mut()
-            .insert(value as usize, (token as usize, traced, serial));
+            .insert(value as usize, (token as usize, traced, serial, 1));
     });
     if traced {
         thaw_arena::replace_reference(value as usize, 0, token as usize);
@@ -3557,7 +3577,13 @@ fn leak(value: Value) -> *mut Value {
     if thaw_arena::stats_enabled() && !JSON_STATS_REGISTERED.with(|r| r.replace(true)) {
         thaw_arena::register_stats_provider(json_box_stats);
     }
-    let raw = Box::into_raw(Box::new(value));
+    adopt(Rc::new(value))
+}
+
+/// A new handle on `cell`, to be ended by one `thaw_json_destroy` (or by an arena reset).
+#[track_caller]
+fn adopt(cell: Rc<Value>) -> *mut Value {
+    let raw = Rc::into_raw(cell).cast_mut();
     if thaw_arena::stats_enabled() {
         let site = std::panic::Location::caller();
         let mut sites = JSON_BOX_SITES.lock().unwrap_or_else(|e| e.into_inner());
@@ -4686,6 +4712,13 @@ impl DestroyNode {
         }
     }
 
+    fn for_each_slot(&self, visit: impl FnMut(&Slot)) {
+        match self {
+            Self::Array(items) => shared_array_ref(items).iter().for_each(visit),
+            Self::Object(fields) => shared_object_ref(fields).values().for_each(visit),
+        }
+    }
+
     fn take_values(&self) -> Vec<Slot> {
         match self {
             Self::Array(items) => std::mem::take(&mut *shared_array_ref_mut(items)),
@@ -4932,6 +4965,14 @@ fn sever_isolated_json_graph(
             (node.strong_count() != accounted).then_some(*identity)
         })
         .collect::<Vec<_>>();
+    // A handle on an element cell does not show in its container's count.
+    for node in nodes.values() {
+        node.for_each_slot(|slot| {
+            if Rc::strong_count(&slot.0) > 1 {
+                pending.extend(object_identity_key(slot));
+            }
+        });
+    }
     while let Some(identity) = pending.pop() {
         if !retained.insert(identity) {
             continue;
@@ -5066,7 +5107,13 @@ fn sort_destroy_child(
 
 /// Destroys an owned Json Box.
 fn release_json_box(value: *mut Value) {
-    let unique_root = match unsafe { &*value } {
+    // SAFETY: a handle owns one strong reference to its cell
+    let cell = unsafe { Rc::from_raw(value) };
+    // Another handle or a container element still holds the cell: nothing it refers to loses an owner.
+    if Rc::strong_count(&cell) > 1 {
+        return;
+    }
+    let unique_root = match &*cell {
         Value::Array(items) => Rc::strong_count(items) == 1,
         Value::Object(fields) => Rc::strong_count(fields) == 1,
         _ => false,
@@ -5074,11 +5121,10 @@ fn release_json_box(value: *mut Value) {
     // A table of prototype entries owns real Value clones, and a root with another owner may sit on a cycle through
     // itself: both keep the analysis-then-drop path.
     if !unique_root || PROTOTYPES.with(|table| !table.borrow().is_empty()) {
-        release_isolated_json_cycles(unsafe { &*value });
-        drop(unsafe { Box::from_raw(value) });
+        release_isolated_json_cycles(&cell);
         return;
     }
-    free_unique_json_tree(*unsafe { Box::from_raw(value) });
+    free_unique_json_tree(Rc::unwrap_or_clone(cell));
 }
 
 /// # Safety
@@ -9231,6 +9277,18 @@ pub extern "C" fn thaw_json_stringify_keys_string_space(
     stringify_with_keys(value, keys, presence, &indent)
 }
 
+/// A handle on a container element without copying it. An absent or null one gets its own cell: a later write
+/// through the handle (`thaw_json_get_mut`) replaces it in place.
+#[track_caller]
+fn share_element(slot: &Slot) -> *mut Value {
+    if matches!(**slot, Value::Null | Value::Host(_)) || is_napi_undefined(slot) {
+        leak((**slot).clone())
+    } else {
+        JSON_BOXES_CREATED.with(|c| c.set(c.get() + 1));
+        adopt(slot.0.clone())
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
@@ -9253,7 +9311,7 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             && !is_branded_wrapper(value)
         {
             if let Some(found) = shared_object_ref(fields).get(key) {
-                return track_typed_decode_child(leak((**found).clone()));
+                return track_typed_decode_child(share_element(found));
             }
         }
     }
@@ -9534,12 +9592,14 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
     }
     let valid_index =
         index.is_finite() && index >= 0.0 && index <= (u32::MAX - 1) as f64 && index.fract() == 0.0;
-    let result = match value {
-        Value::Array(items) if valid_index && array_has_index(items, index as usize) => {
-            shared_array_ref(items)
-                .get(index as usize)
-                .map(|slot| (**slot).clone())
+    if let Value::Array(items) = value {
+        if valid_index && array_has_index(items, index as usize) {
+            if let Some(found) = shared_array_ref(items).get(index as usize) {
+                return track_typed_decode_child(share_element(found));
+            }
         }
+    }
+    let result = match value {
         // A Buffer-shaped object (`{"type":"Buffer","data":[...]}`)
         // indexed numerically -- see `json_array_or_buffer_data`'s own
         // doc comment. Only wins when the object is genuinely
@@ -12211,7 +12271,7 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 1)
                 .into_iter()
-                .map(|key| Box::into_raw(Box::new(key)).cast())
+                .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
                 .collect(),
         );
     }
@@ -12237,7 +12297,7 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
     };
     alloc_pointer_array(
         keys.into_iter()
-            .map(|key| Box::into_raw(Box::new(key)).cast())
+            .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
             .collect(),
     )
 }
@@ -12276,7 +12336,7 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             symbols
                 .into_iter()
-                .map(|key| Box::into_raw(Box::new(key)).cast())
+                .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
                 .collect(),
         );
     }
@@ -12291,7 +12351,7 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         symbols
             .into_iter()
-            .map(|key| Box::into_raw(Box::new(Value::Wtf8(key))).cast())
+            .map(|key| Rc::into_raw(Rc::new(Value::Wtf8(key))).cast_mut().cast())
             .collect(),
     )
 }
@@ -12305,7 +12365,7 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 3)
                 .into_iter()
-                .map(|value| Box::into_raw(Box::new(value.into_value())).cast())
+                .map(|value| Rc::into_raw(Rc::new(value.into_value())).cast_mut().cast())
                 .collect(),
         );
     }
@@ -12318,7 +12378,7 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         values
             .into_iter()
-            .map(|value: Value| Box::into_raw(Box::new(value)).cast())
+            .map(|value: Value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
             .collect(),
     )
 }
@@ -12415,7 +12475,7 @@ pub unsafe extern "C" fn thaw_json_entries(value: *const Value) -> *mut u8 {
             .map(|(key, value)| {
                 wrap_array_handle(alloc_pointer_array(vec![
                     thaw_arena::owned_string(key).cast(),
-                    Box::into_raw(Box::new(value)).cast(),
+                    Rc::into_raw(Rc::new(value)).cast_mut().cast(),
                 ]))
             })
             .collect(),
@@ -13966,7 +14026,7 @@ pub extern "C" fn thaw_json_map_or_set_keys(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_keys(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
             .collect(),
     )
 }
@@ -13976,7 +14036,7 @@ pub extern "C" fn thaw_json_map_or_set_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_values(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
             .collect(),
     )
 }
@@ -13986,7 +14046,7 @@ pub extern "C" fn thaw_json_map_or_set_entries_view(value: *const Value) -> *mut
     alloc_pointer_array(
         map_or_set_entries_view(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
             .collect(),
     )
 }
@@ -16465,13 +16525,13 @@ mod tests {
             // This Box is deliberately outside the runtime's tracked-root map.
             // The checked pin operation must reject it without treating its
             // address as ownership authority or scheduling any retirement.
-            let untracked = Box::into_raw(Box::new(Value::Null));
+            let untracked = Rc::into_raw(Rc::new(Value::Null)).cast_mut();
             assert_eq!(thaw_json_root_pin(untracked), 0);
             assert!(!arena_owned_roots(|roots| roots
                 .borrow()
                 .contains_key(&(untracked as usize))));
             unsafe {
-                drop(Box::from_raw(untracked));
+                drop(Rc::from_raw(untracked));
             }
             thaw_arena::thaw_arena_reset();
         })
@@ -19420,6 +19480,25 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_on_an_element_survives_the_release_of_a_cyclic_owner() {
+        let root = leak(Value::shared_object(Fields::new()));
+        let child = parse(r#"{"n":1}"#);
+        unsafe {
+            thaw_json_object_set_json(child, c"back".as_ptr(), root);
+            thaw_json_object_set_json(root, c"child".as_ptr(), child);
+            thaw_json_destroy(child);
+        }
+        let held = thaw_json_get(root, c"child".as_ptr());
+        unsafe { thaw_json_destroy(root) };
+        let n = thaw_json_get(held, c"n".as_ptr());
+        assert_eq!(thaw_json_as_number(n), 1.0);
+        unsafe {
+            thaw_json_destroy(n);
+            thaw_json_destroy(held);
+        }
+    }
+
+    #[test]
     fn typed_decode_scope_tracks_dynamic_retains_merges_and_excludes_reentry() {
         std::thread::spawn(|| {
             HOST_RELEASES.with(|count| count.set(0));
@@ -19462,17 +19541,16 @@ mod tests {
             let Value::Array(items) = (unsafe { &*nested }) else {
                 unreachable!()
             };
-            let Value::Object(fields) = &*shared_array_ref(items)[0] else {
-                unreachable!()
-            };
-            let before = Rc::strong_count(fields);
+            // the child handle shares the element's cell
+            let cell = &shared_array_ref(items)[0].0;
+            let before = Rc::strong_count(cell);
             thaw_json_typed_decode_scope_begin();
             thaw_json_typed_decode_scope_begin();
             let _child = thaw_json_index(nested, 0.0, std::ptr::null());
-            assert_eq!(Rc::strong_count(fields), before + 1);
+            assert_eq!(Rc::strong_count(cell), before + 1);
             thaw_json_typed_decode_scope_end(2);
             thaw_json_typed_decode_scope_end(1);
-            assert_eq!(Rc::strong_count(fields), before);
+            assert_eq!(Rc::strong_count(cell), before);
 
             let source = parse(r#"{"x":{"ok":1}}"#);
             REENTRANT_SOURCE.with(|slot| slot.set(source));
@@ -20404,7 +20482,7 @@ mod fused_destroy_tests {
 
     fn destroy_old(value: *mut Value) {
         release_isolated_json_cycles(unsafe { &*value });
-        drop(unsafe { Box::from_raw(value) });
+        drop(unsafe { Rc::from_raw(value) });
     }
 
     #[test]
@@ -20874,8 +20952,8 @@ mod lazy_walk_tests {
     fn prototype_entries_keep_the_walk_false() {
         let object = container(false, false);
         let prototype = container(false, false);
-        let handle = Box::into_raw(Box::new(object.clone()));
-        let proto = Box::into_raw(Box::new(prototype));
+        let handle = Rc::into_raw(Rc::new(object.clone())).cast_mut();
+        let proto = Rc::into_raw(Rc::new(prototype)).cast_mut();
         unsafe { thaw_json_set_prototype(handle, proto) };
         assert!(!is_unshared_tree(&object));
         assert!(!is_unshared_tree_reference(&object));
