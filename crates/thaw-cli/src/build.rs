@@ -1468,7 +1468,8 @@ fn build_with_native_mode_routed(
     // V8 builds have none of thaw-js's optional groups (TLS, brotli, ...) yet; a program that only carries the
     // code, as most servers do, still runs, and one that calls it fails there.
     if v8 && compiler.uses_thaw_js() {
-        let missing: Vec<&str> = runtime_features.iter().copied().filter(|f| *f != "intl").collect();
+        // thaw-v8 always has zlib
+        let missing: Vec<&str> = runtime_features.iter().copied().filter(|f| *f != "intl" && !["zlib", "brotli"].contains(f)).collect();
         if !missing.is_empty() {
             eprintln!("thaw: --engine=v8: not available yet, calls into them will fail: {}", missing.join(", "));
         }

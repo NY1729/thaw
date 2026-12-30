@@ -1,6 +1,7 @@
 //! `node:zlib` host: `__thaw_zlib_hex` (one-shot), `__thaw_zlib_stream_*` (web CompressionStream) and the
 //! `__thaw_zlib_async_*` job table the registry shim polls. Same wire protocol as the retired-engine host
-//! (the retired engine's compression.rs); pure-Rust flate2 (zlib-rs) + brotli.
+//! (the retired engine's compression.rs); pure-Rust flate2 (zlib-rs) + brotli. No engine types: thaw-v8 includes it
+//! too; thaw-js's natives are in `zlib_natives.rs`.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -8,20 +9,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
 
+use serde_json::Value as Json;
+
 use crate::net::{Table, With};
 
-use crate::host::Native;
-use crate::json::parse_native;
-use crate::*;
-
 #[cfg(feature = "zstd")]
+#[path = "zlib/zstd.rs"] // thaw-v8 includes this file by path, where rustfmt would look beside it
 mod zstd;
+
+// thaw-js's side of the natives; thaw-v8 includes this file and has its own
+#[cfg(feature = "zlib")]
+#[path = "zlib_natives.rs"]
+mod natives;
+#[cfg(feature = "zlib")]
+pub(crate) use natives::install;
 
 pub(crate) use crate::hexcodec::{hex_decode, hex_encode};
 
 /// Options accepted by the zlib built-in (`level`, `dictionary`, `maxOutputLength`), decoded from the JSON the JS side passes.
 #[derive(Default, Clone)]
-struct ZlibOptions {
+pub(crate) struct ZlibOptions {
     level: Option<u32>,
     dictionary: Vec<u8>,
     max_output: Option<usize>,
@@ -37,33 +44,25 @@ struct ZlibOptions {
 }
 
 impl ZlibOptions {
-    fn parse(json: &str) -> Self {
-        let Ok(Native::Object(map)) = parse_native(json) else {
+    pub(crate) fn parse(json: &str) -> Self {
+        let Ok(Json::Object(map)) = serde_json::from_str(json) else {
             return Self::default();
         };
-        let get = |k: &str| map.iter().find(|(key, _)| key == k).map(|(_, v)| v);
-        let num = |k: &str| match get(k) {
-            Some(Native::Number(n)) if *n >= 0.0 => Some(*n),
-            _ => None,
-        };
+        let get = |k: &str| map.get(k);
+        let num = |k: &str| get(k).and_then(Json::as_f64).filter(|n| *n >= 0.0);
         Self {
             level: num("level").map(|n| n as u32),
             dictionary: match get("dictionary") {
-                Some(Native::Str(s)) => hex_decode(s),
+                Some(Json::String(s)) => hex_decode(s),
                 _ => Vec::new(),
             },
             max_output: num("maxOutputLength").map(|n| n as usize),
             #[cfg(feature = "zstd")]
             params: match get("params") {
-                Some(Native::Array(pairs)) => pairs
+                Some(Json::Array(pairs)) => pairs
                     .iter()
-                    .filter_map(|pair| match pair {
-                        Native::Array(kv) => match kv.as_slice() {
-                            [Native::Number(key), Native::Number(value)] => {
-                                Some((*key as u32, *value as i32))
-                            }
-                            _ => None,
-                        },
+                    .filter_map(|pair| match pair.as_array()?.as_slice() {
+                        [key, value] => Some((key.as_f64()? as u32, value.as_f64()? as i32)),
                         _ => None,
                     })
                     .collect(),
@@ -81,19 +80,21 @@ impl ZlibOptions {
     }
 }
 
-type ZlibJobResult = Result<Vec<u8>, String>;
+pub(crate) type ZlibJobResult = Result<Vec<u8>, String>;
 
 /// Pending jobs by handle, tagged with the realm that started them: only that realm's shim may collect the result.
 static JOBS: Table<HashMap<u32, (usize, Receiver<ZlibJobResult>)>> =
     Table::new(|| Mutex::new(HashMap::new()));
 /// Finished results not yet taken, tagged with the owning realm (see `active_for`).
-static DONE: Table<HashMap<u32, (usize, Vec<u8>)>> = Table::new(|| Mutex::new(HashMap::new()));
-static STREAMS: Table<HashMap<u32, WebZlibStream>> = Table::new(|| Mutex::new(HashMap::new()));
+pub(crate) static DONE: Table<HashMap<u32, (usize, Vec<u8>)>> =
+    Table::new(|| Mutex::new(HashMap::new()));
+pub(crate) static STREAMS: Table<HashMap<u32, WebZlibStream>> =
+    Table::new(|| Mutex::new(HashMap::new()));
 static NEXT_JOB: AtomicU32 = AtomicU32::new(1);
-static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
+pub(crate) static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
 
 /// Starts a one-shot (de)compression on its own thread; collected by `poll`.
-fn start(
+pub(crate) fn start(
     operation: String,
     format: String,
     input: Vec<u8>,
@@ -117,7 +118,7 @@ fn start(
 /// The finished jobs of realm `owner` as `[{handle, ok, message?}]` JSON. Other realms' jobs are left in place:
 /// a realm that polled them would move the result to DONE and its JS would drop it, leaving DONE (and so
 /// `active()`) stuck for every package.
-fn poll(owner: usize) -> String {
+pub(crate) fn poll(owner: usize) -> String {
     let mut finished = Vec::new();
     JOBS.with(|jobs| {
         jobs.borrow_mut().retain(|handle, (job_owner, receiver)| {
@@ -131,8 +132,7 @@ fn poll(owner: usize) -> String {
                     false
                 }
                 Ok(Err(message)) => {
-                    let mut q = String::new();
-                    crate::builtins::json_quote(&message, &mut q);
+                    let q = crate::q(&message);
                     finished.push(format!(
                         "{{\"handle\":{handle},\"ok\":false,\"message\":{q}}}"
                     ));
@@ -162,183 +162,15 @@ pub(crate) fn active_for(owner: usize) -> bool {
         || DONE.with(|d| d.borrow().values().any(|(o, _)| *o == owner))
 }
 
-/// A host input: a typed array (bytes, answered as an `ArrayBuffer`) or the legacy hex string (answered as hex).
-fn bytes_in(it: &mut Interp, v: &Value) -> (Vec<u8>, bool) {
-    match Interp::typed_of(v) {
-        Some(buf) => (buf.window(), true),
-        None => (hex_decode(&it.to_str(v)), false),
-    }
-}
-
-fn bytes_out(it: &Interp, bytes: Vec<u8>, binary: bool) -> Value {
-    if binary {
-        it.array_buffer_from_vec(bytes)
-    } else {
-        Value::str(&hex_encode(&bytes))
-    }
-}
-
-pub(crate) fn install(it: &mut Interp) {
-    let g = it.global.clone();
-    let f = it.native(|it, _, a| {
-        let (op, format) = (
-            it.to_str(&arg(a, 0)).to_string(),
-            it.to_str(&arg(a, 1)).to_string(),
-        );
-        let (input, binary) = bytes_in(it, &arg(a, 2));
-        let options = ZlibOptions::parse(&if matches!(arg(a, 3), Value::Undefined) {
-            String::new()
-        } else {
-            it.to_str(&arg(a, 3)).to_string()
-        });
-        let r = if op == "compress" {
-            compress_bytes_with(&format, &input, &options)
-        } else {
-            decompress_bytes_with(&format, &input, &options)
-        };
-        match r {
-            Ok(b) => Ok(bytes_out(it, b, binary)),
-            Err(e) => it.throw_error("Error", &e.to_string()),
-        }
-    });
-    g.declare("__thaw_zlib_hex", f, true);
-    let f = it.native(|it, _, a| {
-        let (op, format) = (
-            it.to_str(&arg(a, 0)).to_string(),
-            it.to_str(&arg(a, 1)).to_string(),
-        );
-        let options = ZlibOptions::parse(&if matches!(arg(a, 2), Value::Undefined) {
-            String::new()
-        } else {
-            it.to_str(&arg(a, 2)).to_string()
-        });
-        match WebZlibStream::new(&op, &format, &options) {
-            Ok(s) => {
-                let h = NEXT_STREAM.fetch_add(1, Ordering::Relaxed).max(1);
-                STREAMS.with(|m| m.borrow_mut().insert(h, s));
-                Ok(Value::Number(f64::from(h)))
-            }
-            Err(e) => it.throw_error("Error", &e.to_string()),
-        }
-    });
-    g.declare("__thaw_zlib_stream_create", f, true);
-    let f = it.native(|it, _, a| {
-        let h = it.num(&arg(a, 0)) as u32;
-        let (input, binary) = bytes_in(it, &arg(a, 1));
-        let finish = arg(a, 2).truthy();
-        let r = STREAMS.with(|m| {
-            let mut m = m.borrow_mut();
-            if finish {
-                m.remove(&h).map(|s| s.finish(&input))
-            } else {
-                m.get_mut(&h).map(|s| s.write_and_flush(&input))
-            }
-        });
-        match r {
-            None => it.throw_error("Error", "unknown stream handle"),
-            Some(Ok(b)) => Ok(bytes_out(it, b, binary)),
-            Some(Err(e)) => it.throw_error("Error", &e.to_string()),
-        }
-    });
-    g.declare("__thaw_zlib_stream_write", f, true);
-    let f = it.native(|it, _, a| {
-        let h = it.num(&arg(a, 0)) as u32;
-        Ok(Value::Bool(
-            STREAMS.with(|m| m.borrow_mut().remove(&h).is_some()),
-        ))
-    });
-    g.declare("__thaw_zlib_stream_drop", f, true);
-    let f = it.native(|it, _, a| {
-        let h = it.num(&arg(a, 0)) as u32;
-        Ok(Value::Bool(
-            STREAMS.with(|m| m.borrow().get(&h).is_some_and(|s| s.pending())),
-        ))
-    });
-    g.declare("__thaw_zlib_stream_pending", f, true);
-    let f = it.native(|it, _, a| {
-        let h = it.num(&arg(a, 0)) as u32;
-        let level = it.num(&arg(a, 1)) as i32;
-        let r = STREAMS.with(|m| m.borrow_mut().get_mut(&h).map(|s| s.set_level(level)));
-        match r {
-            None => it.throw_error("Error", "unknown stream handle"),
-            Some(Ok(applied)) => Ok(Value::Bool(applied)),
-            Some(Err(e)) => it.throw_error("Error", &e.to_string()),
-        }
-    });
-    g.declare("__thaw_zlib_stream_params", f, true);
-    #[cfg(feature = "zstd")]
-    {
-        let f = it.native(|it, _, a| {
-            let h = it.num(&arg(a, 0)) as u32;
-            let (input, binary) = bytes_in(it, &arg(a, 1));
-            let directive = it.num(&arg(a, 2)) as u32;
-            let r = STREAMS.with(|m| {
-                let mut m = m.borrow_mut();
-                if directive == 2 {
-                    m.remove(&h).map(|mut s| s.zstd_write(&input, directive))
-                } else {
-                    m.get_mut(&h).map(|s| s.zstd_write(&input, directive))
-                }
-            });
-            match r {
-                None => it.throw_error("Error", "unknown stream handle"),
-                Some(Ok(b)) => Ok(bytes_out(it, b, binary)),
-                Some(Err(e)) => it.throw_error("Error", &e.to_string()),
-            }
-        });
-        g.declare("__thaw_zlib_zstd_stream_write", f, true);
-    }
-    let f = it.native(|it, _, a| {
-        let (op, format) = (
-            it.to_str(&arg(a, 0)).to_string(),
-            it.to_str(&arg(a, 1)).to_string(),
-        );
-        let Some(buf) = Interp::typed_of(&arg(a, 2)) else {
-            return it.throw_error("TypeError", "zlib input must be a typed array");
-        };
-        let input = buf.window();
-        let options = ZlibOptions::parse(&it.to_str(&arg(a, 3)));
-        #[cfg(feature = "zstd")]
-        if format == "zstd" || format == "zstdStream" {
-            // invalid zstd options throw at call time, as Node does; the job would only report them later
-            if let Err(error) = zstd::check(&op, &options) {
-                return it.throw_error("Error", &error.to_string());
-            }
-        }
-        Ok(Value::Number(f64::from(start(
-            op,
-            format,
-            input,
-            options,
-            it.realm_id,
-        ))))
-    });
-    g.declare("__thaw_zlib_async_start", f, true);
-    let f = it.native(|it, _, _| Ok(Value::str(&poll(it.realm_id))));
-    g.declare("__thaw_zlib_async_poll", f, true);
-    let f = it.native(|it, _, a| {
-        let h = it.num(&arg(a, 0)) as u32;
-        let bytes = DONE
-            .with(|d| d.borrow_mut().remove(&h))
-            .map(|(_, bytes)| bytes)
-            .unwrap_or_default();
-        Ok(it.array_buffer_from_vec(bytes))
-    });
-    g.declare("__thaw_zlib_async_take", f, true);
-    let f = it.native(|_, _, _| Ok(Value::Bool(active())));
-    g.declare("__thaw_zlib_active", f, true);
-    #[cfg(feature = "zstd")]
-    {
-        let f = it.native(|_, _, _| Ok(Value::Bool(true)));
-        g.declare("__thaw_zlib_zstd_available", f, true);
-    }
-}
-
 fn zlib_error(code: &str, message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{code}:{message}"))
 }
 
-fn compress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> io::Result<Vec<u8>> {
+pub(crate) fn compress_bytes_with(
+    format: &str,
+    value: &[u8],
+    options: &ZlibOptions,
+) -> io::Result<Vec<u8>> {
     use flate2::write::{DeflateEncoder, ZlibEncoder};
     let compression = options.compression();
     match format {
@@ -398,7 +230,11 @@ fn too_large(limit: usize) -> io::Error {
     )
 }
 
-fn decompress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> io::Result<Vec<u8>> {
+pub(crate) fn decompress_bytes_with(
+    format: &str,
+    value: &[u8],
+    options: &ZlibOptions,
+) -> io::Result<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     let mut output = Vec::new();
     // Read one byte past the limit so an exact fit succeeds and an overrun is detected.
@@ -941,14 +777,14 @@ impl Decoder for Inflate {
     }
 }
 
-struct WebZlibStream {
+pub(crate) struct WebZlibStream {
     writer: WebZlibWriter,
 }
 
 impl WebZlibStream {
     /// `zlib.params`: switches a deflate stream to another compression level (the caller flushed first).
     /// Only the level is applied: `flate2` has no strategy setter. `false` for encoders that cannot change it.
-    fn set_level(&mut self, level: i32) -> io::Result<bool> {
+    pub(crate) fn set_level(&mut self, level: i32) -> io::Result<bool> {
         match &mut self.writer {
             WebZlibWriter::DeflateEncoder(deflate) => {
                 let level = if level < 0 {
@@ -966,11 +802,11 @@ impl WebZlibStream {
     }
 
     /// Whether the last write stopped at the per-call output cap with more decoded bytes waiting.
-    fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         matches!(&self.writer, WebZlibWriter::Decoder(d) if d.pending())
     }
 
-    fn new(operation: &str, format: &str, options: &ZlibOptions) -> io::Result<Self> {
+    pub(crate) fn new(operation: &str, format: &str, options: &ZlibOptions) -> io::Result<Self> {
         let compression = options.compression();
         let encoder_state = |zlib_header: bool| -> io::Result<flate2::Compress> {
             let mut compress = flate2::Compress::new(compression, zlib_header);
@@ -1023,7 +859,7 @@ impl WebZlibStream {
         Ok(Self { writer })
     }
 
-    fn write_and_flush(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn write_and_flush(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
         macro_rules! write {
             ($writer:expr) => {{
                 $writer.write_all(input)?;
@@ -1052,7 +888,7 @@ impl WebZlibStream {
 
     /// One zstd write with an explicit directive (0 continue, 1 flush, 2 end); 2 also retires the stream.
     #[cfg(feature = "zstd")]
-    fn zstd_write(&mut self, input: &[u8], directive_code: u32) -> io::Result<Vec<u8>> {
+    pub(crate) fn zstd_write(&mut self, input: &[u8], directive_code: u32) -> io::Result<Vec<u8>> {
         let directive = zstd::directive(directive_code)?;
         match &mut self.writer {
             WebZlibWriter::ZstdEncoder(writer) => writer.write(input, directive),
@@ -1071,7 +907,7 @@ impl WebZlibStream {
         }
     }
 
-    fn finish(self, input: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn finish(self, input: &[u8]) -> io::Result<Vec<u8>> {
         macro_rules! finish {
             ($mut_writer:expr) => {{
                 let mut writer = $mut_writer;

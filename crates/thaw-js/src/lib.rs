@@ -75,6 +75,7 @@ mod lazy_body;
 use lazy_body::{
     lazy_bodies_on, lazy_body_in, lazy_stmts, lazy_verify_on, parse_lazy_body, verify_lazy_body,
 };
+mod fs_native;
 pub mod host;
 #[cfg(feature = "intl")]
 mod intl;

@@ -293,6 +293,7 @@ pub(crate) fn install(scope: Scope) {
         }
     );
     crate::sockets::install(scope);
+    crate::node::install(scope);
 }
 
 /// Whether a ref'd timer or socket is still waiting.
@@ -300,6 +301,7 @@ pub(crate) fn pending() -> bool {
     TIMERS.with(|t| t.borrow().by_id.values().any(|t| t.refed))
         || WATCHES.with(|w| w.borrow().1.iter().any(|w| w.refed))
         || crate::bridge::pending_native()
+        || crate::zlib::active_for(crate::node::REALM)
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.
@@ -356,6 +358,16 @@ fn turn(scope: Scope, run: &v8::Global<v8::Function>) {
         uncaught(&why.unwrap_or_default());
     }
     drain(tc);
+}
+
+/// The global `name`, when it is a function.
+fn global_function(scope: Scope, name: &str) -> Option<v8::Global<v8::Function>> {
+    v8::scope!(let inner, scope);
+    let global = inner.get_current_context().global(inner);
+    let key = v8::String::new(inner, name)?;
+    let value = global.get(inner, key.into())?;
+    let function = v8::Local::<v8::Function>::try_from(value).ok()?;
+    Some(v8::Global::new(inner, function))
 }
 
 /// Sleeps until a watched fd is readable or `timeout` passes (`None`: until an fd is), and returns the ready watches'
@@ -437,11 +449,22 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
             w.min(Duration::from_millis(1))
         }));
     }
+    // a zlib job's thread wakes no fd: the shim's poll collects it
+    let jobs = crate::zlib::active_for(crate::node::REALM);
+    if jobs {
+        let tick = Duration::from_millis(1);
+        wait = Some(wait.map_or(tick, |w| w.min(tick)));
+    }
     for run in wait_io(wait) {
         turn(scope, &run);
     }
     if let Some(run) = due_timer() {
         turn(scope, &run);
+    }
+    if jobs {
+        if let Some(poll) = global_function(scope, "__thaw_poll_platform_events") {
+            turn(scope, &poll);
+        }
     }
     true
 }
