@@ -9232,8 +9232,11 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Some(error) = error_ref(value) {
         return track_typed_decode_child(leak(error_prop_value(error, key)));
     }
-    if let Some(result) = regexp_wrapper_property(value, &wtf8_to_string(key)) {
-        return track_typed_decode_child(leak(result));
+    // the key is converted only for a wrapper: a plain field read allocates nothing for it
+    if is_branded_wrapper(value) {
+        if let Some(result) = regexp_wrapper_property(value, &wtf8_to_string(key)) {
+            return track_typed_decode_child(leak(result));
+        }
     }
     if key == b"size" {
         if let Some(result) = map_or_set_wrapper_size(value) {
@@ -9288,6 +9291,9 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
 /// (cycle guard). Returns `undefined` when not found. An inherited *getter*
 /// isn't modelled (the prototype stores plain values).
 fn json_get_with_prototype(value: &Value, key: &[u8]) -> Value {
+    if let Some(found) = value.as_object().and_then(|fields| fields.get(key)) {
+        return found.clone();
+    }
     let mut current = value.clone();
     let mut seen = HashSet::new();
     loop {
