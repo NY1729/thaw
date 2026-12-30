@@ -32,7 +32,7 @@ function main(): void { console.log(join4("a", "b", "c", "d")); }
     let ir = compiler.print_to_string();
     let body = ir.split("define ").find(|f| f.contains("@join4(")).expect("join4");
     let body = body.split("\n}\n").next().unwrap();
-    // three joins, no closure or capture cell per `+` (they used to cost six more arena allocations)
-    assert_eq!(body.matches("call ptr @thaw_arena_alloc").count(), 3, "{body}");
+    // one join for the whole chain, no closure or capture cell per `+`
+    assert_eq!(body.matches("call ptr @thaw_arena_alloc").count(), 1, "{body}");
     assert!(!body.contains("closure_alloc"), "{body}");
 }

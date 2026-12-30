@@ -1833,11 +1833,12 @@ fn lowers_common_object_union_properties_and_discriminant_type_narrowing() {
     ));
     assert!(matches!(
         &function.body[2],
-        HirStmt::Return(Some(HirExpr::Call(_, arguments)))
-            // `value + "!"` is a ToPrimitive-aware addition now: the string member's `value` read is
-            // the single argument of the outer closure instead of a two-argument concat call.
-            if matches!(arguments.as_slice(), [HirExpr::PropAccess(object, _, field)]
-                if field == "value" && matches!(object.as_ref(), HirExpr::UnionValue(_, 1, _)))
+        HirStmt::Return(Some(HirExpr::Call(callee, arguments)))
+            // a string plus a literal joins directly: the narrowed `value` read, then "!"
+            if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_string_concat")
+            && matches!(arguments.as_slice(), [HirExpr::Call(_, text), HirExpr::Lit(_)]
+                if matches!(text.as_slice(), [HirExpr::PropAccess(object, _, field)]
+                    if field == "value" && matches!(object.as_ref(), HirExpr::UnionValue(_, 1, _))))
     ));
 }
 

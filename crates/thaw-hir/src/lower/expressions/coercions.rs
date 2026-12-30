@@ -1271,7 +1271,10 @@ impl<'a> FnLowerer<'a> {
         let ty = self.infer_expr_type(&value)?;
         // A `Json` value can hold a framed Error string (an Error widened to `any`).
         let may_be_error = (matches!(ty, HirType::Str | HirType::Json)
-            && !matches!(value, HirExpr::Lit(_)))
+            && !matches!(value, HirExpr::Lit(_))
+            // a joined string is never an Error tag, and unwrapped it merges into the outer `+` chain
+            && !matches!(&value, HirExpr::Call(callee, _)
+                if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_string_concat")))
             || object_type_is_error_family(&ty);
         let text = self.coerce_primitive_to_string(value)?;
         Ok(if may_be_error {
@@ -4755,6 +4758,19 @@ impl<'a> FnLowerer<'a> {
         // right-hand call expression has completed.
         let lhs_raw_ty = self.infer_expr_type(&lhs)?;
         let rhs_raw_ty = self.infer_expr_type(&rhs)?;
+        // Strings and numbers have no ToPrimitive step: join the operands directly, so a chain is one allocation.
+        let text = |ty: &HirType| matches!(ty, HirType::Str | HirType::StrLiteral(_));
+        if (text(&lhs_raw_ty) || text(&rhs_raw_ty))
+            && [&lhs_raw_ty, &rhs_raw_ty].iter().all(|ty| text(ty) || **ty == HirType::F64)
+        {
+            return Ok(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_string_concat".into())),
+                vec![
+                    self.coerce_concat_operand_to_string(lhs)?,
+                    self.coerce_concat_operand_to_string(rhs)?,
+                ],
+            ));
+        }
         let lhs_raw_name = format!("__thaw_add_raw_lhs_{}", self.next_binding);
         self.next_binding += 1;
         let rhs_raw_name = format!("__thaw_add_raw_rhs_{}", self.next_binding);
