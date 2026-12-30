@@ -422,8 +422,11 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
 /// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
 pub(crate) fn run_loop(scope: Scope) -> i32 {
     while loop_turn(scope) {}
+    // an uncaught error ends the process here, as in Node: a live server would otherwise keep compiled code's
+    // terminal loop going
     if let Some(status) = EXIT.take() {
-        return status;
+        let _ = std::io::stdout().flush();
+        std::process::exit(status);
     }
     // compiled code still has work: not the end yet
     if pending() || crate::bridge::native_work_pending() {

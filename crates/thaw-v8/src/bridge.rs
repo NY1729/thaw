@@ -78,8 +78,8 @@ fn function<'s>(
     v8::Local::try_from(found).unwrap_or_else(|_| panic!("thaw-v8: the bridge has no `{name}`"))
 }
 
-/// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs the call
-/// left run when the outermost call returns.
+/// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs and ticks
+/// the call queued wait for the event loop: compiled code still running (the main module above all) comes first.
 pub(crate) fn call<T>(
     name: &str,
     args: &[Arg],
@@ -104,10 +104,6 @@ pub(crate) fn call<T>(
             }
         };
         DEPTH.set(DEPTH.get() - 1);
-        // reclaiming a slot queues nothing
-        if DEPTH.get() == 0 && name != "reclaim" {
-            crate::host::drain(tc);
-        }
         out
     })
 }
@@ -321,9 +317,10 @@ pub(crate) unsafe fn callback(
     )
 }
 
-/// The text of an adapter's result, which this consumes: a result wire, a framed error, or `None` for undefined.
+/// The text of an adapter's result, which this consumes: a result wire, a framed error, a thrown value
+/// (`\u{4}`, see [`thrown_value`]), or `None` for undefined.
 fn take_result(result: *mut c_char) -> Option<String> {
-    let thrown = thaw_arena::take_owned_exception(result).is_some();
+    let packet = thaw_arena::take_owned_exception(result);
     let text = (!result.is_null()).then(|| {
         // SAFETY: the adapter returns an arena-owned string that this call consumes.
         unsafe {
@@ -333,14 +330,59 @@ fn take_result(result: *mut c_char) -> Option<String> {
             text
         }
     });
-    match text {
+    let Some(packet) = packet else {
+        return text.filter(|text| !text.is_empty());
+    };
+    let text = text.unwrap_or_default();
+    Some(match thrown_value(&packet, &text) {
+        Some(thrown) => thrown,
         // a thrown value that is not framed text still has to throw
-        Some(text) if thrown && !text.starts_with(['\u{1}', '\u{2}']) => {
-            Some(format!("\u{2}{text}"))
-        }
-        Some(text) if !text.is_empty() => Some(text),
-        _ => None,
+        None if !text.starts_with(['\u{1}', '\u{2}']) => format!("\u{2}{text}"),
+        None => text,
+    })
+}
+
+/// What compiled code really threw, from the exception packet, where the result text is only its rendering:
+/// thaw-js's `original_js_exception`, `thrown_primitive` and `thrown_native_error_text`. The kind letter follows
+/// `\u{4}`: `h` a script value by handle, `n`/`i`/`s` a number, BigInt or string, `t`/`f`/`u`/`z` true, false,
+/// undefined, null.
+fn thrown_value(packet: &thaw_arena::exception::ExceptionPacket, text: &str) -> Option<String> {
+    if packet.native != 0 || packet.aggregate != 0 {
+        return None;
     }
+    if packet.object != 0 {
+        if packet.tag != 7 {
+            return None;
+        }
+        // the handle is kept across the packet's release; the script releases it
+        if packet.bigint != 0 && crate::handles::retain(packet.bigint) {
+            return Some(format!("\u{4}h{}", packet.bigint));
+        }
+        let read = host_symbol(c"thaw_json_borrowed_tracked_error_text")?;
+        // SAFETY: thaw-std's function of that name, which reads only a tracked Json root.
+        let error = unsafe {
+            let read: unsafe extern "C" fn(*const c_void) -> *const c_char =
+                std::mem::transmute(read);
+            read(packet.object as *const c_void)
+        };
+        // SAFETY: null or an arena string.
+        return unsafe { borrowed(error) }.map(|error| error.into_owned());
+    }
+    let text = text.strip_prefix('\u{2}').unwrap_or(text);
+    Some(match packet.tag {
+        1 => format!("\u{4}n{}", f64::from_bits(packet.number)),
+        2 => format!("\u{4}i{}", packet.bigint as i64),
+        3 => format!("\u{4}{}", if packet.boolean != 0 { 't' } else { 'f' }),
+        4 if packet.native_text != 0
+            && packet.native_error_identity == 0
+            && !text.starts_with('\u{1}') =>
+        {
+            format!("\u{4}s{text}")
+        }
+        5 => "\u{4}u".into(),
+        6 => "\u{4}z".into(),
+        _ => return None,
+    })
 }
 
 /// Runs compiled callback `index` on an argument wire. A synchronous one gives its result text; an async one calls

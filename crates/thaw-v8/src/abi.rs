@@ -407,6 +407,71 @@ pub unsafe extern "C" fn thaw_tjs_event_key_handle_result(
 }
 
 #[no_mangle]
+pub extern "C" fn thaw_tjs_handle_typed_array_probe(value: u64) -> *const c_char {
+    match bridge::text("typedProbe", &[id(value)]) {
+        Ok(text) if !text.is_empty() => thaw_arena::owned_string(text),
+        _ => ptr::null(),
+    }
+}
+
+/// -1 for a value that is not a typed array.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_length(value: u64) -> f64 {
+    bridge::number("typedLength", &[id(value)]).unwrap_or(-1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_is_number(value: u64, index: f64) -> f64 {
+    bridge::number("typedIsNumber", &[id(value), Arg::Num(index)]).unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_number(value: u64, index: f64) -> f64 {
+    bridge::number("typedGet", &[id(value), Arg::Num(index)]).unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_set_number(value: u64, index: f64, number: f64) -> f64 {
+    bridge::number("typedSet", &[id(value), Arg::Num(index), Arg::Num(number)]).unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_is_plain_data(value: u64) -> u8 {
+    u8::from(bridge::number("isPlainData", &[id(value)]) == Ok(1.0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_new_function(args: *const c_char) -> HandleResult {
+    texts!(handle, args);
+    handle(bridge::number("newFunction", &[Arg::Text(&args)]))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_delete_property_result(
+    value: u64,
+    name: *const c_char,
+) -> HandleResult {
+    texts!(handle, name);
+    handle(bridge::number(
+        "deleteProperty",
+        &[id(value), Arg::Text(&name)],
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_set_property_result(
+    value: u64,
+    name: *const c_char,
+    new_value: u64,
+) -> HandleResult {
+    texts!(handle, name);
+    handle(bridge::number(
+        "setHandleProperty",
+        &[id(value), Arg::Text(&name), id(new_value)],
+    ))
+}
+
+#[no_mangle]
 pub extern "C" fn thaw_tjs_to_iterator_exact_result(source: u64) -> ExactResult {
     exact(bridge::triple("toIterator", &[id(source)]))
 }
@@ -846,9 +911,13 @@ pub extern "C" fn thaw_tjs_emit_rejection_handled_result() -> HandleResult {
     UNHANDLED
 }
 
-/// No `process.nextTick` queue of its own: ticks are microtasks here.
+/// A routed entry calls this before the compiled promise queue: ticks run before promise jobs, as in Node.
 #[no_mangle]
-pub extern "C" fn thaw_tjs_drain_next_ticks() {}
+pub extern "C" fn thaw_tjs_drain_next_ticks() {
+    crate::enter(|scope, _| {
+        crate::host::run_ticks(scope);
+    });
+}
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_terminal_work_pending() -> u8 {
@@ -917,7 +986,6 @@ unimplemented_symbols! {
     thaw_tjs_declare,
     thaw_tjs_define_callback_property_key_handle_result,
     thaw_tjs_define_data_property_key_handle_graph_result,
-    thaw_tjs_delete_property_result,
     thaw_tjs_dynamic_object_query,
     thaw_tjs_eval_json,
     thaw_tjs_free,
@@ -925,10 +993,8 @@ unimplemented_symbols! {
     thaw_tjs_get_property_key_handle_with_exception_result,
     thaw_tjs_get_prototype_handle_result,
     thaw_tjs_graph_native_pair_matches_result,
-    thaw_tjs_handle_is_plain_data,
     thaw_tjs_handle_is_promise_result,
     thaw_tjs_handle_to_console_string,
-    thaw_tjs_handle_typed_array_probe,
     thaw_tjs_host_object_integrity_result,
     thaw_tjs_host_property_names_result,
     thaw_tjs_instanceof_graph_result,
@@ -946,7 +1012,6 @@ unimplemented_symbols! {
     thaw_tjs_napi_symbol_weak_live,
     thaw_tjs_native_extras_json,
     thaw_tjs_native_symbol_handle_result,
-    thaw_tjs_new_function,
     thaw_tjs_origin_serial,
     thaw_tjs_property_predicate_key_handle_result,
     thaw_tjs_register_aot_class,
@@ -958,15 +1023,10 @@ unimplemented_symbols! {
     thaw_tjs_set_process_env,
     thaw_tjs_set_property_graph_with_exception_result,
     thaw_tjs_set_property_key_handle_graph_with_exception_result,
-    thaw_tjs_set_property_result,
     thaw_tjs_set_prototype_graph_result,
     thaw_tjs_set_receiver_data_graph_with_exception_result,
     thaw_tjs_strict_equal_handle_scalar_result,
     thaw_tjs_strict_equal_handles_result,
     thaw_tjs_string_from_utf16_units_result,
-    thaw_tjs_typed_element_is_number,
-    thaw_tjs_typed_element_number,
-    thaw_tjs_typed_element_set_number,
-    thaw_tjs_typed_length,
     thaw_tjs_unload,
 }

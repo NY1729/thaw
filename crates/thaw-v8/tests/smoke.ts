@@ -26,6 +26,15 @@ bag.n = 5;
 console.log(Number(bag.n));
 for (const item of bag.items) console.log(Number(item));
 console.log(JSON.stringify(callDynamicValue(getDynamicValue("make"), JSON.parse("[]"))));
+// what a compiled callback throws reaches the script as itself
+loadScript(`globalThis.thrown = (f) => { try { f(); } catch (e) { return typeof e + " " + (e?.message ?? e); } };`);
+const throws: any = getDynamicValue("thrown");
+console.log(String(throws(() => { throw new RangeError("native"); })));
+console.log(String(throws(() => { throw 7; })));
+// ticks queued by a call wait for the main module to finish
+loadScript(`globalThis.later = () => { process.nextTick(() => console.log("tick")); };`);
+callDynamic("later", JSON.parse("[]"));
+console.log("main");
 // the host emits `exit` when the loop ends
 process.on('exit', (code) => console.log("exit " + code));
 // sockets: a server and a client in one program, served by the event loop
