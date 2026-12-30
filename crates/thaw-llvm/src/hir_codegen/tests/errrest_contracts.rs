@@ -830,3 +830,30 @@ fn fields_of_objects_that_do_not_escape_read_as_written() {
         "10000000000 3 80001 7\n"
     );
 }
+
+/// A lookup remembers where its key was; deleting, clearing and another map must not be answered from that.
+#[test]
+fn a_map_key_looked_up_again_follows_later_changes() {
+    let source = r#"
+        function main(): void {
+            const a = new Map<string, number>();
+            const b = new Map<string, number>();
+            const key = "k";
+            a.set(key, 1);
+            console.log(a.has(key), a.get(key), b.has(key), b.get(key) ?? -1);
+            a.delete(key);
+            console.log(a.has(key), a.get(key) ?? -1);
+            a.set("other", 2);
+            a.set(key, 3);
+            console.log(a.get(key), a.get("other"), a.size);
+            a.clear();
+            console.log(a.has(key), a.size);
+            a.set(key, 4);
+            console.log(a.get(key), a.size);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "a_map_key_looked_up_again_follows_later_changes"),
+        "true 1 false -1\nfalse -1\n3 2 2\nfalse 0\n4 1\n"
+    );
+}
