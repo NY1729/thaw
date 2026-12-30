@@ -61,6 +61,10 @@ server.listen(0, () => {
     console.log("client connect " + res.statusCode);
     socket.destroy();
     server.close();
+    // a server held as `any` still takes `listen`'s callback
+    const held: any = createServer((q, r) => r.end());
+    const listening: any = () => { console.log("held listening"); held.close(); };
+    held.listen(0, listening);
   });
   req.end();
 });

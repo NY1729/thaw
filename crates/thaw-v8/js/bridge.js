@@ -328,6 +328,39 @@
     if (typeof f !== 'function') throw new TypeError(`${name} is not a function`);
     return [f, self];
   };
+  // Node's overloaded native `http.Server` methods: a dynamic call picks the field by method name and argument
+  // shape, as the compiler does for a typed receiver (thaw-js `native_server_overload`). `args` may be adjusted.
+  const serverOverload = (self, name, args) => {
+    const fn = (i) => typeof args[i] === 'function', field = (f) => (typeof self?.[f] === 'function' ? self[f] : undefined);
+    const n = args.length;
+    // `listen(callback)` has no port: the typed methods take one first, 0 being "any free port".
+    if (name === 'listen' && n === 1 && fn(0)) {
+      const f = field('__thaw_listenWithCallback');
+      if (f) args.unshift(0);
+      return f;
+    }
+    if ((name === 'on' || name === 'addListener') && n === 2 && fn(1) && ['request', 'checkContinue', 'checkExpectation'].includes(args[0])) {
+      // Node calls a listener with the server as `this`; the native dispatch has none to give.
+      const f = field('__thaw_onRequest');
+      if (f) args[1] = args[1].bind(self);
+      return f;
+    }
+    if (name === 'listen') {
+      if (n >= 3 && fn(2)) return field('__thaw_listenWithHostCallback');
+      if (n !== 2 || !fn(1)) return undefined;
+      // a non-numeric string is a unix socket path
+      const path = typeof args[0] === 'string' && (args[0] === '' || Number.isNaN(Number(args[0])));
+      return field(path ? '__thaw_listenPathWithCallback' : '__thaw_listenWithCallback');
+    }
+    if (name === 'close') return n === 1 && fn(0) ? field('__thaw_closeWithCallback') : undefined;
+    if (name === 'setTimeout') return n === 2 && fn(1) ? field('__thaw_setTimeoutWithCallback') : undefined;
+    if (name === 'end') return n === 0 ? field('__thaw_endNow') : undefined;
+    if (name === 'on' && n === 2) {
+      const events = { timeout: '__thaw_onTimeout', error: '__thaw_onError', connection: '__thaw_onConnection', clientError: '__thaw_onClientError' };
+      return Object.hasOwn(events, args[0]) ? field(events[args[0]]) : undefined;
+    }
+    return undefined;
+  };
   // `consume`: release the direct handles and the callee whatever happens
   const mixed = (handle, args, direct, consume, then) => {
     try {
@@ -836,8 +869,9 @@
     handleGraph: (handle, args) => encode(data(invoke(value(handle), undefined, decode(args)))),
     methodGraph: (handle, name, args) => {
       const self = value(handle), key = propertyKey(name), f = self?.[key];
-      if (typeof f !== 'function') throw new TypeError(`${String(key)} is not a function`);
-      return encode(data(Reflect.apply(f, self, decode(args))), { receiver: self });
+      const list = decode(args), g = serverOverload(self, key, list) ?? f;
+      if (typeof g !== 'function') throw new TypeError(`${String(key)} is not a function`);
+      return encode(data(Reflect.apply(g, self, list)), { receiver: self });
     },
     thisGraph: (handle, args) => {
       const [self, ...rest] = decode(args);
@@ -929,10 +963,16 @@
     }),
     mixedHandle: (handle, args, direct, consume) => mixed(handle, args, direct, consume, (f, all) => store(invoke(f, undefined, all))),
     methodHandle: (handle, name, args, raw) => {
-      const [f, self] = method(handle, name);
-      return store(Reflect.apply(f, self, decode(args)));
+      const [f, self] = method(handle, name), list = decode(args);
+      return store(Reflect.apply(serverOverload(self, name, list) ?? f, self, list));
     },
-    selectedGraph: (receiver, selected, args) => encode(invoke(value(selected), value(receiver), decode(args)), { receiver: value(receiver) }),
-    selectedHandle: (receiver, selected, args) => store(invoke(value(selected), value(receiver), decode(args))),
+    selectedGraph: (receiver, selected, name, args) => {
+      const self = value(receiver), list = decode(args);
+      return encode(invoke(serverOverload(self, name, list) ?? value(selected), self, list), { receiver: self });
+    },
+    selectedHandle: (receiver, selected, name, args) => {
+      const self = value(receiver), list = decode(args);
+      return store(invoke(serverOverload(self, name, list) ?? value(selected), self, list));
+    },
   };
 })()
