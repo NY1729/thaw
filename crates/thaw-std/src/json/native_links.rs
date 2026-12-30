@@ -383,10 +383,16 @@ fn map_at(address: usize) -> *mut Fields {
 ///
 /// The container's entries are taken out of `LINKS` while they are processed, so nested
 /// `add_link`/`forget` calls (adopting or dropping nested containers) never meet a held borrow.
+#[inline]
 pub(super) fn pull(address: usize) {
-    if !active() {
-        return;
+    if active() {
+        pull_linked(address);
     }
+}
+
+// out of line: every container read calls `pull`, and this body's frame would be paid for by each
+#[inline(never)]
+fn pull_linked(address: usize) {
     let Some(mut entries) = LINKS.with(|links| links.borrow_mut().remove(&address)) else {
         return;
     };

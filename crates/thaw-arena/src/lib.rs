@@ -468,6 +468,7 @@ pub fn note_external_bytes(bytes: usize) {
 }
 
 /// True when tracing is on and a reset is going to run (see `arm_reclaim`).
+#[inline]
 pub fn reclaim_armed() -> bool {
     is_tracing() && RECLAIM_ARMED.with(Cell::get)
 }
