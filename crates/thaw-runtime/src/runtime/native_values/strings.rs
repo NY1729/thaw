@@ -848,8 +848,8 @@ fn ends_with_units<T: PartialEq>(value: &[T], search: &[T], end_position: f64) -
     (value.get(end - search.len()..end) == Some(search)).into()
 }
 
-/// `value` and `search` as byte slices when `value` is a pure-ASCII string the cache knows and `search` is ASCII
-/// too: the UTF-16 units are the bytes, so a position-based search needs neither a decode nor a scan of `value`.
+/// `value` and `search` as byte slices when both are pure ASCII: the UTF-16 units are the bytes, so a
+/// position-based search needs no decode. A string the cache knows is not scanned either.
 ///
 /// # Safety
 /// Both pointers must be null or reference valid NUL-terminated strings.
@@ -857,13 +857,15 @@ unsafe fn ascii_pair<'a>(value: *const c_char, search: *const c_char) -> Option<
     if value.is_null() || search.is_null() {
         return None;
     }
-    let Some(thaw_arena::Cached::Ascii(length)) = (unsafe { thaw_arena::cached_string(value) }) else {
-        return None;
+    let value = match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Ascii(length)) => unsafe {
+            std::slice::from_raw_parts(value.cast::<u8>(), length)
+        },
+        Some(thaw_arena::Cached::Utf16(_)) => return None,
+        None => Some(unsafe { wtf8_bytes(value) }).filter(|bytes| bytes.is_ascii())?,
     };
     let search = unsafe { wtf8_bytes(search) };
-    search
-        .is_ascii()
-        .then(|| (unsafe { std::slice::from_raw_parts(value.cast::<u8>(), length) }, search))
+    search.is_ascii().then_some((value, search))
 }
 
 #[no_mangle]
