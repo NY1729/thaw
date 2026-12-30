@@ -857,3 +857,21 @@ fn a_map_key_looked_up_again_follows_later_changes() {
         "true 1 false -1\nfalse -1\n3 2 2\nfalse 0\n4 1\n"
     );
 }
+
+#[test]
+fn a_chain_of_string_and_number_additions_joins_like_javascript() {
+    let source = r#"
+        function main(): void {
+            const n: number = -0;
+            let message: string = "";
+            try { throw new RangeError("low"); } catch (e) { message = "caught " + e + "!"; }
+            const i: number = 1.5;
+            console.log("user-" + i + "@x.com" + n + (1 / 0) + i);
+            console.log(i + i + "a" + i + i, message);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "string_number_add_chain"),
+        "user-1.5@x.com0Infinity1.5\n3a1.51.5 caught RangeError: low!\n"
+    );
+}
