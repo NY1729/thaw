@@ -362,6 +362,9 @@ struct StorageGraph {
     /// realm values. The parse result is a native `Json` (shared by reference, so aliasing is unchanged); a use that
     /// needs the realm (a package call, `Proxy`, ...) still seeds it through the usual edges.
     json_parse_bindings: HashSet<(u32, u32)>,
+    /// Bindings holding a native `Json` object (a JS entry's unannotated `{..}` literal, or a `JSON.parse` result).
+    /// A method call needs a live receiver, so storing a function on one makes it realm storage.
+    plain_object_bindings: HashSet<(u32, u32)>,
     source_methods: HashMap<(u32, u32, Symbol, bool), (u32, u32)>,
     source_parents: HashMap<(u32, u32), (u32, u32)>,
     source_constructors: HashMap<(u32, u32), (u32, u32)>,
@@ -1187,6 +1190,19 @@ impl StorageGraph {
 }
 
 impl Visit for StorageGraph {
+    fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+        if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) = &assign.left {
+            if let (Expr::Ident(object), Expr::Fn(_) | Expr::Arrow(_)) = (member.obj.as_ref(), assign.right.as_ref()) {
+                if let Some((span, _)) = self.lookup(object.sym.as_ref()) {
+                    if self.plain_object_bindings.contains(&storage_key(span)) {
+                        self.expose(span);
+                    }
+                }
+            }
+        }
+        assign.visit_children_with(self);
+    }
+
     fn visit_module(&mut self, module: &Module) {
         self.push_scope();
         for item in &module.body {
@@ -1326,6 +1342,14 @@ impl Visit for StorageGraph {
         self.pattern(&declaration.name);
         if let Some(init) = &declaration.init {
             self.link(declaration.name.span(), init.span());
+            if let Pat::Ident(binding) = &declaration.name {
+                if (crate::lower::implicit_any() && binding.type_ann.is_none() && matches!(init.as_ref(), Expr::Object(_)))
+                    || self.is_json_parse_call(init)
+                    || self.rooted_in_json_parse(init)
+                {
+                    self.plain_object_bindings.insert(storage_key(binding.id.span));
+                }
+            }
             if let (Pat::Ident(binding), true) = (&declaration.name, self.is_uninit_sink(init)) {
                 self.sink_slots.insert(storage_key(binding.id.span));
                 self.sink_slots.insert(storage_key(binding.span()));

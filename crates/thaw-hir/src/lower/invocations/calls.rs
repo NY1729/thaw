@@ -5562,6 +5562,40 @@ impl<'a> FnLowerer<'a> {
                     .map(|(params, _, _, _)| params.clone())
             });
 
+        // `f(...xs, 1)` / `f(1, ...xs)` into `f(...rest)`: pack everything in rest positions into one
+        // spread `[...xs, 1]`, so no argument after (or before) a spread is lost.
+        let rest_start = signature
+            .as_ref()
+            .filter(|signature| !signature.is_extern && signature.native_rest.is_some())
+            .map(|signature| signature.params.len() - 1)
+            .or_else(|| {
+                let (params, _, rest, _) = local_function.as_ref().filter(|_| signature.is_none())?;
+                rest.is_some().then(|| params.len() - 1)
+            });
+        // Statically sized (tuple) spreads are expanded in place below; only an unsized one needs packing.
+        if let Some(fixed) = rest_start.filter(|fixed| {
+            call.args.len() > fixed + 1
+                && call.args[..*fixed].iter().all(|arg| arg.spread.is_none())
+                && call.args[*fixed..].iter().any(|arg| {
+                    arg.spread.is_some()
+                        && self
+                            .lower_expr(&arg.expr)
+                            .and_then(|value| self.infer_expr_type(&value))
+                            .is_ok_and(|ty| matches!(ty, HirType::Array(_) | HirType::Json))
+                })
+        }) {
+            let span = call.args[fixed].expr.span();
+            let mut packed = call.clone();
+            packed.args.truncate(fixed);
+            packed.args.push(swc_ecma_ast::ExprOrSpread {
+                spread: Some(span),
+                expr: Box::new(Expr::Array(swc_ecma_ast::ArrayLit {
+                    span,
+                    elems: call.args[fixed..].iter().cloned().map(Some).collect(),
+                })),
+            });
+            return self.lower_call(&packed);
+        }
         let mut argument_bindings = Vec::new();
         let mut lowered_arguments = Vec::new();
         let mut forwarded_rest_array = false;

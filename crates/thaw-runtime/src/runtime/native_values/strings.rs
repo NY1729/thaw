@@ -119,8 +119,17 @@ fn console_write_all(descriptor: i32, bytes: &[u8]) {
         let count = unsafe { libc::write(descriptor, remaining.as_ptr().cast(), remaining.len() as _) };
         if count > 0 {
             remaining = &remaining[count as usize..];
-        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return;
+        } else {
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => {}
+                // A parent may hand down a non-blocking pipe: wait for room instead of dropping the rest.
+                #[cfg(unix)]
+                std::io::ErrorKind::WouldBlock => {
+                    let mut ready = libc::pollfd { fd: descriptor, events: libc::POLLOUT, revents: 0 };
+                    unsafe { libc::poll(&mut ready, 1, -1) };
+                }
+                _ => return,
+            }
         }
     }
 }

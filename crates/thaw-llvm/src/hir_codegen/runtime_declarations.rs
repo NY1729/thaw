@@ -212,11 +212,25 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         let arena_alloc_type = i8_ptr.fn_type(&[i64_type.into(), i64_type.into()], false);
-        self.module.add_function(
+        let arena_alloc = self.module.add_function(
             "thaw_arena_alloc",
             arena_alloc_type,
             Some(Linkage::External),
         );
+        // told that this allocates zeroed memory, LLVM drops an object that never leaves its function
+        const ALLOC_ZEROED: u64 = 1 | 16; // `AllocFnKind::Alloc | AllocFnKind::Zeroed`
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("allockind");
+        for attribute in [
+            self.context.create_enum_attribute(kind, ALLOC_ZEROED),
+            self.context.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("allocsize"),
+                // the size is parameter 0, and there is no element count
+                u64::from(u32::MAX),
+            ),
+            self.context.create_string_attribute("alloc-family", "thaw_arena"),
+        ] {
+            arena_alloc.add_attribute(inkwell::attributes::AttributeLoc::Function, attribute);
+        }
         self.module.add_function(
             "thaw_non_arrow_receiver_new",
             i8_ptr.fn_type(&[i8_type.into(), i64_type.into()], false),
@@ -3339,11 +3353,25 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_json_element_number",
+            self.context.f64_type().fn_type(
+                &[
+                    self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.f64_type().into(),
+                    self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
+                ],
+                false,
+            ),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_json_own_number",
             self.context.f64_type().fn_type(
                 &[
                     self.context.ptr_type(AddressSpace::default()).into(),
                     self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
                 ],
                 false,
             ),
@@ -3355,6 +3383,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 &[
                     self.context.ptr_type(AddressSpace::default()).into(),
                     self.context.ptr_type(AddressSpace::default()).into(),
+                    self.context.i64_type().into(),
                 ],
                 false,
             ),

@@ -1295,19 +1295,30 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
-            "__thaw_json_own_number" | "__thaw_json_field_length" => {
-                let [value, key] = args else {
-                    return Err("own number read expects two operands".to_string());
+            "__thaw_json_release" => {
+                let [value] = args else {
+                    return Err("releasing a JSON value expects one operand".to_string());
                 };
                 let value = self.compile_expr(value)?;
-                let key = self.compile_expr(key)?;
+                self.builder
+                    .build_call(self.module.get_function("thaw_json_destroy").unwrap(), &[value.into()], "")
+                    .map_err(|error| error.to_string())?;
+                return Ok(self.context.i8_type().const_zero().into());
+            }
+            "__thaw_json_own_number" | "__thaw_json_field_length" | "__thaw_json_element_number" => {
+                let mut operands = args
+                    .iter()
+                    .map(|arg| self.compile_expr(arg).map(BasicMetadataValueEnum::from))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // the length of a literal key saves measuring it on every read; `u64::MAX` for a computed one
+                let length = match args.last() {
+                    Some(HirExpr::Lit(HirLit::Str(key))) => key.len() as u64,
+                    _ => u64::MAX,
+                };
+                operands.push(self.context.i64_type().const_int(length, false).into());
                 return self
                     .builder
-                    .build_call(
-                        self.module.get_function(&name[2..]).unwrap(),
-                        &[value.into(), key.into()],
-                        "json_own_number",
-                    )
+                    .build_call(self.module.get_function(&name[2..]).unwrap(), &operands, "json_own_number")
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()
@@ -1713,14 +1724,15 @@ impl<'ctx> HirCompiler<'ctx> {
         key: PointerValue<'ctx>,
         setting: bool,
     ) -> Result<(), String> {
-        self.compile_guard_json_non_nullish_with(value, "", Some((key, setting)))
+        self.compile_guard_json_non_nullish_with(value, "", Some((key.into(), setting)))
     }
 
     fn compile_guard_json_non_nullish_with(
         &mut self,
         value: BasicValueEnum<'ctx>,
         message: &str,
-        access: Option<(PointerValue<'ctx>, bool)>,
+        // the key is its text, or a number to make the text of
+        access: Option<(BasicValueEnum<'ctx>, bool)>,
     ) -> Result<(), String> {
         let nullish = self.builder.build_call(
             self.module.get_function("thaw_json_is_nullish").unwrap(),
@@ -1738,6 +1750,15 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.position_at_end(invalid);
         match access {
             Some((key, setting)) => {
+                let key = if key.is_float_value() {
+                    self.builder.build_call(
+                        self.module.get_function("thaw_number_to_string").unwrap(),
+                        &[key.into()], "json_index_key",
+                    ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                        .ok_or("thaw_number_to_string returned no value")?
+                } else {
+                    key
+                };
                 let text = self.builder.build_call(
                     self.module.get_function("thaw_json_nullish_access_message").unwrap(),
                     &[value.into(), key.into(), self.context.i8_type().const_int(u64::from(setting), false).into()],

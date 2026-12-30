@@ -363,7 +363,15 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_var_decl(&mut self, var_decl: &VarDecl) -> Result<Vec<HirStmt>, String> {
         if var_decl.kind != VarDeclKind::Var {
-            return self.lower_var_decl_inner(var_decl);
+            let statements = self.lower_var_decl_inner(var_decl)?;
+            for declarator in &var_decl.decls {
+                let (Pat::Ident(binding), Some(init)) = (&declarator.name, &declarator.init) else { continue };
+                if let Expr::Fn(swc_ecma_ast::FnExpr { ident: Some(own), .. }) = init.as_ref() {
+                    let symbol = self.resolve_binding(binding.id.sym.as_ref());
+                    self.own_function_names.insert(symbol, own.sym.to_string());
+                }
+            }
+            return Ok(statements);
         }
         let mut statements = Vec::new();
         for declarator in &var_decl.decls {

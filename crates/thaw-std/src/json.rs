@@ -2021,7 +2021,7 @@ thread_local! {
     // address (`Rc::as_ptr`, stable across every alias/clone). Values
     // are owned clones so a prototype stays alive while the child does;
     // SharedValue::drop clears its entry before address reuse.
-    static PROTOTYPES: RefCell<HashMap<usize, Value>> = RefCell::new(HashMap::new());
+    static PROTOTYPES: RefCell<PtrMap<Value>> = RefCell::new(PtrMap::default());
     static ARRAY_HOLES: RefCell<HashMap<usize, HashSet<usize>>> = RefCell::new(HashMap::new());
     static ASSIGN_ERROR: Cell<bool> = const { Cell::new(false) };
     static PROTOTYPE_ERROR: Cell<bool> = const { Cell::new(false) };
@@ -2035,8 +2035,8 @@ thread_local! {
     static DATE_IDS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
     static STRINGIFY_ANCESTORS: RefCell<Vec<(usize, *const Value)>> = const { RefCell::new(Vec::new()) };
     static STRINGIFY_CYCLE_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
-    static WRAPPER_BRANDS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
-    static GRAPH_PLAIN_OBJECTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static WRAPPER_BRANDS: RefCell<PtrSet> = RefCell::new(PtrSet::default());
+    static GRAPH_PLAIN_OBJECTS: RefCell<PtrSet> = RefCell::new(PtrSet::default());
     // `hdl` markers decoded without HostOperations: branded so they re-encode
     // as `hdl`, but not a projection of the original handle.
     static DETACHED_HANDLE_MARKERS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
@@ -2389,14 +2389,9 @@ thread_local! {
     /// Bumped by every mutation of a Json container (and by the typed-side adoption in `native_links::pull`):
     /// `release_isolated_json_cycles` trusts an "acyclic" verdict only for the epoch it was computed in.
     static GRAPH_EPOCH: Cell<u64> = const { Cell::new(0) };
-    /// The last root `release_isolated_json_cycles` proved acyclic, with the epoch of that proof. A `Weak` keeps the
-    /// allocation (so its address cannot be reused by another container) without counting as a strong reference.
-    static ACYCLIC_ROOT: RefCell<Option<(AcyclicRoot, u64)>> = const { RefCell::new(None) };
-}
-
-enum AcyclicRoot {
-    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
-    Object(std::rc::Weak<SharedValue<Fields>>),
+    /// Containers proved to reach no cycle, at the graph epoch of the proof. A cycle can only be made by a mutation,
+    /// which moves the epoch on, so a container reusing an address within one epoch has no cycle either.
+    static ACYCLIC: RefCell<(u64, PtrSet)> = RefCell::default();
 }
 
 fn bump_graph_epoch() {
@@ -2754,6 +2749,7 @@ impl std::hash::Hasher for PtrHasher {
 }
 
 pub(crate) type PtrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<PtrHasher>>;
+type PtrSet = HashSet<usize, std::hash::BuildHasherDefault<PtrHasher>>;
 
 thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its
@@ -4781,30 +4777,29 @@ fn graph_is_acyclic(
     removed == nodes.len()
 }
 
-fn remember_acyclic(root: &Value) {
-    let root = match root {
-        Value::Array(items) => AcyclicRoot::Array(Rc::downgrade(items)),
-        Value::Object(fields) => AcyclicRoot::Object(Rc::downgrade(fields)),
-        _ => return,
-    };
+fn remember_acyclic(containers: impl Iterator<Item = usize>) {
     let epoch = GRAPH_EPOCH.with(Cell::get);
-    ACYCLIC_ROOT.with(|slot| *slot.borrow_mut() = Some((root, epoch)));
+    ACYCLIC.with(|proved| {
+        let mut proved = proved.borrow_mut();
+        if proved.0 != epoch {
+            proved.0 = epoch;
+            proved.1.clear();
+        }
+        proved.1.extend(containers);
+    });
 }
 
-/// True when `root` is the container last proved acyclic and no Json container was mutated since.
+/// True when `root` was proved to reach no cycle and no Json container was mutated since.
 fn acyclic_verdict_holds(root: &Value) -> bool {
     if PROTOTYPES.with(|table| !table.borrow().is_empty()) {
         return false;
     }
     let epoch = GRAPH_EPOCH.with(Cell::get);
-    ACYCLIC_ROOT.with(|slot| match (&*slot.borrow(), root) {
-        (Some((AcyclicRoot::Array(known), known_epoch)), Value::Array(items)) => {
-            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(items))
-        }
-        (Some((AcyclicRoot::Object(known), known_epoch)), Value::Object(fields)) => {
-            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(fields))
-        }
-        _ => false,
+    object_identity_key(root).is_some_and(|identity| {
+        ACYCLIC.with(|proved| {
+            let proved = proved.borrow();
+            proved.0 == epoch && proved.1.contains(&identity)
+        })
     })
 }
 
@@ -4883,8 +4878,9 @@ fn sever_isolated_json_graph(
         })
         && graph_is_acyclic(&nodes, &edges, &internal)
     {
-        if let Some(root) = verdict_root {
-            remember_acyclic(root);
+        if verdict_root.is_some() {
+            // every part of an acyclic graph is acyclic
+            remember_acyclic(nodes.keys().copied());
         }
         return;
     }
@@ -8749,6 +8745,15 @@ fn console_format(args: &[Value]) -> String {
 /// Decodes WTF-8 bytes to UTF-16 code units, preserving lone surrogates
 /// (a compact copy of the runtime codec -- `thaw-std` cannot reach
 /// `thaw-runtime`'s private helpers).
+fn utf16_length(bytes: &[u8]) -> usize {
+    // ASCII has one unit a byte: nothing to decode or allocate
+    if bytes.is_ascii() {
+        bytes.len()
+    } else {
+        wtf8_decode_utf16(bytes).len()
+    }
+}
+
 fn wtf8_decode_utf16(bytes: &[u8]) -> Vec<u16> {
     let continuation = |byte: u8| byte & 0xC0 == 0x80;
     let mut units = Vec::with_capacity(bytes.len());
@@ -9242,11 +9247,11 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     // `.length` of a string value (a plain decoded `any` string) counts UTF-16 code units.
     if key.as_slice() == b"length" {
         if let Value::String(text) = value {
-            let units = wtf8_decode_utf16(text.as_bytes()).len() as u64;
+            let units = utf16_length(text.as_bytes()) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
         if let Value::Wtf8(bytes) = value {
-            let units = wtf8_decode_utf16(bytes).len() as u64;
+            let units = utf16_length(bytes) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
     }
@@ -9416,13 +9421,16 @@ fn string_index_value(value: &Value, index: usize) -> Option<Value> {
 #[no_mangle]
 pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
-    if let Value::Host(lease) = value {
-        let key = if key.is_null() {
-            index.to_string().into_bytes()
+    // a compiled `value[index]` passes no key: only an object or a host value needs the text of the index
+    let key = || {
+        if key.is_null() {
+            js_number_text(index).into_bytes()
         } else {
             to_key(key)
-        };
-        return track_typed_decode_child(leak(host_get_property(lease, &key)));
+        }
+    };
+    if let Value::Host(lease) = value {
+        return track_typed_decode_child(leak(host_get_property(lease, &key())));
     }
     let valid_index =
         index.is_finite() && index >= 0.0 && index <= (u32::MAX - 1) as f64 && index.fract() == 0.0;
@@ -9450,9 +9458,7 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
         Value::Object(_) if valid_index && json_array_or_buffer_data(value).is_some() => {
             json_array_or_buffer_data(value).and_then(|items| items.get(index as usize).cloned())
         }
-        Value::Object(fields) => shared_object_ref(fields)
-            .get(to_key(key).as_slice())
-            .cloned(),
+        Value::Object(fields) => shared_object_ref(fields).get(key().as_slice()).cloned(),
         _ if valid_index => string_index_value(value, index as usize),
         _ => None,
     }
@@ -9651,10 +9657,26 @@ pub unsafe extern "C" fn thaw_json_index_get_mut(value: *mut Value, index: f64) 
 /// `value[key]` for a plain object's own numeric field, or the `length` of an array or string, without boxing
 /// it: NaN for everything else (absent, not a number, a wrapper or other receiver), and the caller takes the
 /// general path.
+/// A key passed with its byte length, or with `usize::MAX` for one to be measured.
+///
+/// # Safety
+/// `key` must be a live native string, of `length` bytes unless that is `usize::MAX`.
+unsafe fn key_bytes<'a>(key: *const c_char, length: usize) -> &'a [u8] {
+    if length == usize::MAX {
+        unsafe { CStr::from_ptr(key) }.to_bytes()
+    } else {
+        unsafe { std::slice::from_raw_parts(key.cast(), length) }
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) -> f64 {
-    // SAFETY: compiled code passes a NUL-terminated key.
-    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+pub extern "C" fn thaw_json_own_number(
+    value: *const Value,
+    key: *const c_char,
+    length: usize,
+) -> f64 {
+    // SAFETY: compiled code passes a native key, with its byte length when it is a literal.
+    let bytes = unsafe { key_bytes(key, length) };
     let value = match unsafe { value.as_ref() } {
         Some(value @ Value::Object(_)) => value,
         Some(Value::Array(items)) if bytes == b"length" => {
@@ -9664,7 +9686,7 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
         Some(Value::String(text))
             if bytes == b"length" && text.as_bytes().first().is_none_or(|byte| *byte >= b' ') =>
         {
-            return wtf8_decode_utf16(text.as_bytes()).len() as f64;
+            return utf16_length(text.as_bytes()) as f64;
         }
         _ => return f64::NAN,
     };
@@ -9688,14 +9710,41 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
     }
 }
 
+/// `value[index][key]` of an array, as `thaw_json_own_number` reads it from the element: NaN for everything
+/// else.
+#[no_mangle]
+pub extern "C" fn thaw_json_element_number(
+    value: *const Value,
+    index: f64,
+    key: *const c_char,
+    length: usize,
+) -> f64 {
+    let Some(Value::Array(items)) = (unsafe { value.as_ref() }) else {
+        return f64::NAN;
+    };
+    if !(index >= 0.0 && index.fract() == 0.0) {
+        return f64::NAN;
+    }
+    // `as` saturates, so an index past any array just misses
+    shared_array_ref(items)
+        .get(index as usize)
+        .map_or(f64::NAN, |element| {
+            thaw_json_own_number(element, key, length)
+        })
+}
+
 /// `value[key].length` when `value` is a plain object whose field is a stored string or array, else NaN.
 #[no_mangle]
-pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char) -> f64 {
+pub extern "C" fn thaw_json_field_length(
+    value: *const Value,
+    key: *const c_char,
+    length: usize,
+) -> f64 {
     let Some(value @ Value::Object(_)) = (unsafe { value.as_ref() }) else {
         return f64::NAN;
     };
-    // SAFETY: compiled code passes a NUL-terminated key.
-    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    // SAFETY: compiled code passes a native key, with its byte length when it is a literal.
+    let bytes = unsafe { key_bytes(key, length) };
     if matches!(bytes, b"length" | b"size")
         || is_branded_wrapper(value)
         || error_ref(value).is_some()
@@ -9712,7 +9761,7 @@ pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char
     match value.as_object().and_then(|fields| fields.get(key)) {
         // a leading control byte marks a symbol or another wire value, not a string
         Some(Value::String(text)) if text.as_bytes().first().is_none_or(|byte| *byte >= b' ') => {
-            wtf8_decode_utf16(text.as_bytes()).len() as f64
+            utf16_length(text.as_bytes()) as f64
         }
         Some(Value::Array(items)) => shared_array_ref(items).len() as f64,
         _ => f64::NAN,
@@ -9807,6 +9856,10 @@ pub unsafe extern "C" fn thaw_json_as_bigint_decimal(value: *const Value) -> *co
 /// reads as `NaN`, matching real `Number(undefined)` -- so a missing key
 /// is neither `== 0` nor usable in arithmetic, exactly like real JS.
 fn json_to_number(value: &Value) -> f64 {
+    // the common case, ahead of the tests for the wrapper objects
+    if let Value::Number(number) = value {
+        return number.as_f64().unwrap_or(0.0);
+    }
     if let Some(number) = non_finite_number(value) {
         return number;
     }
@@ -12439,8 +12492,7 @@ pub unsafe extern "C" fn thaw_json_property_is_enumerable(
                 .is_some_and(|index| (index as usize) < text.encode_utf16().count()),
         ),
         Some(Value::Wtf8(bytes)) => u8::from(
-            array_index_key(&key)
-                .is_some_and(|index| (index as usize) < wtf8_decode_utf16(bytes).len()),
+            array_index_key(&key).is_some_and(|index| (index as usize) < utf16_length(bytes)),
         ),
         Some(value) => json_has_own_value(value, &key).into(),
         None => 0,
@@ -20227,6 +20279,21 @@ mod fused_destroy_tests {
         assert!(!a() && !b());
     }
 
+    /// A child remembered as acyclic is analysed again once a mutation makes it part of a cycle.
+    #[test]
+    fn a_cycle_made_after_an_acyclic_proof_is_severed() {
+        let root = object();
+        let child = object();
+        set(&child, "grandchild", object());
+        set(&root, "child", child.clone());
+        let (a, b) = (weak_of(&root), weak_of(&child));
+        unsafe { thaw_json_destroy(leak(root.clone())) };
+        set(&child, "back", root.clone());
+        drop(child);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!a() && !b());
+    }
+
     #[test]
     fn a_cycle_below_a_unique_root_is_severed_by_the_fallback() {
         reset_counts();
@@ -20780,7 +20847,7 @@ mod own_number_tests {
         let object = leak(serde_json_object_for_test());
         let read = |key: &str| {
             let key = std::ffi::CString::new(key).unwrap();
-            thaw_json_own_number(object, key.as_ptr())
+            thaw_json_own_number(object, key.as_ptr(), key.as_bytes().len())
         };
         assert_eq!(read("a"), 2.0);
         assert!(read("text").is_nan() && read("missing").is_nan() && read("length").is_nan());

@@ -604,3 +604,123 @@ fn length_of_an_any_array_or_string_matches_node() {
         "9 true 6 0\n0 true\n0 true\n7 false\nNaN false\nNaN false\nNaN false\n10\n2 3\nCannot read properties of null (reading 'length')\nNaN\n"
     );
 }
+
+/// `number += array[index].field` peeks in the array, and reads everything else as before.
+#[test]
+fn adding_a_field_of_an_array_element_matches_node() {
+    let source = r####"function main(): void {
+  const items: any = JSON.parse("[{\"id\":1},{\"id\":2.5,\"length\":4},{\"name\":\"x\"},{\"id\":false},{\"id\":true},{\"id\":null},[7],\"abc\"]");
+  for (let i = 0; i < items.length; i++) { let n = 10; try { n += items[i].id; console.log(i, n); } catch (e) { console.log(i, "threw"); } }
+  let m = 0; m += items[0].id; m += items[1].length; m += items[6].length; m += items[7].length; console.log(m);
+  const o: any = JSON.parse("{\"0\":{\"id\":3}}"); let k = 0; k += o[0].id; console.log(k);
+  let gets = 0; const g: any = [{}]; Object.defineProperty(g[0], "v", { get() { gets++; return 5; } }); let s = 0; s += g[0].v; console.log(s, gets);
+  for (const at of [1.5, -1, 100, NaN]) { let z = 0; try { z += items[at].id; console.log(z); } catch (e) { console.log((e as Error).message); } }
+  const u: any = undefined; try { let z = 0; z += u[0].id; console.log(z); } catch (e) { console.log((e as Error).message); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_a_field_of_an_array_element_matches_node"),
+        "0 11\n1 12.5\n2 NaN\n3 10\n4 11\n5 10\n6 NaN\n7 NaN\n9\n3\n5 1\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading '0')\n"
+    );
+}
+
+/// `number += a + b + c` of an `any` adds stored numbers without boxing a sum, and evaluates everything else.
+#[test]
+fn adding_a_chain_of_fields_into_a_number_matches_node() {
+    let source = r####"function main(): void {
+  const rows: any = JSON.parse("[{\"id\":1,\"name\":\"ab\",\"tags\":[1]},{\"id\":true,\"name\":\"c\",\"tags\":[]},{\"id\":2,\"tags\":[]},{\"id\":null,\"name\":[1,2,3],\"tags\":\"zz\"},{\"name\":\"\",\"tags\":[0]}]");
+  for (let i = 0; i < rows.length; i++) {
+    const it = rows[i]; let n = 100;
+    try { n += it.id + it.name.length + it.tags.length; console.log(i, n); } catch (e) { console.log(i, (e as Error).name); }
+  }
+  let it: any = rows[0]; let m = 0; const bump = (): number => { m = 1000; return 1; };
+  m += it.id + it.id; console.log(m);
+  const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; it = { id: 50 }; return 5; } });
+  let k = 0; k += g.v + it.id + it.id; console.log(k, gets);
+  const o: any = JSON.parse("{\"a\":1,\"b\":2}"); let t = bump(); t += o.a + o.b + o.a + o.b; console.log(t, m);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_a_chain_of_fields_into_a_number_matches_node"),
+        "0 104\n1 102\n2 TypeError\n3 105\n4 NaN\n2\n105 1\n7 1000\n"
+    );
+}
+
+#[test]
+fn adding_fields_of_a_const_any_passes_it_to_the_sum() {
+    let source = r#"
+        const top: any = JSON.parse('{"a":10,"b":20}');
+        function main(): void {
+            let t = 0; t += top.a + top.b; console.log(t);
+            const items: any = JSON.parse('[{"a":1,"n":"xy"},{"a":null,"n":"x"},{"n":[]}]');
+            let s = 0;
+            for (let i = 0; i < 3; i++) { const it = items[i]; s += it.a + it.n.length; console.log(s, it.a); }
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "adding_fields_of_a_const_any_passes_it_to_the_sum"), "30\n3 1\n4 null\nNaN undefined\n");
+}
+
+#[test]
+fn a_number_index_of_an_any_object_finds_its_js_key() {
+    let source = r#"
+        function main(): void {
+            const o: any = JSON.parse('{"0":"a","1.5":"b","-1":"c","1e+21":"d"}');
+            const keys = [0, -0, 1.5, -1, 1e21, 2];
+            for (let i = 0; i < keys.length; i++) console.log(o[keys[i]]);
+            const none: any = undefined;
+            try { console.log(none[1.5]); } catch (e) { console.log((e as Error).message); }
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "a_number_index_of_an_any_object_finds_its_js_key"),
+        "a\na\nb\nc\nd\nundefined\nCannot read properties of undefined (reading '1.5')\n"
+    );
+}
+
+/// `const x = any[i]` only read from is released at the end of its block; whatever it gave out stays valid.
+#[test]
+fn values_read_from_a_released_element_stay_valid() {
+    let source = r#"
+        let kept: any = null;
+        let self_: any = null;
+        function main(): void {
+            const items: any = JSON.parse('[{"a":1,"o":{"b":"x"}},{"a":2,"o":{"b":"y"}},{"a":3,"o":{"b":"z"}}]');
+            const names: any[] = [];
+            let s = 0;
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                it.a = it.a + 10;
+                s += it.a;
+                names.push(it.o);
+                kept = it.o.b;
+                if (i === 1) continue;
+                console.log(it.a, it.o.b);
+            }
+            for (let i = 0; i < items.length; i++) { const it = items[i]; self_ = it; }
+            for (let i = 0; i < items.length; i++) { const it = items[i]; names.push(() => it.a); }
+            for (let i = 0; i < 2000; i++) { const it = items[i % 3]; s += it.a; }
+            for (let i = 1; i < 2; i++) { function read() { return it.a; } const it = items[i]; names.push(read); }
+            console.log(names[names.length - 1]());
+            console.log(s, kept, self_.a, names[0].b, names[5](), JSON.stringify(items[0]));
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "values_read_from_a_released_element_stay_valid"),
+        "11 x\n13 z\n12\n24035 z 13 x 13 {\"a\":11,\"o\":{\"b\":\"x\"}}\n"
+    );
+}
+
+#[test]
+fn the_length_of_an_any_string_counts_utf16_units() {
+    let source = r#"
+        function main(): void {
+            const items: any = JSON.parse('[{"n":""},{"n":"abc"},{"n":"é€"},{"n":"😀a"}]');
+            let s = 0;
+            for (let i = 0; i < items.length; i++) { const it = items[i]; s += it.n.length; console.log(it.n.length, items[i].n["length"], s); }
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "the_length_of_an_any_string_counts_utf16_units"),
+        "0 0 0\n3 3 3\n2 2 5\n3 3 8\n"
+    );
+}

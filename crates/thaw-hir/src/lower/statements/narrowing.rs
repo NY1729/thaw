@@ -570,7 +570,10 @@ impl<'a> FnLowerer<'a> {
         let saved_generic_named_templates = self.generic_named_templates.clone();
         let saved_deferred_generic_binds = self.deferred_generic_binds.clone();
         let saved_native_method_values = self.native_method_values.clone();
-        let lowered = self.lower_stmts(stmts);
+        let mut lowered = self.lower_stmts(stmts);
+        if let Ok(body) = &mut lowered {
+            self.release_read_only_elements(stmts, body);
+        }
         self.bindings = saved;
         self.restore_narrowings(saved_narrowings);
         self.json_narrowings = saved_json_narrowings;
@@ -584,6 +587,42 @@ impl<'a> FnLowerer<'a> {
         self.deferred_generic_binds = saved_deferred_generic_binds;
         self.native_method_values = saved_native_method_values;
         lowered
+    }
+
+    /// `const x = any[i]` whose box never leaves the block (every use reads a property of it) is destroyed at
+    /// the block's end instead of staying in the arena until a collection. A block left early keeps it.
+    fn release_read_only_elements(&self, stmts: &[Stmt], body: &mut Vec<HirStmt>) {
+        if matches!(
+            body.last(),
+            Some(HirStmt::Return(_) | HirStmt::Throw(_) | HirStmt::Break | HirStmt::Continue)
+        ) {
+            return;
+        }
+        for (position, stmt) in stmts.iter().enumerate() {
+            let Stmt::Decl(Decl::Var(decl)) = stmt else {
+                continue;
+            };
+            let [declarator] = decl.decls.as_slice() else {
+                continue;
+            };
+            let (VarDeclKind::Const, Pat::Ident(ident)) = (decl.kind, &declarator.name) else {
+                continue;
+            };
+            let name = self.resolve_binding(ident.id.sym.as_ref());
+            let element = body.iter().any(|stmt| {
+                matches!(stmt, HirStmt::Let(found, HirType::Json, HirExpr::JsonIndex(..)) if *found == name)
+            });
+            if element && ReadOnlyUses::of(
+                ident.id.sym.as_ref(),
+                // earlier statements too: a hoisted function there can read it
+                stmts[..position].iter().chain(&stmts[position + 1..]),
+            ) {
+                body.push(HirStmt::Expr(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_release".into())),
+                    vec![HirExpr::Var(name)],
+                )));
+            }
+        }
     }
 
     /// JavaScript hoists a block's function declarations to its start. A
@@ -1854,6 +1893,41 @@ impl<'a> FnLowerer<'a> {
             }),
             _ => false,
         }
+    }
+
+    /// A finished body's loop and block locals (`for (const v of xs) return v`) left `self.scope` when their
+    /// statements were lowered. Brings them back to type and coerce the returns; hand the result to `self.scope`
+    /// afterwards, so closures built later do not capture them.
+    fn restore_body_locals(&mut self, body: &[HirStmt]) -> HashMap<Symbol, HirType> {
+        fn locals(statements: &[HirStmt], scope: &mut HashMap<Symbol, HirType>) {
+            for statement in statements {
+                match statement {
+                    HirStmt::Let(name, ty, _) => {
+                        scope.entry(name.clone()).or_insert_with(|| ty.clone());
+                    }
+                    HirStmt::If(_, then_body, else_body) => {
+                        locals(then_body, scope);
+                        locals(else_body, scope);
+                    }
+                    HirStmt::While(_, body) | HirStmt::Finally(body, _) => locals(body, scope),
+                    HirStmt::Try(body, _, catch_body, _) => {
+                        locals(body, scope);
+                        locals(catch_body, scope);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let saved = self.scope.clone();
+        locals(body, &mut self.scope);
+        saved
+    }
+
+    fn infer_body_return_type(&mut self, body: &[HirStmt]) -> Result<HirType, String> {
+        let saved = self.restore_body_locals(body);
+        let inferred = self.infer_return_type(body);
+        self.scope = saved;
+        inferred
     }
 
     fn infer_return_type(&self, body: &[HirStmt]) -> Result<HirType, String> {
@@ -3513,4 +3587,75 @@ mod thaw_binding_helper_controls {
         }
     }
 
+}
+
+/// Whether every mention of `name` is the object of a property read or write: not passed, stored, called on, or
+/// seen by a nested function.
+struct ReadOnlyUses<'a> {
+    name: &'a str,
+    escapes: bool,
+    /// inside a callee or a nested function, where any mention counts
+    strict: bool,
+}
+
+impl<'a> ReadOnlyUses<'a> {
+    fn of<'s>(name: &'a str, stmts: impl Iterator<Item = &'s Stmt>) -> bool {
+        use swc_ecma_visit::VisitWith;
+        let mut uses = Self { name, escapes: false, strict: false };
+        stmts.for_each(|stmt| stmt.visit_with(&mut uses));
+        !uses.escapes
+    }
+
+    fn strictly(&mut self, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.strict, true);
+        visit(self);
+        self.strict = outer;
+    }
+}
+
+impl swc_ecma_visit::Visit for ReadOnlyUses<'_> {
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        self.escapes |= ident.sym.as_ref() == self.name;
+    }
+
+    fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+        use swc_ecma_visit::VisitWith;
+        let own = matches!(member.obj.as_ref(), swc_ecma_ast::Expr::Ident(ident) if ident.sym.as_ref() == self.name);
+        if !own || self.strict {
+            member.obj.visit_with(self);
+        }
+        member.prop.visit_with(self);
+    }
+
+    fn visit_callee(&mut self, callee: &swc_ecma_ast::Callee) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| callee.visit_children_with(uses));
+    }
+
+    fn visit_opt_call(&mut self, call: &swc_ecma_ast::OptCall) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| call.callee.visit_with(uses));
+        call.args.visit_with(self);
+    }
+
+    fn visit_tagged_tpl(&mut self, tagged: &swc_ecma_ast::TaggedTpl) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| tagged.tag.visit_with(uses));
+        tagged.tpl.visit_with(self);
+    }
+
+    fn visit_function(&mut self, function: &swc_ecma_ast::Function) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| function.visit_children_with(uses));
+    }
+
+    fn visit_arrow_expr(&mut self, arrow: &swc_ecma_ast::ArrowExpr) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| arrow.visit_children_with(uses));
+    }
+
+    fn visit_class(&mut self, class: &swc_ecma_ast::Class) {
+        use swc_ecma_visit::VisitWith;
+        self.strictly(|uses| class.visit_children_with(uses));
+    }
 }

@@ -4946,60 +4946,170 @@ impl<'a> FnLowerer<'a> {
             return self.lower_add_into_number_general(lhs, rhs);
         }
         // a stored number is added directly, without a boxed sum or a `typeof` test. A field read is peeked in
-        // its object, so no box is made for the value either.
+        // its object, or in its array for `items[i].field`, so no box is made for the value either.
         let lhs_name = format!("__thaw_add_number_lhs_{}", self.next_binding);
         self.next_binding += 1;
-        let rhs_name = format!("__thaw_add_number_rhs_{}", self.next_binding);
-        self.next_binding += 1;
-        // `object.field` (bare, or in its null/undefined guard): `(object, peek, key, guards)`
+        if let Some(sum) = Self::stored_sum(&rhs) {
+            return self.lower_add_stored_sum_into_number(lhs_name, lhs, rhs, sum);
+        }
+        // `object.field` (bare, or in its null/undefined guard): `(object, peek, field, guards)`
         let read = match &rhs {
             HirExpr::JsonGet(object, field) => {
                 Some(((**object).clone(), "__thaw_json_own_number", field.clone(), Vec::new()))
             }
             _ => Self::peekable_read(&rhs),
         };
-        self.scope.insert(lhs_name.clone(), HirType::F64);
-        self.scope.insert(rhs_name.clone(), HirType::Json);
-        let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
-        let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
-        // the general `+` takes both operands as parameters of one function: capturing `right` would give the
-        // fast path the cost of a shared, rooted box too
-        let slow_lhs = format!("__thaw_add_slow_lhs_{}", self.next_binding);
-        let slow_rhs = format!("__thaw_add_slow_rhs_{}", self.next_binding);
-        self.next_binding += 1;
-        self.scope.insert(slow_lhs.clone(), HirType::F64);
-        self.scope.insert(slow_rhs.clone(), HirType::Json);
-        let slow_right = HirExpr::Var(slow_rhs.clone());
-        let (bound, peek, value) = match read {
-            Some((object, peek_name, field, guards)) => {
-                let key = HirExpr::Lit(HirLit::Str(field.clone()));
-                let value = if guards.is_empty() {
-                    HirExpr::JsonGet(Box::new(slow_right.clone()), field)
-                } else {
-                    guards.into_iter().fold(slow_right, |read, guard| HirExpr::Call(Box::new(guard), vec![read]))
-                };
-                (object, peek(peek_name, vec![right.clone(), key]), value)
+        // what the right operand is read from, evaluated after the left one
+        let mut operands = Vec::new();
+        if let Some((HirExpr::JsonIndex(array, index), "__thaw_json_own_number", ..)) = &read {
+            // only what can be read again in the slow path without being observed
+            if matches!(**array, HirExpr::Var(_))
+                && matches!(**index, HirExpr::Var(_) | HirExpr::Lit(_))
+                && self.infer_expr_type(array)? == HirType::Json
+                && self.infer_expr_type(index)? == HirType::F64
+            {
+                operands = vec![(HirType::Json, (**array).clone()), (HirType::F64, (**index).clone())];
             }
-            None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), slow_right),
+        }
+        let element = !operands.is_empty();
+        if !element {
+            let bound = read.as_ref().map_or_else(|| rhs.clone(), |read| read.0.clone());
+            operands.push((HirType::Json, bound));
+        }
+        // the general `+` takes its operands as parameters of one function: capturing them would give the fast
+        // path the cost of a shared, rooted box too
+        let mut fast = vec![HirParam { name: lhs_name.clone(), ty: HirType::F64 }];
+        let mut slow = vec![HirParam { name: format!("__thaw_add_slow_{}", self.next_binding), ty: HirType::F64 }];
+        for (ty, _) in &operands {
+            self.next_binding += 1;
+            fast.push(HirParam { name: format!("__thaw_add_number_rhs_{}", self.next_binding), ty: ty.clone() });
+            slow.push(HirParam { name: format!("__thaw_add_slow_{}", self.next_binding), ty: ty.clone() });
+        }
+        self.next_binding += 1;
+        for param in fast.iter().chain(&slow) {
+            self.scope.insert(param.name.clone(), param.ty.clone());
+        }
+        let var = |param: &HirParam| HirExpr::Var(param.name.clone());
+        let call = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
+        let slow_source = if element {
+            HirExpr::JsonIndex(Box::new(var(&slow[1])), Box::new(var(&slow[2])))
+        } else {
+            var(&slow[1])
         };
-        let general = self.lower_add_into_number_general(HirExpr::Var(slow_lhs.clone()), value)?;
-        let parameters =
-            vec![HirParam { name: slow_lhs, ty: HirType::F64 }, HirParam { name: slow_rhs, ty: HirType::Json }];
+        let (peek, value) = match read {
+            Some((_, peek, field, guards)) => {
+                let key = HirExpr::Lit(HirLit::Str(field.clone()));
+                let mut arguments: Vec<_> = fast[1..].iter().map(var).collect();
+                arguments.push(key);
+                let value = if guards.is_empty() {
+                    HirExpr::JsonGet(Box::new(slow_source), field)
+                } else {
+                    guards.into_iter().fold(slow_source, |read, guard| HirExpr::Call(Box::new(guard), vec![read]))
+                };
+                (call(if element { "__thaw_json_element_number" } else { peek }, arguments), value)
+            }
+            None => (call("__thaw_json_peek_number", vec![var(&fast[1])]), slow_source),
+        };
+        let general = self.lower_add_into_number_general(var(&slow[0]), value)?;
         let general_type = self.infer_expr_type_inner(&general)?;
         let general = HirExpr::Call(
-            Box::new(HirExpr::Lambda(Vec::new(), parameters, general_type, Box::new(general))),
-            vec![left.clone(), right],
+            Box::new(HirExpr::Lambda(Vec::new(), slow, general_type, Box::new(general))),
+            fast.iter().map(var).collect(),
         );
         let result = HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
-            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(peek))),
+            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(var(&fast[0])), Box::new(peek))),
             Box::new(general),
             HirType::F64,
         );
-        self.wrap_call_argument_bindings(
-            result,
-            &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, bound)],
-        )
+        let mut arguments = vec![lhs];
+        arguments.extend(operands.into_iter().map(|(_, source)| source));
+        Ok(HirExpr::Call(
+            Box::new(HirExpr::Lambda(Vec::new(), fast, HirType::F64, Box::new(result))),
+            arguments,
+        ))
+    }
+
+    /// `number += a.b + c.d.length + ...`: no operand or partial sum is boxed when all are stored numbers. The
+    /// right side is evaluated as written otherwise, so it is captured, not copied.
+    fn lower_add_stored_sum_into_number(
+        &mut self,
+        lhs_name: String,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        sum: HirExpr,
+    ) -> Result<HirExpr, String> {
+        self.scope.insert(lhs_name.clone(), HirType::F64);
+        let left = HirExpr::Var(lhs_name.clone());
+        let general = self.lower_add_into_number_general(left.clone(), rhs)?;
+        // a `const` cannot change while the right side runs, so it is passed, not captured: a capture makes a
+        // shared, rooted copy of a Json box, even one only the slow path reads
+        let mut referenced = BTreeSet::new();
+        collect_referenced_bindings(&general, &mut referenced);
+        collect_referenced_bindings(&sum, &mut referenced);
+        let mut params = vec![HirParam { name: lhs_name.clone(), ty: HirType::F64 }];
+        let mut captures = Vec::new();
+        for name in referenced.into_iter().filter(|name| *name != lhs_name) {
+            let Some(ty) = self.scope.get(&name).cloned() else {
+                continue;
+            };
+            let param = HirParam { name: name.clone(), ty };
+            if param.ty == HirType::Json && self.immutable_bindings.contains(&name) {
+                params.push(param);
+            } else {
+                captures.push(param);
+            }
+        }
+        let mut arguments: Vec<_> = params.iter().map(|param| HirExpr::Var(param.name.clone())).collect();
+        let lambda = |body, arguments| {
+            let lambda = HirExpr::Lambda(captures.clone(), params.clone(), HirType::F64, Box::new(body));
+            HirExpr::Call(Box::new(lambda), arguments)
+        };
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(sum.clone()), Box::new(sum.clone()))),
+            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(sum))),
+            Box::new(lambda(general, arguments.clone())),
+            HirType::F64,
+        );
+        arguments[0] = lhs;
+        Ok(lambda(result, arguments))
+    }
+
+    /// The number a `lower_add_json_guarded` result would have when all its operands are stored numbers: an
+    /// expression of peeks only (NaN otherwise), over variables. `None` for every other shape.
+    fn stored_sum(value: &HirExpr) -> Option<HirExpr> {
+        let HirExpr::Call(callee, arguments) = value else {
+            return None;
+        };
+        let (HirExpr::Lambda(_, params, _, body), [bound]) = (callee.as_ref(), arguments.as_slice()) else {
+            return None;
+        };
+        let ([param], HirExpr::Conditional(test, ..)) = (params.as_slice(), body.as_ref()) else {
+            return None;
+        };
+        let HirExpr::BinOp(BinOp::EqEqEq, sum, _) = test.as_ref() else {
+            return None;
+        };
+        let HirExpr::BinOp(BinOp::Add, left, right) = sum.as_ref() else {
+            return None;
+        };
+        if !param.name.starts_with("__thaw_add_stored_lhs_") {
+            return None;
+        }
+        let HirExpr::Call(peek, operands) = left.as_ref() else {
+            return None;
+        };
+        let left = match bound {
+            HirExpr::Var(_) => {
+                let mut operands = operands.clone();
+                operands[0] = bound.clone();
+                HirExpr::Call(peek.clone(), operands)
+            }
+            // a nested sum, which the left peek reads as a plain value
+            _ if operands.len() == 1 => Self::stored_sum(bound)?,
+            _ => return None,
+        };
+        Some(HirExpr::BinOp(BinOp::Add, Box::new(left), right.clone()))
     }
 
     /// `any + any`: two stored numbers are added directly. The right operand must be a variable or a field read

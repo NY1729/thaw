@@ -6068,3 +6068,34 @@ fn shared_microtask_queue_runs_js_jobs_in_enqueue_order() {
     .join()
     .unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn console_write_waits_for_room_on_a_non_blocking_pipe() {
+    let mut ends = [0; 2];
+    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+    let [read_end, write_end] = ends;
+    assert_eq!(
+        unsafe { libc::fcntl(write_end, libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (mut total, mut chunk) = (0, [0u8; 4096]);
+        loop {
+            let count = unsafe { libc::read(read_end, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if count <= 0 {
+                break;
+            }
+            total += count as usize;
+        }
+        unsafe { libc::close(read_end) };
+        total
+    });
+    let text = std::ffi::CString::new(vec![b'x'; 1 << 20]).unwrap();
+    unsafe {
+        thaw_console_write(text.as_ptr(), write_end, false);
+        libc::close(write_end);
+    }
+    assert_eq!(reader.join().unwrap(), 1 << 20);
+}
