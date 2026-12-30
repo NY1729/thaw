@@ -236,6 +236,9 @@ struct TypedDecodeScope {
 fn track_typed_decode_child(value: *mut Value) -> *mut Value {
     TYPED_DECODE_SCOPES.with(|scopes| {
         let mut scopes = scopes.borrow_mut();
+        if scopes.is_empty() {
+            return;
+        }
         if scopes.iter().any(|scope| {
             scope
                 .as_ref()
@@ -3078,7 +3081,7 @@ fn reset_arena_owned_json_roots(tracing: bool) {
         };
         thaw_arena::forget_references(value);
         // a lent cell has no handles: only the table's reference ends
-        if let Some(cell) = LENT_CELLS.with(|lent| lent.borrow_mut().remove(&value)) {
+        if let Some(cell) = unlend(value) {
             unsafe { thaw_json_destroy(Rc::into_raw(cell).cast_mut()) };
             continue;
         }
@@ -5461,8 +5464,12 @@ pub extern "C" fn thaw_json_brand_wrapper_if(
 }
 
 fn is_branded_wrapper(value: &Value) -> bool {
-    object_identity_key(value)
-        .is_some_and(|identity| WRAPPER_BRANDS.with(|brands| brands.borrow().contains(&identity)))
+    object_identity_key(value).is_some_and(|identity| {
+        WRAPPER_BRANDS.with(|brands| {
+            let brands = brands.borrow();
+            !brands.is_empty() && brands.contains(&identity)
+        })
+    })
 }
 
 /// The bytes of a branded Buffer wrapper (`{"type":"Buffer","data":[...]}`), or `None` for
@@ -9335,9 +9342,24 @@ fn share_element(slot: &Slot) -> *mut Value {
     }
 }
 
+const RECENT_LENT: usize = 8192;
+
+thread_local! {
+    // Addresses known to be in `LENT_CELLS`, so a repeat read of an element costs one load instead of a hash probe.
+    // The reset clears an entry before the table drops its cell.
+    static RECENTLY_LENT: [Cell<usize>; RECENT_LENT] = const { [const { Cell::new(0) }; RECENT_LENT] };
+}
+
+fn recent_slot(address: usize) -> usize {
+    (address >> 4) & (RECENT_LENT - 1)
+}
+
 /// A handle that costs nothing to drop: `thaw_json_destroy` ignores it.
 fn lend(cell: &Rc<Value>) -> *mut Value {
     let raw = Rc::as_ptr(cell).cast_mut();
+    if RECENTLY_LENT.with(|recent| recent[recent_slot(raw as usize)].get() == raw as usize) {
+        return raw;
+    }
     let new = LENT_CELLS.with(|lent| match lent.borrow_mut().entry(raw as usize) {
         std::collections::hash_map::Entry::Occupied(_) => false,
         std::collections::hash_map::Entry::Vacant(entry) => {
@@ -9345,6 +9367,7 @@ fn lend(cell: &Rc<Value>) -> *mut Value {
             true
         }
     });
+    RECENTLY_LENT.with(|recent| recent[recent_slot(raw as usize)].set(raw as usize));
     if new {
         // the cell can outlive its container until a reset, so it has to bring one closer
         thaw_arena::note_external_bytes(64);
@@ -9354,7 +9377,20 @@ fn lend(cell: &Rc<Value>) -> *mut Value {
 }
 
 fn is_lent(value: *const Value) -> bool {
-    LENT_CELLS.with(|lent| lent.borrow().contains_key(&(value as usize)))
+    let address = value as usize;
+    RECENTLY_LENT.with(|recent| recent[recent_slot(address)].get() == address)
+        || LENT_CELLS.with(|lent| lent.borrow().contains_key(&address))
+}
+
+/// Takes the table's reference back, if it holds one.
+fn unlend(address: usize) -> Option<Rc<Value>> {
+    RECENTLY_LENT.with(|recent| {
+        let slot = &recent[recent_slot(address)];
+        if slot.get() == address {
+            slot.set(0);
+        }
+    });
+    LENT_CELLS.with(|lent| lent.borrow_mut().remove(&address))
 }
 
 #[no_mangle]
