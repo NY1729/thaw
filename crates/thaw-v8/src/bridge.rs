@@ -386,8 +386,19 @@ fn thrown_value(packet: &thaw_arena::exception::ExceptionPacket, text: &str) -> 
             return None;
         }
         // the handle is kept across the packet's release; the script releases it
-        if packet.bigint != 0 && crate::handles::retain(packet.bigint) {
-            return Some(format!("\u{4}h{}", packet.bigint));
+        let tracked =
+            host_symbol(c"thaw_json_borrowed_tracked_handle_id").map_or(0, |read| {
+                // SAFETY: thaw-std's function of that name, which reads only a tracked Json root.
+                unsafe {
+                    std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> u64>(
+                        read,
+                    )(packet.object as *const c_void)
+                }
+            });
+        // the lookup can miss on another thread: the throwing one recorded the id in `bigint`
+        let id = if tracked != 0 { tracked } else { packet.bigint };
+        if id != 0 && crate::handles::retain(id) {
+            return Some(format!("\u{4}h{id}"));
         }
         let read = host_symbol(c"thaw_json_borrowed_tracked_error_text")?;
         // SAFETY: thaw-std's function of that name, which reads only a tracked Json root.

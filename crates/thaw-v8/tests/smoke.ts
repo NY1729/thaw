@@ -34,6 +34,20 @@ loadScript(`globalThis.thrown = (f) => { try { f(); } catch (e) { return typeof 
 const throws: any = getDynamicValue("thrown");
 console.log(String(throws(() => { throw new RangeError("native"); })));
 console.log(String(throws(() => { throw 7; })));
+// errors keep their identity and properties across the boundary
+loadScript(`
+  globalThis.kept = [];
+  globalThis.keep = (e) => { globalThis.kept.push(e); return globalThis.kept[0] === e; };
+  globalThis.give = (f) => f(Object.assign(new Error("given"), { code: "E_GIVEN" }));
+  globalThis.codeOf = (f) => { try { f(); } catch (e) { return String(e.code); } };
+`);
+const own = new Error("mine");
+const keep: any = getDynamicValue("keep");
+console.log(Boolean(keep(own)), Boolean(keep(own)));
+const codeOf: any = getDynamicValue("codeOf");
+const give: any = getDynamicValue("give");
+give((err: any) => { console.log(String(codeOf(() => { throw err; }))); });
+process.once("beforeExit", () => console.log("beforeExit"));
 // ticks queued by a call wait for the main module to finish
 loadScript(`globalThis.later = () => { process.nextTick(() => console.log("tick")); };`);
 callDynamic("later", JSON.parse("[]"));
