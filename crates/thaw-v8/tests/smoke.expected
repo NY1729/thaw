@@ -22,5 +22,6 @@ tick
 received 4194304 bytes, then eof
 server connect a:1
 client connect 200
+held listening
 beforeExit
 exit 0

@@ -12,7 +12,7 @@ class Timeout {
     this.ms = ms > 0 ? ms : 0; this.every = every; this.refed = true; this._destroyed = false;
     this.run = () => {
       this.armed = false;
-      try { f.call(this); } finally { if (!every && !this.armed) this.destroy(); }
+      try { Reflect.apply(f, this, []); } finally { if (!every && !this.armed) this.destroy(); }
     };
     this.arm();
   }
@@ -29,7 +29,7 @@ class Timeout {
 class Immediate extends Timeout {}
 const timer = (name, every, Type = Timeout) => (f, ms, ...args) => {
   if (typeof f !== 'function') throw Object.assign(new TypeError(`The "callback" argument of ${name} must be of type function`), { code: 'ERR_INVALID_ARG_TYPE' });
-  return new Type(args.length ? function () { f.apply(this, args); } : f, ms, every);
+  return new Type(args.length ? function () { Reflect.apply(f, this, args); } : f, ms, every);
 };
 globalThis.setTimeout = timer('setTimeout', false);
 globalThis.setInterval = timer('setInterval', true);

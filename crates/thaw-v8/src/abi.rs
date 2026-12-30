@@ -663,13 +663,18 @@ pub unsafe extern "C" fn thaw_tjs_call_method_handle_graph_args_result(
 pub unsafe extern "C" fn thaw_tjs_call_selected_method_graph_result(
     receiver: u64,
     selected: u64,
-    _name: *const c_char,
+    name: *const c_char,
     args: *const c_char,
 ) -> ThawResult {
-    texts!(plain, args);
+    texts!(plain, name, args);
     graph(bridge::text(
         "selectedGraph",
-        &[id(receiver), id(selected), Arg::Text(&args)],
+        &[
+            id(receiver),
+            id(selected),
+            Arg::Text(&name),
+            Arg::Text(&args),
+        ],
     ))
 }
 
@@ -677,14 +682,19 @@ pub unsafe extern "C" fn thaw_tjs_call_selected_method_graph_result(
 pub unsafe extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
     receiver: u64,
     selected: u64,
-    _name: *const c_char,
+    name: *const c_char,
     args: *const c_char,
     _defer: bool,
 ) -> HandleResult {
-    texts!(handle, args);
+    texts!(handle, name, args);
     handle(bridge::number(
         "selectedHandle",
-        &[id(receiver), id(selected), Arg::Text(&args)],
+        &[
+            id(receiver),
+            id(selected),
+            Arg::Text(&name),
+            Arg::Text(&args),
+        ],
     ))
 }
 
