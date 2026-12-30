@@ -808,3 +808,25 @@ fn values_read_and_only_tested_are_released_safely() {
         "{\"v\":1}\"n\";\"none\"undefined; 600\n"
     );
 }
+
+/// Without an accessor anywhere in the program the lookups are dropped and a fresh object can disappear.
+#[test]
+fn fields_of_objects_that_do_not_escape_read_as_written() {
+    let source = r#"
+        interface P { x: number; y: number }
+        function make(i: number): P { return { x: i, y: i + 1 }; }
+        function main(): void {
+            let s = 0;
+            const kept: P[] = [];
+            for (let i = 0; i < 100000; i++) { const p = make(i); s += p.x + p.y; if (i % 40000 === 0) kept.push(p); }
+            const q = make(1);
+            q.x = 5;
+            Object.freeze(q);
+            console.log(s, kept.length, kept[2].y, q.x + q.y);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "fields_of_objects_that_do_not_escape_read_as_written"),
+        "10000000000 3 80001 7\n"
+    );
+}
