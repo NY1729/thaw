@@ -2389,14 +2389,9 @@ thread_local! {
     /// Bumped by every mutation of a Json container (and by the typed-side adoption in `native_links::pull`):
     /// `release_isolated_json_cycles` trusts an "acyclic" verdict only for the epoch it was computed in.
     static GRAPH_EPOCH: Cell<u64> = const { Cell::new(0) };
-    /// The last root `release_isolated_json_cycles` proved acyclic, with the epoch of that proof. A `Weak` keeps the
-    /// allocation (so its address cannot be reused by another container) without counting as a strong reference.
-    static ACYCLIC_ROOT: RefCell<Option<(AcyclicRoot, u64)>> = const { RefCell::new(None) };
-}
-
-enum AcyclicRoot {
-    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
-    Object(std::rc::Weak<SharedValue<Fields>>),
+    /// Containers proved to reach no cycle, at the graph epoch of the proof. A cycle can only be made by a mutation,
+    /// which moves the epoch on, so a container reusing an address within one epoch has no cycle either.
+    static ACYCLIC: RefCell<(u64, PtrSet)> = RefCell::default();
 }
 
 fn bump_graph_epoch() {
@@ -4782,30 +4777,29 @@ fn graph_is_acyclic(
     removed == nodes.len()
 }
 
-fn remember_acyclic(root: &Value) {
-    let root = match root {
-        Value::Array(items) => AcyclicRoot::Array(Rc::downgrade(items)),
-        Value::Object(fields) => AcyclicRoot::Object(Rc::downgrade(fields)),
-        _ => return,
-    };
+fn remember_acyclic(containers: impl Iterator<Item = usize>) {
     let epoch = GRAPH_EPOCH.with(Cell::get);
-    ACYCLIC_ROOT.with(|slot| *slot.borrow_mut() = Some((root, epoch)));
+    ACYCLIC.with(|proved| {
+        let mut proved = proved.borrow_mut();
+        if proved.0 != epoch {
+            proved.0 = epoch;
+            proved.1.clear();
+        }
+        proved.1.extend(containers);
+    });
 }
 
-/// True when `root` is the container last proved acyclic and no Json container was mutated since.
+/// True when `root` was proved to reach no cycle and no Json container was mutated since.
 fn acyclic_verdict_holds(root: &Value) -> bool {
     if PROTOTYPES.with(|table| !table.borrow().is_empty()) {
         return false;
     }
     let epoch = GRAPH_EPOCH.with(Cell::get);
-    ACYCLIC_ROOT.with(|slot| match (&*slot.borrow(), root) {
-        (Some((AcyclicRoot::Array(known), known_epoch)), Value::Array(items)) => {
-            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(items))
-        }
-        (Some((AcyclicRoot::Object(known), known_epoch)), Value::Object(fields)) => {
-            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(fields))
-        }
-        _ => false,
+    object_identity_key(root).is_some_and(|identity| {
+        ACYCLIC.with(|proved| {
+            let proved = proved.borrow();
+            proved.0 == epoch && proved.1.contains(&identity)
+        })
     })
 }
 
@@ -4884,8 +4878,9 @@ fn sever_isolated_json_graph(
         })
         && graph_is_acyclic(&nodes, &edges, &internal)
     {
-        if let Some(root) = verdict_root {
-            remember_acyclic(root);
+        if verdict_root.is_some() {
+            // every part of an acyclic graph is acyclic
+            remember_acyclic(nodes.keys().copied());
         }
         return;
     }
@@ -20278,6 +20273,21 @@ mod fused_destroy_tests {
         let child = object();
         set(&root, "child", child.clone());
         let (a, b) = (weak_of(&root), weak_of(&child));
+        set(&child, "back", root.clone());
+        drop(child);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!a() && !b());
+    }
+
+    /// A child remembered as acyclic is analysed again once a mutation makes it part of a cycle.
+    #[test]
+    fn a_cycle_made_after_an_acyclic_proof_is_severed() {
+        let root = object();
+        let child = object();
+        set(&child, "grandchild", object());
+        set(&root, "child", child.clone());
+        let (a, b) = (weak_of(&root), weak_of(&child));
+        unsafe { thaw_json_destroy(leak(root.clone())) };
         set(&child, "back", root.clone());
         drop(child);
         unsafe { thaw_json_destroy(leak(root)) };
