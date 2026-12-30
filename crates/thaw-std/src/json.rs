@@ -1316,19 +1316,29 @@ pub(crate) enum Value {
     Bytes(Rc<BytesRef>),
 }
 
-/// A container element: an immutable, shared cell.
+/// A container element. Scalars that cost nothing to copy sit in the container; anything else is a shared cell, so a
+/// handle on it needs no copy.
 #[derive(Clone)]
-pub(crate) struct Slot(Rc<Value>);
+pub(crate) enum Slot {
+    Inline(Value),
+    Cell(Rc<Value>),
+}
 impl std::ops::Deref for Slot {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => cell,
+        }
     }
 }
 /// Writing to an element copies a cell that is also held elsewhere, so an element stays an independent value.
 impl std::ops::DerefMut for Slot {
     fn deref_mut(&mut self) -> &mut Value {
-        Rc::make_mut(&mut self.0)
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => Rc::make_mut(cell),
+        }
     }
 }
 impl FromIterator<Value> for Vec<Slot> {
@@ -1337,14 +1347,25 @@ impl FromIterator<Value> for Vec<Slot> {
     }
 }
 impl Slot {
-    /// Moves the value out of its cell; copies it only while the cell is still shared.
+    /// Moves the value out; copies it only while its cell is still shared.
     pub(crate) fn into_value(self) -> Value {
-        Rc::try_unwrap(self.0).unwrap_or_else(|shared| (*shared).clone())
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => Rc::try_unwrap(cell).unwrap_or_else(|shared| (*shared).clone()),
+        }
+    }
+
+    /// Whether something besides its container holds this element.
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Cell(cell) if Rc::strong_count(cell) > 1)
     }
 }
 impl From<Value> for Slot {
     fn from(value: Value) -> Self {
-        Self(Rc::new(value))
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Self::Inline(value),
+            _ => Self::Cell(Rc::new(value)),
+        }
     }
 }
 
@@ -3046,11 +3067,14 @@ fn reset_arena_owned_json_roots(tracing: bool) {
                 None
             }
         });
-        if removed.is_none() {
+        let Some((_, _, _, handles)) = removed else {
             continue;
-        }
+        };
         thaw_arena::forget_references(value);
-        unsafe { thaw_json_destroy(value as *mut Value) };
+        // one reference to the cell for each handle
+        for _ in 0..handles {
+            unsafe { thaw_json_destroy(value as *mut Value) };
+        }
     }
 }
 
@@ -4968,7 +4992,7 @@ fn sever_isolated_json_graph(
     // A handle on an element cell does not show in its container's count.
     for node in nodes.values() {
         node.for_each_slot(|slot| {
-            if Rc::strong_count(&slot.0) > 1 {
+            if slot.is_shared() {
                 pending.extend(object_identity_key(slot));
             }
         });
@@ -9277,15 +9301,16 @@ pub extern "C" fn thaw_json_stringify_keys_string_space(
     stringify_with_keys(value, keys, presence, &indent)
 }
 
-/// A handle on a container element without copying it. An absent or null one gets its own cell: a later write
-/// through the handle (`thaw_json_get_mut`) replaces it in place.
+/// A handle on a container element, sharing its cell when it has one. A host or napi-undefined one gets its own: a
+/// later write through the handle (`thaw_json_get_mut`) replaces it in place.
 #[track_caller]
 fn share_element(slot: &Slot) -> *mut Value {
-    if matches!(**slot, Value::Null | Value::Host(_)) || is_napi_undefined(slot) {
-        leak((**slot).clone())
-    } else {
-        JSON_BOXES_CREATED.with(|c| c.set(c.get() + 1));
-        adopt(slot.0.clone())
+    match slot {
+        Slot::Cell(cell) if !matches!(**cell, Value::Host(_)) && !is_napi_undefined(cell) => {
+            JSON_BOXES_CREATED.with(|c| c.set(c.get() + 1));
+            adopt(cell.clone())
+        }
+        _ => leak((**slot).clone()),
     }
 }
 
@@ -19527,6 +19552,32 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_ends_every_handle_on_a_cell() {
+        std::thread::spawn(|| {
+            let root = parse(r#"{"child":{}}"#);
+            let Value::Object(fields) = (unsafe { &*root }) else {
+                unreachable!()
+            };
+            let Some(Slot::Cell(cell)) = shared_object_ref(fields).get(b"child".as_slice()) else {
+                unreachable!()
+            };
+            let cell = cell.clone();
+            let first = thaw_json_get(root, c"child".as_ptr());
+            wait_as_json_root(first);
+            register_waiting_json_roots();
+            assert_eq!(thaw_json_get(root, c"child".as_ptr()), first);
+            wait_as_json_root(first);
+            register_waiting_json_roots();
+            assert_eq!(Rc::strong_count(&cell), 4);
+            thaw_arena::thaw_arena_reset();
+            // the test's and the container's
+            assert_eq!(Rc::strong_count(&cell), 2);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn typed_decode_scope_tracks_dynamic_retains_merges_and_excludes_reentry() {
         std::thread::spawn(|| {
             HOST_RELEASES.with(|count| count.set(0));
@@ -19570,7 +19621,9 @@ mod tests {
                 unreachable!()
             };
             // the child handle shares the element's cell
-            let cell = &shared_array_ref(items)[0].0;
+            let Slot::Cell(cell) = &shared_array_ref(items)[0] else {
+                unreachable!()
+            };
             let before = Rc::strong_count(cell);
             thaw_json_typed_decode_scope_begin();
             thaw_json_typed_decode_scope_begin();
