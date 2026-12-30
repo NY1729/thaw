@@ -529,3 +529,22 @@ fn tags_of_a_dropped_realm_are_forgotten() {
         "only the test holds the object"
     );
 }
+
+#[test]
+fn releasing_a_handle_from_a_late_thread_local_destructor_does_not_abort() {
+    struct Late(std::cell::Cell<i64>);
+    impl Drop for Late {
+        fn drop(&mut self) {
+            thaw_tjs_release_handle(self.0.get());
+        }
+    }
+    thread_local!(static LATE: Late = const { Late(std::cell::Cell::new(0)) });
+    std::thread::spawn(|| {
+        // Registered before the handle tables, so destroyed after them.
+        LATE.with(|_| ());
+        let handle = crate::host::store_handle(0, Value::Undefined);
+        LATE.with(|late| late.0.set(handle as i64));
+    })
+    .join()
+    .unwrap();
+}
