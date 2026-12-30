@@ -36,3 +36,15 @@ function main(): void { console.log(join4("a", "b", "c", "d")); }
     assert_eq!(body.matches("call ptr @thaw_arena_alloc").count(), 1, "{body}");
     assert!(!body.contains("closure_alloc"), "{body}");
 }
+
+// `+=` on `any` is binary `+`: an object operand (a Buffer, an array) concatenates. Expected output from node 22.
+#[test]
+fn compound_add_on_any_objects_concatenates_like_binary_add() {
+    let source = r##"function main(): void {
+  let r: any = Buffer.alloc(0); const add = (d: any) => { r += d; }; add(Buffer.from('xy')); console.log(r.toString());
+  const o: any = JSON.parse('{"o":{},"l":[1,2],"n":1}'); let q: any = o.o; q += o.l; console.log(q);
+  let n: any = o.n; n += o.n; console.log(n);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_compound_add"), "xy\n[object Object]1,2\n2\n");
+}
