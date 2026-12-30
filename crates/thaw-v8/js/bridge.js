@@ -68,6 +68,9 @@
   };
   // `\u0001name\u0001message`, or thaw-arena's tagged `\u0001name\u0001\u001eE1:<units>:<units|->:message[original]`
   // (error_wire.rs), then `\u0003code` and `\u0005<json own properties>`
+  // one script Error per native Error (the bag's `\0id`), so a repeat crossing is the same object
+  // ponytail: a freed native id reused by an Error with the same name and message gives the old object
+  const natives = new Map();
   const fromFramed = (text) => {
     if (text[0] === U2) text = text.slice(1);
     if (text[0] !== U1) return new Error(text);
@@ -86,13 +89,17 @@
       message = end < 0 ? rest : rest.slice(0, end);
       suffix = end < 0 ? '' : rest.slice(end);
     }
+    const segment = (mark) => suffix.split(mark)[1]?.split(/[\u0002-\u0006]/)[0];
+    const code = segment(U3), bag = segment('\u0005');
+    const fields = bag ? JSON.parse(bag) : {}, id = fields['\0id'];
+    const cached = natives.get(id)?.deref();
+    if (cached && cached.name === name && cached.message === message) return cached;
     const Type = typeof globalThis[name] === 'function' && globalThis[name].prototype instanceof Error ? globalThis[name] : Error;
     const error = new Type(message);
     if (error.name !== name) Object.defineProperty(error, 'name', { value: name, writable: true, configurable: true });
-    const segment = (mark) => suffix.split(mark)[1]?.split(/[\u0002-\u0006]/)[0];
-    const code = segment(U3), bag = segment('\u0005');
     if (code !== undefined) error.code = code;
-    if (bag) for (const [k, v] of Object.entries(JSON.parse(bag))) if (k[0] !== '\0') error[k] = v;
+    for (const [k, v] of Object.entries(fields)) if (k[0] !== '\0') error[k] = v;
+    if (id >= 1) natives.set(id, new WeakRef(error));
     return error;
   };
 
@@ -132,12 +139,14 @@
 
   // ----- graph wire -> values -----
   const symbolText = (s) => (typeof s === 'string' && s.startsWith('\u001f@@') ? Symbol[s.slice(3)] ?? s : s);
+  // a wire string that is a framed native Error revives; anything else is itself
+  const revive = (s) => (typeof s === 'string' && s[0] === U1 && s[1] !== undefined && s.indexOf(U1, 1) > 0 ? fromFramed(s) : symbolText(s));
   const wellKnown = (s) => typeof s === 'symbol' && s.description?.startsWith('Symbol.');
   const decode = (text) => {
     const { root, nodes } = JSON.parse(text);
     const memo = [];
     const token = (t) => {
-      if ('v' in t) return symbolText(t.v);
+      if ('v' in t) return revive(t.v);
       if ('r' in t) return node(t.r);
       if ('u' in t || 'h' in t) return undefined;
       if ('nf' in t) return Number(t.nf);
@@ -376,8 +385,16 @@
   };
 
   // ----- JSON-text boundary (typed calls) -----
+  // `{k, b64 | data}` (compiled bytes as a copy) or `{x}` (the store aliased)
+  const bytesOf = ({ x, k, b64, data }) => {
+    if (x) return external(x);
+    const bytes = b64 === undefined ? Uint8Array.from(data ?? []) : new Uint8Array(Buffer.from(b64, 'base64'));
+    if (k === 'ArrayBuffer') return bytes.buffer;
+    if (k === 'DataView') return new DataView(bytes.buffer);
+    return k === 'Uint8Array' ? bytes : Buffer.from(bytes.buffer);
+  };
   const fromJson = (v, dates) => {
-    if (typeof v === 'string') return v[0] === U1 && v[1] !== undefined && v.indexOf(U1, 1) > 0 ? fromFramed(v) : symbolText(v);
+    if (typeof v === 'string') return revive(v);
     if (typeof v !== 'object' || v === null) return v;
     if (Array.isArray(v)) {
       const out = new Array(v.length);
@@ -392,7 +409,13 @@
     if (only === '__thaw_tjs_map__') return new Map(fromJson(v[only], dates));
     if (only === '__thaw_tjs_set__') return new Set(fromJson(v[only], dates));
     if (only === '$__thaw_napi_undefined$') return undefined;
-    if (only === '__thaw_tjs_bytes__' && v[only].x) return external(v[only].x);
+    if (only === '__thaw_regexp__') {
+      const { source, flags, lastIndex } = v[only];
+      const re = new RegExp(source, flags);
+      re.lastIndex = lastIndex ?? 0;
+      return re;
+    }
+    if (only === '__thaw_tjs_bytes__') return bytesOf(v[only]);
     if ('__thaw_tjs_date__' in v) {
       const n = v.__thaw_tjs_id__;
       if (n !== undefined && dates.has(n)) return dates.get(n);
@@ -401,7 +424,8 @@
       return date;
     }
     const out = {};
-    for (const key of keys) Object.defineProperty(out, symbolText(key), { value: fromJson(v[key], dates), writable: true, enumerable: true, configurable: true });
+    if (v.__thaw_tjs_nullproto__ === true) Object.setPrototypeOf(out, null);
+    for (const key of keys) if (key !== '__thaw_tjs_nullproto__') Object.defineProperty(out, symbolText(key), { value: fromJson(v[key], dates), writable: true, enumerable: true, configurable: true });
     return out;
   };
   const toJson = (v, depth = 0) => {
@@ -605,6 +629,7 @@
   // ----- compiled callbacks -----
   const identities = new Map();
   const callback = (key, params, hasRest, jsvalueMask, errorMask, make) => {
+    'use strict'; // a callback called with no receiver sees `this` as undefined, as a module's function does
     const cached = identities.get(key);
     if (cached) return store(cached);
     const f = function (...args) {

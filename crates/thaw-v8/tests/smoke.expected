@@ -12,6 +12,8 @@ TypeError: boom
 {"name":"made"}
 object native
 number 7
+true true
+E_GIVEN
 main
 child 5
 7
@@ -21,4 +23,5 @@ received 4194304 bytes, then eof
 server connect a:1
 client connect 200
 held listening
+beforeExit
 exit 0

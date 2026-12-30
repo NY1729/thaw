@@ -528,16 +528,26 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
 
 /// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
 pub(crate) fn run_loop(scope: Scope) -> i32 {
-    while loop_turn(scope) {}
-    // an uncaught error ends the process here, as in Node: a live server would otherwise keep compiled code's
-    // terminal loop going
-    if let Some(status) = EXIT.take() {
-        let _ = std::io::stdout().flush();
-        std::process::exit(status);
-    }
-    // compiled code still has work: not the end yet
-    if pending() || crate::bridge::native_work_pending() || crate::bridge::native_failed() {
-        return 0;
+    loop {
+        while loop_turn(scope) {}
+        // an uncaught error ends the process here, as in Node: a live server would otherwise keep compiled
+        // code's terminal loop going
+        if let Some(status) = EXIT.take() {
+            let _ = std::io::stdout().flush();
+            std::process::exit(status);
+        }
+        // compiled code still has work: not the end yet
+        if pending() || crate::bridge::native_work_pending() || crate::bridge::native_failed() {
+            return 0;
+        }
+        // `beforeExit`, again for as long as its listeners bring the loop back to life
+        if let Some(emit) = global_function(scope, "__thaw_before_exit_event") {
+            turn(scope, &emit);
+        }
+        drain(scope);
+        if !(pending() || crate::bridge::native_work_pending()) {
+            break;
+        }
     }
     exit_event(scope)
 }

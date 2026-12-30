@@ -12,7 +12,7 @@ class Timeout {
     this.ms = ms > 0 ? ms : 0; this.every = every; this.refed = true; this._destroyed = false;
     this.run = () => {
       this.armed = false;
-      try { f(); } finally { if (!every && !this.armed) this.destroy(); }
+      try { Reflect.apply(f, this, []); } finally { if (!every && !this.armed) this.destroy(); }
     };
     this.arm();
   }
@@ -28,8 +28,8 @@ class Timeout {
 }
 class Immediate extends Timeout {}
 const timer = (name, every, Type = Timeout) => (f, ms, ...args) => {
-  if (typeof f !== 'function') throw new TypeError(`The "callback" argument of ${name} must be of type function`);
-  return new Type(args.length ? () => f(...args) : f, ms, every);
+  if (typeof f !== 'function') throw Object.assign(new TypeError(`The "callback" argument of ${name} must be of type function`), { code: 'ERR_INVALID_ARG_TYPE' });
+  return new Type(args.length ? function () { Reflect.apply(f, this, args); } : f, ms, every);
 };
 globalThis.setTimeout = timer('setTimeout', false);
 globalThis.setInterval = timer('setInterval', true);
@@ -70,14 +70,16 @@ globalThis.__thaw_run_ticks = () => {
   return ran;
 };
 // drained by the host only (never from inside a microtask), after the pending microtasks
-const nextTick = (f, ...args) => { ticks.push([f, args]); };
+const nextTick = (f, ...args) => {
+  if (typeof f !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
+  ticks.push([f, args]);
+};
 globalThis.process = {
   env: {}, argv: ['thaw'], version: 'v22.23.1',
   // the fields thaw-js reports that Node's test harness reads
   versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
   config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
   exitCode: undefined, _exiting: false, nextTick,
-  emitWarning() {},
   stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
 };
 // ponytail: the process members Node's tests reach first; no handles or requests in the resource lists.
@@ -145,6 +147,7 @@ globalThis.process = {
     emit('uncaughtExceptionMonitor', error, origin);
     return emit('uncaughtException', error, origin);
   };
+  globalThis.__thaw_before_exit_event = () => { if (!process._exiting) emit('beforeExit', Number(process.exitCode ?? 0)); };
   // the natural end of the program: emits `exit` once and gives the status
   globalThis.__thaw_exit_event = () => {
     if (!process._exiting) {
@@ -152,6 +155,22 @@ globalThis.process = {
       emit('exit', Number(process.exitCode ?? 0));
     }
     return Number(process.exitCode ?? 0);
+  };
+  // as thaw-js's: the warning is emitted, then printed, on the next tick
+  let hinted = false;
+  process.emitWarning = (warning, type, code) => {
+    if (type !== null && typeof type === 'object') ({ type, code } = type);
+    if (typeof warning === 'string') { warning = new Error(warning); warning.name = 'Warning'; }
+    else if (!(warning instanceof Error)) throw Object.assign(new TypeError('The "warning" argument must be of type string or an instance of Error'), { code: 'ERR_INVALID_ARG_TYPE' });
+    if (typeof type === 'string') warning.name = type;
+    if (typeof code === 'string') warning.code = code;
+    nextTick(() => {
+      emit('warning', warning);
+      const flag = warning.name === 'DeprecationWarning' ? '--trace-deprecation' : '--trace-warnings';
+      const hint = hinted ? '' : `\n(Use \`node ${flag} ...\` to show where the warning was created)`;
+      hinted = true;
+      __write(2, `(node:${process.pid}) ${warning.code === undefined ? '' : `[${warning.code}] `}${warning.name}: ${warning.message}${hint}\n`);
+    });
   };
   process.exit = (code) => {
     if (code !== undefined) process.exitCode = code;
