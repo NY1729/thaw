@@ -324,7 +324,7 @@
   };
   const invoke = (f, self, args) => Reflect.apply(callable(f), self, args);
   const method = (handle, name) => {
-    const self = value(handle), f = self?.[name];
+    const self = value(handle), f = self?.[propertyKey(name)];
     if (typeof f !== 'function') throw new TypeError(`${name} is not a function`);
     return [f, self];
   };
@@ -626,6 +626,118 @@
   const wrappers = new Map(), owners = new WeakMap();
   const liveWrapper = (pointer, layout) => wrappers.get(pointer)?.get(layout)?.deref();
 
+  // ----- AOT classes extending a script class (thaw-js's aot_derived.rs) -----
+  // ponytail: a pair lives as long as the process, like every interned native object; collect with a V8 weak
+  // finalizer if programs that build many such objects show the growth.
+  // the key `__thaw_eval_class_fill` (dynamic_prelude.js) walks and copies
+  const AOT_LAYOUT = '@@aot_layout';
+  const pairs = new Map(), bases = new WeakMap(), pending = [], evalOwned = new Set();
+  const bind = (pointer, layout, b) => {
+    if (!wrappers.has(pointer)) wrappers.set(pointer, new Map());
+    wrappers.get(pointer).set(layout, new WeakRef(b));
+    owners.set(b, [[pointer, layout]]);
+    const pair = { b, layout, handle: store(b), constructed: false, written: new Set() };
+    pairs.set(pointer, pair);
+    bases.set(b, pointer);
+  };
+  const teardown = (pointer) => {
+    const pair = pairs.get(pointer);
+    pairs.delete(pointer);
+    bases.delete(pair.b);
+    wrappers.get(pointer)?.delete(pair.layout);
+    owners.delete(pair.b);
+    release(pair.handle);
+  };
+  // binds the instance under construction, for an override its base constructor calls before `super()` returned
+  const resolveSelf = (self) => {
+    if (bases.has(self)) return true;
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const p = pending[i];
+      if (p.bound || !p.proto.isPrototypeOf(self)) continue;
+      bind(p.pointer, p.layout, self);
+      p.bound = true;
+      return true;
+    }
+    return false;
+  };
+  const registerAotClass = (base, name, layout, members) => {
+    const C = class extends value(base) {};
+    Object.defineProperty(C, 'name', { value: name, configurable: true });
+    Object.defineProperty(C, AOT_LAYOUT, { value: layout });
+    for (const [kind, key, id] of JSON.parse(members)) {
+      const f = value(id);
+      if (kind > 5 || typeof f !== 'function') throw new TypeError(`register_aot_class: member \`${key}\` is not callable`);
+      const { [key]: wrapper } = {
+        [key](...args) {
+          if (kind < 3 && !resolveSelf(this)) throw new TypeError('Illegal invocation');
+          return Reflect.apply(f, this, args);
+        },
+      };
+      const target = kind >= 3 ? C : C.prototype;
+      if (kind % 3 === 0) {
+        Object.defineProperty(target, key, { value: wrapper, writable: true, configurable: true });
+      } else {
+        const d = Object.getOwnPropertyDescriptor(target, key) || {};
+        Object.defineProperty(target, key, { get: kind % 3 === 1 ? wrapper : d.get, set: kind % 3 === 2 ? wrapper : d.set, configurable: true });
+      }
+    }
+    return store(C);
+  };
+  const constructDerived = (base, args, newTarget, pointer) => {
+    const owned = evalOwned.delete(newTarget);
+    try {
+      if (pairs.has(pointer)) throw new ReferenceError('Super constructor may only be called once');
+      const nt = value(newTarget), layout = nt?.[AOT_LAYOUT];
+      if (layout === undefined) throw new TypeError('new.target is not a registered AOT class');
+      const entry = { pointer, layout, proto: nt.prototype, bound: false };
+      const list = decode(args);
+      let b;
+      pending.push(entry);
+      try {
+        b = Reflect.construct(value(base), list, nt);
+        if (!isObject(b)) throw new TypeError('base constructor did not return an object');
+        if (entry.bound && bases.get(b) !== pointer) throw new TypeError('base constructor returned a different object');
+      } catch (e) {
+        if (entry.bound) teardown(pointer);
+        throw e;
+      } finally {
+        pending.pop();
+      }
+      if (!entry.bound) bind(pointer, layout, b);
+      const pair = pairs.get(pointer);
+      pair.constructed = true;
+      pair.written.clear();
+      return pair.handle;
+    } catch (e) {
+      if (owned) release(newTarget);
+      throw e;
+    }
+  };
+  const aot = {
+    registerAotClass,
+    constructDerived,
+    aotConstructed: (pointer) => (pairs.get(pointer)?.constructed ? 1 : 0),
+    aotWritten: (pointer, key, mark) => {
+      const pair = pairs.get(pointer);
+      if (!pair) return 0;
+      if (!mark) return pair.written.has(key) ? 1 : 0;
+      if (!pair.constructed) pair.written.add(key);
+      return 1;
+    },
+    // a new lease on the base instance
+    aotBaseHandle: (pointer) => { const pair = pairs.get(pointer); return pair ? store(pair.b) : 0; },
+    aotEvalClass: (shared, token) => {
+      const cprime = value(shared);
+      if (!cprime) return 0;
+      let found = cprime;
+      try { found = globalThis.__thaw_eval_class_fill(cprime, token) ?? cprime; } catch {}
+      const id = store(found);
+      evalOwned.add(id);
+      return id;
+    },
+    aotSelf: (handle) => { try { return bases.get(value(handle)) ?? 0; } catch { return 0; } },
+  };
+
   // ----- iteration -----
   const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
   // [result handle, exception handle, the exception is an object]
@@ -661,6 +773,7 @@
 
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
+    ...aot,
     describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
@@ -684,6 +797,22 @@
       else p.then(() => process.nextTick(done), (reason) => process.nextTick(() => __settle(index, false, describe(reason))));
       return true;
     },
+    consoleText: (handle) => __thaw_inspect(value(handle)),
+    // 1 when a `process` listener took it
+    emitUncaught: (text) => (__thaw_emit_uncaught(fromFramed(text), 'uncaughtException') ? 1 : 0),
+    emitRejection: (text) => {
+      const framed = text[0] === U1, reason = framed ? fromFramed(text) : text;
+      if (process.listenerCount('unhandledRejection') > 0) {
+        const promise = Promise.reject(reason);
+        promise.catch(() => {});
+        process.emit('unhandledRejection', reason, promise);
+        return 1;
+      }
+      // Node's default: the rejection becomes an uncaught exception
+      const error = framed ? reason : Object.assign(new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${__thaw_inspect(reason)}".`), { name: 'UnhandledPromiseRejection', code: 'ERR_UNHANDLED_REJECTION' });
+      return __thaw_emit_uncaught(error, 'unhandledRejection') ? 1 : 0;
+    },
+    emitRejectionHandled: () => (process.emit('rejectionHandled', undefined) ? 1 : 0),
     // ponytail: without thaw-js's own-property listing and 'error' event note
     reportText: (handle) => {
       const v = value(handle);
