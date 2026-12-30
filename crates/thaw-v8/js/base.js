@@ -1,4 +1,9 @@
 // What a bare V8 context lacks, before thaw-js's preludes run. Natives: src/host.rs.
+// Natives of thaw-js's dynamic prelude that V8 has no use for.
+// ponytail: no extras records and no weak native-symbol table; alias extras of a collected wrapper are lost.
+globalThis.__thaw_extras_pin = () => {};
+globalThis.__thaw_eval_link_on = () => {};
+globalThis.__thaw_symbol_by_wire = () => undefined;
 globalThis.global = globalThis;
 class Timeout {
   constructor(f, ms, every) { this.id = __timer_add(f, ms > 0 ? ms : 0, every); this.refed = true; }
@@ -47,12 +52,57 @@ globalThis.__thaw_run_ticks = () => {
 // drained by the host only (never from inside a microtask), after the pending microtasks
 const nextTick = (f, ...args) => { ticks.push([f, args]); };
 globalThis.process = {
-  env: {}, argv: ['thaw'], versions: { node: '22.0.0' }, version: 'v22.0.0', platform: 'linux', arch: 'x64', execArgv: [],
-  exitCode: undefined, exit: (code) => __exit(code ?? process.exitCode ?? 0), nextTick,
-  on() { return this; }, once() { return this; }, off() { return this; }, emit: () => false, listeners: () => [], listenerCount: () => 0,
+  env: {}, argv: ['thaw'], version: 'v22.23.1',
+  // the fields thaw-js reports that Node's test harness reads
+  versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
+  config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
+  exitCode: undefined, _exiting: false, nextTick,
   emitWarning() {}, cwd: () => '/',
   stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
 };
+// `process` events; only `exit` is emitted by the host.
+// ponytail: no uncaughtException/unhandledRejection/warning events yet.
+{
+  const events = new Map();
+  const list = (name) => events.get(name) ?? [];
+  const add = (name, f, once, first) => {
+    const added = { f, once };
+    events.set(name, first ? [added, ...list(name)] : [...list(name), added]);
+    return process;
+  };
+  const remove = (name, f) => {
+    const at = list(name).findLastIndex((l) => l.f === f);
+    if (at >= 0) events.set(name, list(name).filter((_, i) => i !== at));
+    return process;
+  };
+  const emit = (name, ...args) => {
+    const found = list(name);
+    for (const l of found) {
+      if (l.once) remove(name, l.f);
+      Reflect.apply(l.f, process, args);
+    }
+    return found.length > 0;
+  };
+  Object.assign(process, {
+    on: (n, f) => add(n, f), addListener: (n, f) => add(n, f), once: (n, f) => add(n, f, true),
+    prependListener: (n, f) => add(n, f, false, true), prependOnceListener: (n, f) => add(n, f, true, true),
+    off: remove, removeListener: remove,
+    removeAllListeners: (n) => { if (n === undefined) events.clear(); else events.delete(n); return process; },
+    emit, listeners: (n) => list(n).map((l) => l.f), listenerCount: (n) => list(n).length,
+  });
+  // the natural end of the program: emits `exit` once and gives the status
+  globalThis.__thaw_exit_event = () => {
+    if (!process._exiting) {
+      process._exiting = true;
+      emit('exit', Number(process.exitCode ?? 0));
+    }
+    return Number(process.exitCode ?? 0);
+  };
+  process.exit = (code) => {
+    if (code !== undefined) process.exitCode = code;
+    __exit(__thaw_exit_event());
+  };
+}
 }
 // internals thaw-js's preludes reach for
 globalThis.__thaw_set_timeout_ref = (f, delay, refed) => { const t = setTimeout(f, delay); if (!refed) t.unref(); return t; };

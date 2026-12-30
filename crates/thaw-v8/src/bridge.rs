@@ -136,23 +136,62 @@ pub(crate) fn triple(name: &str, args: &[Arg]) -> Result<[u64; 3], String> {
 /// The compiled program's table of runtime functions (`thaw_tjs_register_host_symbols`).
 pub(crate) fn register_host_symbols(table: *const c_void, count: usize) {
     HOST.set((table, count));
+    install_hooks();
+}
+
+/// Hands the compiled runtime this thread's hooks, when the program has one.
+pub(crate) fn install_hooks() {
     if let Some(set) = host_symbol(c"thaw_runtime_set_js_turn_hook") {
         // SAFETY: the runtime's function of that name.
         let set: extern "C" fn(extern "C" fn() -> u8) = unsafe { std::mem::transmute(set) };
         set(turn);
     }
+    if let Some(set) = host_symbol(c"thaw_runtime_set_js_job_hooks") {
+        // V8 queues no jobs through the runtime; this hands it the text of a thrown script value.
+        // SAFETY: the runtime's function of that name; it keeps no pointer when `hooks` is null.
+        let set: extern "C" fn(
+            extern "C" fn(u64),
+            *mut c_void,
+            extern "C" fn(u64) -> *const c_char,
+        ) = unsafe { std::mem::transmute(set) };
+        set(no_job, std::ptr::null_mut(), report_text);
+    }
 }
 
-/// A function of the compiled runtime, when the program linked it.
+extern "C" fn no_job(_queue: u64) {}
+
+/// The uncaught-exception report of a thrown script value; owned by this thread until the next call.
+extern "C" fn report_text(handle: u64) -> *const c_char {
+    thread_local! {
+        static REPORT: RefCell<std::ffi::CString> = RefCell::default();
+    }
+    let Ok(text) = text("reportText", &[Arg::Num(handle as f64)]) else {
+        return std::ptr::null();
+    };
+    REPORT.with(|slot| {
+        *slot.borrow_mut() = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+        slot.borrow().as_ptr()
+    })
+}
+
+/// A function of the compiled runtime, when the program linked it: the registered table first, then `dlsym`.
 fn host_symbol(name: &CStr) -> Option<*mut c_void> {
     let (table, count) = HOST.get();
     // SAFETY: compiled code passes `count` static entries with NUL-terminated names.
     let entries = (!table.is_null())
         .then(|| unsafe { std::slice::from_raw_parts(table.cast::<HostSymbol>(), count) });
-    entries?
+    let registered = entries
+        .unwrap_or(&[])
         .iter()
         .find(|e| !e.address.is_null() && unsafe { CStr::from_ptr(e.name) } == name)
-        .map(|e| e.address)
+        .map(|e| e.address);
+    #[cfg(unix)]
+    // SAFETY: plain symbol lookup in the running program.
+    let registered = registered.or_else(|| {
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null()).then_some(found)
+    });
+    registered
 }
 
 /// The runtime calls this when native code waits and has nothing of its own left to run.
@@ -215,6 +254,15 @@ fn complete(index: usize) {
 /// The reaction on a pending native Promise; the "frame" is the pending call's index.
 extern "C" fn settled(index: *mut u8, _result: *const u8) {
     complete(index as usize);
+}
+
+/// Whether the compiled runtime still has asynchronous work of its own.
+pub(crate) fn native_work_pending() -> bool {
+    host_symbol(c"thaw_runtime_async_work_pending").is_some_and(|f| {
+        // SAFETY: the runtime's function of that name.
+        let pending: extern "C" fn() -> u8 = unsafe { std::mem::transmute(f) };
+        pending() != 0
+    })
 }
 
 pub(crate) fn pending_native() -> bool {
@@ -448,6 +496,44 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
                     s.throw_exception(exception);
                 }
             }
+        }
+        // a compiled byte store as an ArrayBuffer over the same memory
+        // ponytail: the pin is never released, so the store lives as long as the process; release it from the
+        // backing store's deleter (on this thread) if long-running programs show the growth.
+        "__native_store" => |s, a, r| {
+            unsafe extern "C" fn keep(_: *mut c_void, _: usize, _: *mut c_void) {}
+            let address = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            let length = a.get(1).number_value(s).unwrap_or(0.0) as usize;
+            let buffer = if address == 0 || length == 0 {
+                v8::ArrayBuffer::new(s, 0)
+            } else {
+                // SAFETY: compiled code's store is valid for `length` bytes while pinned.
+                let store = unsafe {
+                    v8::ArrayBuffer::new_backing_store_from_ptr(
+                        address as *mut c_void,
+                        length,
+                        keep,
+                        std::ptr::null_mut(),
+                    )
+                };
+                v8::ArrayBuffer::with_backing_store(s, &store.make_shared())
+            };
+            r.set(buffer.into());
+        }
+        // releases a pin that was not needed (the store is already aliased)
+        "__unpin" => |s, a, r| {
+            let unpin = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            let pin = a.get(1).number_value(s).unwrap_or(0.0) as u64;
+            if unpin != 0 {
+                // SAFETY: the wire's `u` is the address of the program's `thaw_bytes_unpin`.
+                let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+                unpin(pin);
+            }
+        }
+        "__layout_contains" => |s, a, r| {
+            let actual = a.get(0).to_rust_string_lossy(s);
+            let expected = a.get(1).to_rust_string_lossy(s);
+            r.set_bool(crate::layout::layout_contains(&actual, &expected));
         }
         "__settle" => |s, a, r| {
             let index = a.get(0).number_value(s).unwrap_or(0.0) as usize;

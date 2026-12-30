@@ -80,6 +80,7 @@ pub mod host;
 mod intl;
 mod ipc;
 mod json;
+mod layout;
 mod napi_bridge;
 mod napi_eval;
 mod napi_graph;

@@ -13,6 +13,21 @@ try {
 } catch (error) {
   console.log(error.name + ": " + error.message);
 }
+// values held by handle: calls, properties, iteration
+loadScript(`
+  globalThis.bag = { n: 1, items: new Set([1, 2]) };
+  globalThis.show = (value) => Object.keys(value).join();
+  globalThis.make = () => ({ name: "made" });
+`);
+const bag = getDynamicValue("bag");
+console.log(JSON.stringify(callDynamicValueWithValue(getDynamicValue("show"), bag)));
+console.log(String(bag), Reflect.has(bag, "n"), Reflect.has(bag, "missing"));
+bag.n = 5;
+console.log(Number(bag.n));
+for (const item of bag.items) console.log(Number(item));
+console.log(JSON.stringify(callDynamicValue(getDynamicValue("make"), JSON.parse("[]"))));
+// the host emits `exit` when the loop ends
+process.on('exit', (code) => console.log("exit " + code));
 // sockets: a server and a client in one program, served by the event loop
 loadScript(`
   globalThis.echo = () => {
