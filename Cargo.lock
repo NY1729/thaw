@@ -3735,6 +3735,8 @@ dependencies = [
 name = "thaw-v8"
 version = "0.1.0"
 dependencies = [
+ "brotli",
+ "flate2",
  "libc",
  "serde_json",
  "thaw-arena",
