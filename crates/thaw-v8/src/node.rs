@@ -73,13 +73,20 @@ fn process(scope: Scope) {
             let name = v8::String::new(scope, name).unwrap();
             object.set(scope, name.into(), value);
         };
-    let env = v8::Object::new(scope);
-    for (name, value) in std::env::vars_os() {
-        let value = string(scope, &value.to_string_lossy());
-        let value = v8::Local::new(scope, value);
-        set(scope, env, &name.to_string_lossy(), value);
+    // base.js made `env` (a proxy that stores strings): fill it
+    let key = v8::String::new(scope, "env").unwrap();
+    if let Some(env) = process
+        .get(scope, key.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    {
+        for (name, value) in std::env::vars_os() {
+            let value = string(scope, &value.to_string_lossy());
+            let value = v8::Local::new(scope, value);
+            // defines on the proxy's target, so the real variable is not rewritten
+            let name = v8::String::new(scope, &name.to_string_lossy()).unwrap();
+            env.create_data_property(scope, name.into(), value);
+        }
     }
-    set(scope, process, "env", env.into());
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
@@ -133,6 +140,30 @@ pub(crate) fn install(scope: Scope) {
     process(scope);
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
+        // `[rss, heapTotal, heapUsed, external]` of `process.memoryUsage`
+        "__thaw_memory_usage" => |s, a, r| {
+            let resident = std::fs::read_to_string("/proc/self/statm").ok()
+                .and_then(|t| t.split(' ').nth(1)?.parse::<usize>().ok())
+                .unwrap_or(0);
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let heap = s.get_heap_statistics();
+            let values = [resident * page, heap.total_heap_size(), heap.used_heap_size(), heap.external_memory()]
+                .map(|n| v8::Number::new(s, n as f64).into());
+            let values = v8::Array::new_with_elements(s, &values);
+            r.set(values.into());
+        }
+        // `process.env` writes; no value deletes
+        "__thaw_env_set" => |s, a, r| {
+            let name = text(s, &a, 0);
+            // the names `setenv` accepts (it panics on the others)
+            if !name.is_empty() && !name.contains(['=', '\0']) {
+                if a.get(1).is_undefined() {
+                    std::env::remove_var(name);
+                } else {
+                    std::env::set_var(name, text(s, &a, 1).split('\0').next().unwrap_or(""));
+                }
+            }
+        }
         "__thaw_fs" => |s, a, r| {
             let (op, path, value) = (text(s, &a, 0), text(s, &a, 1), text(s, &a, 2));
             let out = fs::host_fs(&op, &path, &value, a.get(3).boolean_value(s));

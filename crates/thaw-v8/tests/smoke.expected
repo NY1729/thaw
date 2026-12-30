@@ -18,6 +18,7 @@ main
 child 5
 7
 "listening"
+n=2,node,true,SIGUSR2,string
 tick
 received 4194304 bytes, then eof
 server connect a:1

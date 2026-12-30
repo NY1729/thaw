@@ -112,3 +112,13 @@ loadScript(`
   };
 `);
 console.log(JSON.stringify(callDynamic("echo", JSON.parse("[]"))));
+// thaw-js's Console and the process members
+loadScript(`
+  globalThis.consoleProcess = () => {
+    const lines = [];
+    new console.Console({ write: (s) => lines.push(s) }).log("%s=%d", "n", 2);
+    process.env.smoke = 1;
+    return [lines[0].trim(), process.release.name, process.memoryUsage().rss > 0, process.report.signal, typeof process.env.smoke].join();
+  };
+`);
+console.log(String(callDynamic("consoleProcess", JSON.parse("[]"))));
