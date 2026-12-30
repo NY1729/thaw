@@ -2808,6 +2808,9 @@ thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its
     // address while a Host release callback reenters this thread.
     static NEXT_ARENA_OWNED_JSON_ROOT: Cell<u64> = const { Cell::new(0) };
+    // Element cells handed out without a handle of their own. The table holds one reference, so a write copies the
+    // cell and cycle severing keeps it; the arena reset drops it once nothing points at the address.
+    static LENT_CELLS: RefCell<PtrMap<Rc<Value>>> = RefCell::new(PtrMap::default());
     static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64, u32)>> = RefCell::new(PtrMap::default());
     // Boxes not yet in `ARENA_OWNED_JSON_ROOTS`: most are destroyed by generated code soon after they are made, and
     // registering one costs an arena token and two tables. They are registered when this list fills, before the
@@ -2988,6 +2991,9 @@ fn untrack_arena_owned_json_root(value: *mut Value) {
 /// still publishes that pointer. The packet's native slot remains valid and
 /// observes the consumed value as null until its lease is released.
 unsafe fn consume_owned_json_value(value: *mut Value) -> Value {
+    if is_lent(value) {
+        return unsafe { (*value).clone() };
+    }
     untrack_typed_decode_child(value);
     untrack_arena_owned_json_root(value);
     Rc::unwrap_or_clone(unsafe { Rc::from_raw(value) })
@@ -3071,6 +3077,11 @@ fn reset_arena_owned_json_roots(tracing: bool) {
             continue;
         };
         thaw_arena::forget_references(value);
+        // a lent cell has no handles: only the table's reference ends
+        if let Some(cell) = LENT_CELLS.with(|lent| lent.borrow_mut().remove(&value)) {
+            unsafe { thaw_json_destroy(Rc::into_raw(cell).cast_mut()) };
+            continue;
+        }
         // one reference to the cell for each handle
         for _ in 0..handles {
             unsafe { thaw_json_destroy(value as *mut Value) };
@@ -5157,7 +5168,7 @@ fn release_json_box(value: *mut Value) {
 /// and it must not be used or destroyed again after this call.
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
-    if !value.is_null() {
+    if !value.is_null() && !is_lent(value) {
         let pinned = JSON_ROOT_PINS.with(|pins| {
             let mut pins = pins.borrow_mut();
             let Some((count, requested)) = pins.get_mut(&(value as usize)) else {
@@ -9314,11 +9325,36 @@ pub extern "C" fn thaw_json_stringify_keys_string_space(
 fn share_element(slot: &Slot) -> *mut Value {
     match slot {
         Slot::Cell(cell) if !matches!(**cell, Value::Host(_)) && !is_napi_undefined(cell) => {
+            if thaw_arena::reclaim_armed() {
+                return lend(cell);
+            }
             JSON_BOXES_CREATED.with(|c| c.set(c.get() + 1));
             adopt(cell.clone())
         }
         _ => leak((**slot).clone()),
     }
+}
+
+/// A handle that costs nothing to drop: `thaw_json_destroy` ignores it.
+fn lend(cell: &Rc<Value>) -> *mut Value {
+    let raw = Rc::as_ptr(cell).cast_mut();
+    let new = LENT_CELLS.with(|lent| match lent.borrow_mut().entry(raw as usize) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(cell.clone());
+            true
+        }
+    });
+    if new {
+        // the cell can outlive its container until a reset, so it has to bring one closer
+        thaw_arena::note_external_bytes(64);
+        wait_as_json_root(raw);
+    }
+    raw
+}
+
+fn is_lent(value: *const Value) -> bool {
+    LENT_CELLS.with(|lent| lent.borrow().contains_key(&(value as usize)))
 }
 
 #[no_mangle]
@@ -19573,6 +19609,26 @@ mod tests {
             thaw_arena::thaw_arena_reset();
             // the test's and the container's
             assert_eq!(Rc::strong_count(&cell), 2);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_lent_cell_outlives_its_container_and_ignores_destroy() {
+        std::thread::spawn(|| {
+            thaw_arena::thaw_arena_enable_tracing();
+            thaw_arena::arm_reclaim();
+            let root = parse(r#"{"child":{"n":1}}"#);
+            let held = thaw_json_get(root, c"child".as_ptr());
+            assert_eq!(thaw_json_get(root, c"child".as_ptr()), held);
+            unsafe {
+                thaw_json_destroy(held);
+                thaw_json_destroy(held);
+                thaw_json_destroy(root);
+            }
+            let n = thaw_json_get(held, c"n".as_ptr());
+            assert_eq!(thaw_json_as_number(n), 1.0);
         })
         .join()
         .unwrap();
