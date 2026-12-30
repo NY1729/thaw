@@ -3389,6 +3389,20 @@ impl<'ctx> HirCompiler<'ctx> {
             ),
             Some(Linkage::External),
         );
+        // These only read. Told so, LLVM calls each once where lowering repeats a read, as in `sum === sum`.
+        const READ_ONLY: u64 = 0x555; // `memory(read)`: `Ref` for each of the six locations
+        let memory = inkwell::attributes::Attribute::get_named_enum_kind_id("memory");
+        for name in [
+            "thaw_json_peek_number",
+            "thaw_json_own_number",
+            "thaw_json_element_number",
+            "thaw_json_field_length",
+        ] {
+            self.module.get_function(name).unwrap().add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context.create_enum_attribute(memory, READ_ONLY),
+            );
+        }
         self.module.add_function(
             "thaw_json_has_own",
             self.context

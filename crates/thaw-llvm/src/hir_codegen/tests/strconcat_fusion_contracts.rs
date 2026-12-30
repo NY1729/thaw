@@ -48,3 +48,15 @@ fn compound_add_on_any_objects_concatenates_like_binary_add() {
 "##;
     assert_eq!(compile_and_run(source, "any_compound_add"), "xy\n[object Object]1,2\n2\n");
 }
+
+// The number peeks are declared read-only, so LLVM merges repeats; a write in between must still be seen.
+#[test]
+fn a_repeated_field_read_sees_the_write_between() {
+    let source = r##"function main(): void {
+  const o: any = JSON.parse('{"a":1,"s":"ab","l":[{"a":2}]}'); let s: number = 0;
+  for (let i = 0; i < 3; i++) { s += o.a + o.s.length + o.l[0].a; o.a = o.a + 10; o.s = o.s + "c"; o.l[0].a = o.l[0].a + 100; }
+  console.log(s);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_repeated_read"), "348\n");
+}
