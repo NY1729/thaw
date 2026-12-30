@@ -34,6 +34,14 @@ struct Pending {
     settle: v8::Global<v8::Function>,
 }
 
+/// thaw-runtime's `RuntimeHooks`, filled in by `thaw_runtime_set_js_job_hooks`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RuntimeHooks {
+    server_poll: Option<extern "C" fn() -> u8>,
+    unhandled_failure: Option<extern "C" fn() -> u8>,
+}
+
 #[repr(C)]
 struct HostSymbol {
     name: *const c_char,
@@ -44,6 +52,7 @@ thread_local! {
     static CALLBACKS: RefCell<Vec<Callback>> = RefCell::default();
     static WATCHES: RefCell<Vec<Option<(*mut c_void, Settle)>>> = RefCell::default();
     static PENDING: RefCell<Vec<Option<Pending>>> = RefCell::default();
+    static HOOKS: Cell<RuntimeHooks> = const { Cell::new(RuntimeHooks { server_poll: None, unhandled_failure: None }) };
     static HOST: Cell<(*const c_void, usize)> = const { Cell::new((std::ptr::null(), 0)) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static IDENTITY: Cell<usize> = const { Cell::new(0) };
@@ -143,15 +152,37 @@ pub(crate) fn install_hooks() {
         set(turn);
     }
     if let Some(set) = host_symbol(c"thaw_runtime_set_js_job_hooks") {
-        // V8 queues no jobs through the runtime; this hands it the text of a thrown script value.
-        // SAFETY: the runtime's function of that name; it keeps no pointer when `hooks` is null.
+        // V8 queues no jobs through the runtime; this hands it the text of a thrown script value and takes its hooks.
+        // SAFETY: the runtime's function of that name; it only writes `hooks` during the call.
         let set: extern "C" fn(
             extern "C" fn(u64),
-            *mut c_void,
+            *mut RuntimeHooks,
             extern "C" fn(u64) -> *const c_char,
         ) = unsafe { std::mem::transmute(set) };
-        set(no_job, std::ptr::null_mut(), report_text);
+        let mut hooks = HOOKS.get();
+        set(no_job, &mut hooks, report_text);
+        HOOKS.set(hooks);
     }
+}
+
+/// One pass over compiled `http` servers, as thaw-js's loop does: bit 0 = a server or connection is live, bit 1 = a
+/// listener ran.
+pub(crate) fn poll_servers() -> u8 {
+    HOOKS.get().server_poll.map_or(0, |poll| poll())
+}
+
+/// Whether compiled code latched a fatal error (a throwing server handler, an unhandled rejection): the loop must
+/// return so the compiled program's terminal checkpoint reports it.
+pub(crate) fn native_failed() -> bool {
+    HOOKS
+        .get()
+        .unhandled_failure
+        .is_some_and(|peek| peek() != 0)
+        || host_symbol(c"thaw_runtime_callback_failed").is_some_and(|f| {
+            // SAFETY: the runtime's function of that name.
+            let failed: extern "C" fn() -> u8 = unsafe { std::mem::transmute(f) };
+            failed() != 0
+        })
 }
 
 extern "C" fn no_job(_queue: u64) {}

@@ -13,7 +13,11 @@ TypeError: boom
 object native
 number 7
 main
+child 5
+7
 "listening"
 tick
 received 4194304 bytes, then eof
+server connect a:1
+client connect 200
 exit 0

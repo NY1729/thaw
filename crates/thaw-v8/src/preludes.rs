@@ -26,6 +26,12 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         "globalThis.__thaw_iterator_helpers = {}",
         embedded(thaw_js!("host.rs"), "const ITERATOR_HELPERS")
     );
+    // the global the native lowering of `Iterator.from` calls, cut out of thaw-js's extras
+    let extras = thaw_js!("extras.rs");
+    let from = &extras[extras
+        .find("globalThis.__thaw_iterator_from")
+        .expect("iterator_from")..];
+    let from = &from[..from.find("\n  };\n").expect("iterator_from") + 5];
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
         (
@@ -57,6 +63,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             thaw_js!("dynamic_prelude.js").to_string(),
         ),
         ("iterators.js", iterators),
+        ("iterator_from.js", from.to_string()),
         ("bridge.js", bridge),
     ];
     for (name, source) in sources {

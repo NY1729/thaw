@@ -2,6 +2,7 @@
 //! for primitives and JSON). Every other symbol of the ABI aborts naming itself (`abi.rs`).
 
 mod abi;
+mod aot;
 mod bridge;
 mod codecache;
 mod handles;
