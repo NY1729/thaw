@@ -2041,7 +2041,11 @@ impl<'a> FnLowerer<'a> {
                     || current_type == HirType::Optional(Box::new(HirType::Json))
                     || self.infer_expr_type(&rhs)? == HirType::Json)
             {
-                self.lower_add_with_to_primitive(current, rhs)?
+                // the same lowering as binary `+`: an object operand needs the live `+`
+                let string = [&current_type, &self.infer_expr_type(&rhs)?]
+                    .iter()
+                    .any(|ty| matches!(ty, HirType::Str | HirType::StrLiteral(_)));
+                self.lower_add_json_guarded(current, rhs, string)?
             } else if assign.op == AssignOp::AddAssign
                 && (current_type == HirType::Str
                     || current_type == HirType::Optional(Box::new(HirType::Str))
