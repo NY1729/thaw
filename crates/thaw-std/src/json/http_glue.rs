@@ -1,7 +1,7 @@
 //! Json values for the native `node:http` surface (`req.headers`, `res.getHeader`, `res.writeHead(code, headers)`).
 //! Kept next to `json.rs` because `Value` and its constructors are private to that module tree.
 
-use super::{leak, napi_undefined_value, utf8_or_wtf8, Value};
+use super::{leak, napi_undefined_value, utf8_or_wtf8, Slot, Value};
 
 fn scalar_text(value: &Value) -> Option<String> {
     match value {
@@ -19,7 +19,7 @@ fn text_value(text: &str) -> Value {
 fn object_of(fields: Vec<(String, Value)>) -> Value {
     let mut map = super::Fields::new();
     for (name, value) in fields {
-        map.insert(name.into_bytes(), value);
+        map.insert(name.into_bytes(), (value).into());
     }
     Value::shared_object(map)
 }
@@ -149,7 +149,7 @@ fn header_texts(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => super::shared_array_ref(items)
             .iter()
-            .filter_map(scalar_text)
+            .filter_map(|item| scalar_text(item))
             .collect(),
         Value::Host(lease) => super::host_enumerable_entries(lease)
             .into_iter()
@@ -195,12 +195,14 @@ pub(crate) unsafe fn odd_header_array(value: *const Value) -> Option<String> {
         }
         _ => return None,
     };
-    if items.len().is_multiple_of(2) || matches!(items.first(), Some(Value::Array(_))) {
+    if items.len().is_multiple_of(2)
+        || matches!(items.first().map(|slot| &**slot), Some(Value::Array(_)))
+    {
         return None;
     }
     let shown: Vec<String> = items
         .iter()
-        .map(|item| match item {
+        .map(|item| match &**item {
             Value::String(text) => format!("'{text}'"),
             other => scalar_text(other).unwrap_or_else(|| "undefined".into()),
         })
@@ -218,11 +220,11 @@ pub(crate) fn is_absent_header_argument(value: *const Value) -> bool {
 
 /// `[k, v, k, v]` or `[[k, v], [k, v]]`; a repeated name keeps every value (Node removes the earlier headers of
 /// that name, then appends each one).
-fn header_entries_of_list(items: &[Value]) -> Vec<(String, Vec<String>)> {
+fn header_entries_of_list(items: &[Slot]) -> Vec<(String, Vec<String>)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
-    if matches!(items.first(), Some(Value::Array(_))) {
+    if matches!(items.first().map(|slot| &**slot), Some(Value::Array(_))) {
         for item in items.iter() {
-            if let Value::Array(pair) = item {
+            if let Value::Array(pair) = &**item {
                 if let [name, value] = super::shared_array_ref(pair).as_slice() {
                     if let (Some(name), Some(value)) = (scalar_text(name), scalar_text(value)) {
                         pairs.push((name, value));

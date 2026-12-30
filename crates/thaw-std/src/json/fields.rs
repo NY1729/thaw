@@ -238,6 +238,21 @@ impl<const N: usize> From<[(Vec<u8>, Slot); N]> for Fields {
         items.into_iter().collect()
     }
 }
+impl<const N: usize> From<[(Vec<u8>, super::Value); N]> for Fields {
+    fn from(items: [(Vec<u8>, super::Value); N]) -> Self {
+        items
+            .into_iter()
+            .map(|(key, value)| (key, Slot::from(value)))
+            .collect()
+    }
+}
+impl FromIterator<(Vec<u8>, super::Value)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (Vec<u8>, super::Value)>>(iter: I) -> Self {
+        iter.into_iter()
+            .map(|(key, value)| (key, Slot::from(value)))
+            .collect()
+    }
+}
 impl FromIterator<(Vec<u8>, Slot)> for Fields {
     fn from_iter<I: IntoIterator<Item = (Vec<u8>, Slot)>>(iter: I) -> Self {
         let mut fields = Self::new();
@@ -280,6 +295,7 @@ impl Extend<(Vec<u8>, Slot)> for Fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Value;
     use indexmap::IndexMap;
 
     fn key(rng: &mut u64) -> Vec<u8> {
@@ -306,8 +322,8 @@ mod tests {
             _ => "?".into(),
         }
     }
-    fn show_opt(v: &Option<Value>) -> String {
-        v.as_ref().map_or("none".into(), show)
+    fn show_opt(v: Option<&Value>) -> String {
+        v.map_or("none".into(), show)
     }
 
     fn same(f: &Fields, m: &IndexMap<Vec<u8>, Value>) {
@@ -336,17 +352,17 @@ mod tests {
                 let k = key(&mut rng);
                 match rng >> 40 & 7 {
                     0..=2 => {
-                        let a = f.insert(k.clone(), num(step));
+                        let a = f.insert(k.clone(), num(step).into());
                         let b = m.insert(k, num(step));
-                        assert_eq!(show_opt(&a), show_opt(&b));
+                        assert_eq!(show_opt(a.as_deref()), show_opt(b.as_ref()));
                     }
                     3 => {
                         let a = f.shift_remove(&k);
                         let b = m.shift_remove(&k);
-                        assert_eq!(show_opt(&a), show_opt(&b));
+                        assert_eq!(show_opt(a.as_deref()), show_opt(b.as_ref()));
                     }
                     4 => {
-                        f.entry(k.clone()).or_insert_with(|| num(step));
+                        f.entry(k.clone()).or_insert_with(|| num(step).into());
                         m.entry(k).or_insert_with(|| num(step));
                     }
                     5 => {

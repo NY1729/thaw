@@ -403,7 +403,7 @@ pub(super) fn pull(address: usize) {
             Target::Object { fields, .. } => {
                 for ((key, _, kind), &word) in fields.iter().zip(&raw) {
                     let value = decode_word(word, kind);
-                    unsafe { &mut *map_at(address) }.insert(key.clone(), value);
+                    unsafe { &mut *map_at(address) }.insert(key.clone(), (value).into());
                 }
             }
         }
@@ -823,7 +823,8 @@ mod tests {
     #[test]
     fn json_array_and_native_copy_follow_each_other() {
         let handle = native_numbers(&[5.0, 6.0]);
-        let array = Value::shared_array(vec![number_value(5.0), number_value(6.0)]);
+        let array =
+            Value::shared_array(vec![(number_value(5.0)).into(), (number_value(6.0)).into()]);
         let Value::Array(items) = &array else {
             unreachable!()
         };
@@ -835,7 +836,7 @@ mod tests {
             },
         );
 
-        shared_array_ref_mut(items).push(number_value(7.0));
+        shared_array_ref_mut(items).push((number_value(7.0)).into());
         assert_eq!(numbers(handle), [5.0, 6.0, 7.0]);
 
         // typed code grows the native array in place; the Json side adopts it on next access
@@ -863,12 +864,12 @@ mod tests {
             kind: Kind::Str,
         };
         assert!(unsafe { write_native(&target, &[first]) });
-        let array = Value::shared_array(vec![Value::String("x".into())]);
+        let array = Value::shared_array(vec![(Value::String("x".into())).into()]);
         let Value::Array(items) = &array else {
             unreachable!()
         };
         add_link(&array, target);
-        shared_array_ref_mut(items).push(Value::String("y".into()));
+        shared_array_ref_mut(items).push((Value::String("y".into())).into());
         let target = Target::Array {
             handle: handle as usize,
             kind: Kind::Str,
@@ -906,13 +907,13 @@ mod tests {
                 ],
             },
         );
-        shared_object_ref_mut(fields).insert(b"n".to_vec(), number_value(9.0));
+        shared_object_ref_mut(fields).insert(b"n".to_vec(), (number_value(9.0)).into());
         assert_eq!(unsafe { (record as *const f64).read() }, 9.0);
         unsafe { (record as *mut f64).write(10.0) };
         assert_eq!(
             shared_object_ref(fields)
                 .get(b"n".as_slice())
-                .and_then(Value::as_f64),
+                .and_then(|v| v.as_f64()),
             Some(10.0)
         );
         drop(object);
@@ -963,12 +964,12 @@ mod tests {
         let Value::Array(rows) = &json else {
             unreachable!()
         };
-        let Value::Array(first) = shared_array_ref(rows)[0].clone() else {
+        let Value::Array(first) = (*shared_array_ref(rows)[0]).clone() else {
             unreachable!()
         };
 
         // Json inner push reaches the native row
-        shared_array_ref_mut(&first).push(number_value(9.0));
+        shared_array_ref_mut(&first).push((number_value(9.0)).into());
         assert_eq!(numbers(native_row(outer, 0)), [1.0, 2.0, 9.0]);
 
         // a typed write to the native row is seen through the Json row
@@ -977,19 +978,19 @@ mod tests {
             kind: Kind::F64,
         };
         assert!(unsafe { write_native(&row, &[3.0f64, 4.0].map(f64::to_bits)) });
-        let Value::Array(second) = shared_array_ref(rows)[1].clone() else {
+        let Value::Array(second) = (*shared_array_ref(rows)[1]).clone() else {
             unreachable!()
         };
         assert_eq!(shared_array_ref(&second).len(), 2);
 
         // pushing a brand-new Json row builds a linked native row
-        let added = Value::shared_array(vec![number_value(7.0)]);
-        shared_array_ref_mut(rows).push(added.clone());
+        let added = Value::shared_array(vec![(number_value(7.0)).into()]);
+        shared_array_ref_mut(rows).push((added.clone()).into());
         assert_eq!(numbers(native_row(outer, 2)), [7.0]);
         let Value::Array(added_rc) = &added else {
             unreachable!()
         };
-        shared_array_ref_mut(added_rc).push(number_value(8.0));
+        shared_array_ref_mut(added_rc).push((number_value(8.0)).into());
         assert_eq!(numbers(native_row(outer, 2)), [7.0, 8.0]);
 
         // typed code replaces a whole row: the outer Json array adopts a linked Json row
@@ -1001,11 +1002,11 @@ mod tests {
         let mut words = unsafe { read_native(&slots) };
         words[0] = replacement as usize as u64;
         assert!(unsafe { write_native(&slots, &words) });
-        let Value::Array(adopted) = shared_array_ref(rows)[0].clone() else {
+        let Value::Array(adopted) = (*shared_array_ref(rows)[0]).clone() else {
             unreachable!()
         };
         assert_eq!(shared_array_ref(&adopted).len(), 1);
-        shared_array_ref_mut(&adopted).push(number_value(6.0));
+        shared_array_ref_mut(&adopted).push((number_value(6.0)).into());
         assert_eq!(numbers(replacement), [5.0, 6.0]);
     }
 
