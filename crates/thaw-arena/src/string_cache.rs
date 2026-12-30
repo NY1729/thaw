@@ -39,6 +39,13 @@ struct Slot {
 
 thread_local! {
     static TABLE: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+    /// `TABLE`'s pointers again: nearly every string is short and in no slot, and finding that out here costs one
+    /// load instead of borrowing the table.
+    static KEYS: [Cell<usize>; SLOTS] = const { [const { Cell::new(0) }; SLOTS] };
+}
+
+fn key_at(at: usize) -> usize {
+    KEYS.with(|keys| keys[at].get())
 }
 
 /// What the cache knows about a string.
@@ -78,9 +85,10 @@ fn index(pointer: usize) -> usize {
 /// not reused), so a long-lived string stays cached across the resets that happen inside a loop.
 fn prune(tracing: bool) {
     TABLE.with(|table| {
-        for slot in table.borrow_mut().iter_mut() {
+        for (at, slot) in table.borrow_mut().iter_mut().enumerate() {
             if !tracing || slot.pointer == 0 || crate::was_reclaimed(slot.pointer) {
                 *slot = Slot::default();
+                KEYS.with(|keys| keys[at].set(0));
             }
         }
     });
@@ -92,6 +100,10 @@ thread_local! {
 
 /// Records a string just built (or just grown in place) in the arena: `length` bytes at `pointer`.
 pub(crate) fn note(pointer: *const c_char, length: usize) {
+    let at = index(pointer as usize);
+    if length < MIN_NOTED_BYTES && key_at(at) != pointer as usize {
+        return;
+    }
     if !HOOKED.with(|hooked| hooked.replace(true)) {
         crate::register_metadata_reset_hook(prune);
     }
@@ -100,13 +112,12 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
         if table.is_empty() {
             table.resize(SLOTS, Slot::default());
         }
-        let slot = &mut table[index(pointer as usize)];
+        let slot = &mut table[at];
         if length < MIN_NOTED_BYTES {
             // a short string is cheap to scan: do not let a stream of them (the pieces of a `slice` loop) evict the
             // long strings the cache is for; an older entry for this very address would be stale, drop it
-            if slot.pointer == pointer as usize {
-                *slot = Slot::default();
-            }
+            *slot = Slot::default();
+            KEYS.with(|keys| keys[at].set(0));
             return;
         }
         *slot = Slot {
@@ -115,6 +126,7 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
             ascii: None,
             utf16: None,
         };
+        KEYS.with(|keys| keys[at].set(pointer as usize));
     });
 }
 
@@ -123,12 +135,13 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
 /// # Safety
 /// `pointer` must be null or a valid NUL-terminated string, or a registered string of its registered length.
 pub unsafe fn lookup(pointer: *const c_char) -> Option<Cached> {
-    if pointer.is_null() {
+    let at = index(pointer as usize);
+    if pointer.is_null() || key_at(at) != pointer as usize {
         return None;
     }
     let hit = TABLE.with(|table| {
         let mut table = table.borrow_mut();
-        let slot = table.get_mut(index(pointer as usize))?;
+        let slot = table.get_mut(at)?;
         if slot.pointer != pointer as usize {
             return None;
         }
