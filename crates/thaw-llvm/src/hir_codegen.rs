@@ -3092,6 +3092,51 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// Only `thaw_object_set_accessor` creates an accessor, and only generated code calls it. In a module that never
+    /// does, every lookup answers null: saying so lets LLVM remove objects that do not escape. The metadata flag
+    /// loads then only need to be `monotonic` (another thread's flag is seen through the object's handoff), so they
+    /// no longer stop field values from being forwarded.
+    fn drop_absent_accessor_lookups(&self) {
+        let used = |name| {
+            self.module.get_function(name).and_then(|function| {
+                function
+                    .as_global_value()
+                    .as_pointer_value()
+                    .get_first_use()
+            })
+        };
+        if used("thaw_object_set_accessor").is_some() {
+            return;
+        }
+        if let Some(slot) = self.module.get_global("__thaw_object_meta_slot") {
+            let mut next = slot.as_pointer_value().get_first_use();
+            while let Some(found) = next {
+                if let inkwell::values::AnyValueEnum::IntValue(value) = found.get_user() {
+                    if let Some(load) = value.as_instruction_value() {
+                        // fails only for a non-atomic instruction, which needs nothing
+                        let _ = load.set_atomic_ordering(inkwell::AtomicOrdering::Monotonic);
+                    }
+                }
+                next = found.get_next_use();
+            }
+        }
+        let mut calls = Vec::new();
+        let mut next = used("thaw_object_accessor");
+        while let Some(found) = next {
+            if let inkwell::values::AnyValueEnum::PointerValue(result) = found.get_user() {
+                calls.push(result);
+            }
+            next = found.get_next_use();
+        }
+        let null = self.context.ptr_type(AddressSpace::default()).const_null();
+        for result in calls {
+            if let Some(call) = result.as_instruction_value() {
+                result.replace_all_uses_with(null);
+                call.erase_from_basic_block();
+            }
+        }
+    }
+
     /// Compiles this module to a native object file for the host target.
     pub fn write_object_file(&self, path: &Path) -> Result<(), String> {
         Target::initialize_native(&InitializationConfig::default())?;
@@ -3152,6 +3197,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 &target_machine.get_target_data(),
             )?;
         }
+        self.drop_absent_accessor_lookups();
         let started = std::time::Instant::now();
         self.module
             .run_passes(pipeline, &target_machine, PassBuilderOptions::create())

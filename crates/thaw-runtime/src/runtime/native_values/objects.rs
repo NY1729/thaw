@@ -1333,6 +1333,9 @@ pub extern "C" fn thaw_object_state(object: *const u8, query: u8) -> bool {
 /// # Safety
 /// `property` must point to a live native string for the duration of
 /// this call. `object` and `closure` are opaque identities and are not read.
+///
+/// Call this only from generated code: a module that never does is compiled without any accessor lookup
+/// (`drop_absent_accessor_lookups` in thaw-llvm).
 pub unsafe extern "C" fn thaw_object_set_accessor(
     object: *const u8,
     property: *const c_char,
