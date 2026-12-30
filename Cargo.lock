@@ -3742,6 +3742,7 @@ dependencies = [
  "thaw-arena",
  "url",
  "v8",
+ "zstd-safe",
 ]
 
 [[package]]

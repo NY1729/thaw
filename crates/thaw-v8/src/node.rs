@@ -1,5 +1,5 @@
 //! The natives of the `node:fs` and `node:zlib` shims, over thaw-js's engine-free `fs_native.rs` and `zlib.rs`.
-//! ponytail: no zstd (an opt-in of thaw-js), no `fs.watch` or stdin here.
+//! ponytail: no `fs.watch` or stdin here.
 
 use std::sync::atomic::Ordering;
 
@@ -209,6 +209,13 @@ pub(crate) fn install(scope: Scope) {
             }
             let (bytes, _) = input(s, a.get(2));
             let options = options(s, &a, 3);
+            // invalid zstd options throw at call time, as Node does; the job would only report them later
+            #[cfg(feature = "zstd")]
+            if format == "zstd" || format == "zstdStream" {
+                if let Err(e) = zlib::zstd::check(&op, &options) {
+                    return fail(s, &e.to_string());
+                }
+            }
             r.set_double(f64::from(zlib::start(op, format, bytes, options, REALM)));
         }
         "__thaw_zlib_async_poll" => |s, a, r| { let out = zlib::poll(REALM); ret(s, &mut r, &out); }
@@ -218,6 +225,28 @@ pub(crate) fn install(scope: Scope) {
             array_buffer(s, &mut r, bytes);
         }
         "__thaw_zlib_active" => |s, a, r| { r.set_bool(zlib::active()); }
+    );
+    #[cfg(feature = "zstd")]
+    crate::host::natives!(scope, global,
+        "__thaw_zlib_zstd_available" => |s, a, r| { r.set_bool(true); }
+        "__thaw_zlib_zstd_stream_write" => |s, a, r| {
+            let h = num(s, &a, 0);
+            let (bytes, binary) = input(s, a.get(1));
+            let directive = num(s, &a, 2);
+            let result = zlib::STREAMS.with(|m| {
+                let mut m = m.borrow_mut();
+                if directive == 2 {
+                    m.remove(&h).map(|mut stream| stream.zstd_write(&bytes, directive))
+                } else {
+                    m.get_mut(&h).map(|stream| stream.zstd_write(&bytes, directive))
+                }
+            });
+            match result {
+                None => fail(s, "unknown stream handle"),
+                Some(Ok(b)) => output(s, &mut r, b, binary),
+                Some(Err(e)) => fail(s, &e.to_string()),
+            }
+        }
     );
 }
 
@@ -231,7 +260,10 @@ mod tests {
              const h = __thaw_zlib_stream_create('compress', 'gzip');
              const z = __thaw_zlib_stream_write(h, new Uint8Array([104, 105]), true);
              if (!(process.pid > 0) || process.cwd() === '/' || !process.env.PATH) throw new Error('process');
-             if (new Uint8Array(__thaw_zlib_hex('decompress', 'gzip', new Uint8Array(z))).join() !== '104,105') throw new Error('zlib');",
+             if (new Uint8Array(__thaw_zlib_hex('decompress', 'gzip', new Uint8Array(z))).join() !== '104,105') throw new Error('zlib');
+             const s = __thaw_zlib_stream_create('compress', 'zstd');
+             const f = __thaw_zlib_zstd_stream_write(s, new Uint8Array([104, 105]), 2);
+             if (!__thaw_zlib_zstd_available() || new Uint8Array(__thaw_zlib_hex('decompress', 'zstd', new Uint8Array(f))).join() !== '104,105') throw new Error('zstd');",
         )
         .unwrap();
     }
