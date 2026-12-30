@@ -299,6 +299,9 @@ impl<'ctx> HirCompiler<'ctx> {
         let entry_slots = self.stack_promise_slots.keys().copied().collect::<HashSet<_>>();
         self.reload_fresh_cells()?;
         for (index, stmt) in stmts.iter().enumerate() {
+            if let (HirStmt::While(..), Some(previous)) = (stmt, index.checked_sub(1)) {
+                self.counted_index = int_loops::counter_start(&stmts[previous]);
+            }
             match self.compile_stmt(stmt) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
@@ -991,10 +994,11 @@ impl<'ctx> HirCompiler<'ctx> {
     }
 
     fn compile_while(&mut self, cond: &HirExpr, body: &[HirStmt]) -> Result<bool, String> {
+        let counter = self.counted_index.take();
         let registered = self.register_string_appends(cond, body)?;
         let result = self
-            .compile_int_loop(cond, body, |compiler| compiler.compile_while_inner(cond, body))
-            .unwrap_or_else(|| self.compile_while_inner(cond, body));
+            .compile_int_loop(cond, body, |compiler| compiler.compile_while_inner(cond, body, None))
+            .unwrap_or_else(|| self.compile_while_inner(cond, body, counter.as_deref()));
         for cell in registered {
             self.string_append_states.remove(&cell);
         }
@@ -1056,7 +1060,12 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
-    fn compile_while_inner(&mut self, cond: &HirExpr, body: &[HirStmt]) -> Result<bool, String> {
+    fn compile_while_inner(
+        &mut self,
+        cond: &HirExpr,
+        body: &[HirStmt],
+        counter: Option<&str>,
+    ) -> Result<bool, String> {
         let function = self.current_function();
 
         let header_bb = self.context.append_basic_block(function, "whilecond");
@@ -1091,6 +1100,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.prepromote_variable_to_arena_cell(&name, &hir_ty)?;
         }
         self.preallocate_captured_vars(cond, body)?;
+        let counter = self.integer_counter(cond, body, counter)?;
 
         // A checked native Promise capture can split the incoming block
         // into retain-failed and retain-ready successors. Later loop
@@ -1140,6 +1150,9 @@ impl<'ctx> HirCompiler<'ctx> {
         self.stack_promise_slots = self.loop_promotion_scopes[promotion_scope_index]
             .stack_promise_slots.clone();
         if !body_terminated {
+            if let Some((_, integer)) = counter {
+                self.advance_integer_counter(integer)?;
+            }
             self.builder
                 .build_unconditional_branch(header_bb)
                 .map_err(|e| e.to_string())?;
@@ -1160,6 +1173,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         self.builder.position_at_end(header_bb);
+        if let Some((cell, integer)) = counter {
+            self.publish_integer_counter(cell, integer)?;
+        }
         self.reload_fresh_cells()?;
         let poll_index = self.emit_arena_poll()?;
         if self.worker_stop_polls {
