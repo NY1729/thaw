@@ -1696,6 +1696,9 @@ fn build_with_native_mode_routed(
     }
     if let Some(thaw_js_lib) = &thaw_js_lib {
         linker.arg(thaw_js_lib);
+        if v8 && cfg!(target_os = "linux") {
+            linker.arg(V8_WRAP_MMAP);
+        }
     }
     if let Some(intl_lib) = intl_lib {
         // Needs thaw-arena's string allocator, which may only be pulled in by this archive.
@@ -2995,6 +2998,9 @@ fn rt_shared_export_file() -> &'static str {
     "_thaw_*\n___thaw_*\n_createServer\n_existsSync\n_readFileSync\n_writeFileSync\n_mkdirSync\n"
 }
 
+/// V8's address-space reservations go through `thaw-v8`'s wrapper, so programs start under `ulimit -v`.
+const V8_WRAP_MMAP: &str = "-Wl,--wrap=mmap64";
+
 #[cfg(not(target_vendor = "apple"))]
 fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &str) -> Command {
     let mut command = Command::new("cc");
@@ -3017,6 +3023,9 @@ fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &st
         .arg(format!("-Wl,--version-script={}", map.display()))
         .arg("-o")
         .arg(output);
+    if soname.starts_with("libthaw_rt_v8") {
+        command.arg(V8_WRAP_MMAP);
+    }
     command
 }
 
