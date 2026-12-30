@@ -15,7 +15,6 @@
 //! array (O(n)); keep it while links are rare, add a version word to the native header if not.
 
 use super::*;
-use std::collections::HashMap;
 
 type Field = (Vec<u8>, usize, Kind);
 
