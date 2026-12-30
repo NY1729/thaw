@@ -412,6 +412,11 @@ impl<'a> FnLowerer<'a> {
         parameter_types: &[HirType],
         expected_return: Option<&HirType>,
     ) -> Result<HirExpr, String> {
+        // `.then(JSON.parse)`: a builtin has no function value of its own.
+        let conversion = self.builtin_conversion_callback(expr).filter(|_| {
+            !matches!(expr, Expr::Ident(ident) if self.scope.contains_key(&self.resolve_binding(ident.sym.as_ref())))
+        });
+        let expr = conversion.as_ref().unwrap_or(expr);
         let callback = match expr {
             Expr::Arrow(arrow) => {
                 let lowered = self.lower_contextual_arrow(arrow, parameter_types, expected_return)?;

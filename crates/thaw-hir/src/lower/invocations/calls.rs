@@ -3819,7 +3819,10 @@ impl<'a> FnLowerer<'a> {
                         let plain_callable = matches!(callable_shape, HirType::Object(fields)
                             if fields.iter().any(|(name, ty)| name == requested_property
                                 && matches!(ty, HirType::Function(..) | HirType::CallableFunction(..))));
-                        if plain_callable {
+                        // `const that = this; that.method()` reads the receiver as `this.method()` does.
+                        let dynamic_receiver = matches!(callable_shape, HirType::Json | HirType::JsValue | HirType::Dynamic)
+                            && matches!(object_ty, HirType::NonArrowReceiver(_));
+                        if plain_callable || dynamic_receiver {
                             return self.lower_dynamic_value_method_call(
                                 &member.obj,
                                 requested_property,

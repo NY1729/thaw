@@ -6000,8 +6000,9 @@ impl<'a> FnLowerer<'a> {
                         let mut iterable = self.lower_expr(&argument.expr)?;
                         iterable = self.native_collection_entries(iterable)?;
                         let mut actual_type = self.infer_expr_type(&iterable)?;
-                        // A string is iterable by code point: `new Set("abc")` is `new Set([..."abc"])`.
-                        if actual_type == HirType::Str && !is_weak {
+                        // A string is iterable by code point: `new Set("abc")` is `new Set([..."abc"])`; a run-time
+                        // (`any`) iterable is read the same way.
+                        if matches!(actual_type, HirType::Str | HirType::Json | HirType::JsValue) && !is_weak {
                             let spread = Expr::Array(swc_ecma_ast::ArrayLit {
                                 span: swc_common::DUMMY_SP,
                                 elems: vec![Some(swc_ecma_ast::ExprOrSpread {
@@ -6011,6 +6012,14 @@ impl<'a> FnLowerer<'a> {
                             });
                             iterable = self.lower_expr(&spread)?;
                             actual_type = self.infer_expr_type(&iterable)?;
+                        }
+                        // `new Set(map.keys())`: an iterator is collected before the element type is read off it.
+                        if let Some((collected, collected_type)) =
+                            self.collect_generator_for_array_spread(iterable.clone(), &actual_type)?
+                        {
+                            iterable = collected;
+                            // The collector reports the element type.
+                            actual_type = HirType::Array(Box::new(collected_type));
                         }
                         if !is_weak {
                             if let HirType::Union(members) = &actual_type {
@@ -6101,13 +6110,6 @@ impl<'a> FnLowerer<'a> {
                         }
 
                         let mut source_array_type = actual_type.clone();
-                        if let Some((collected, collected_type)) =
-                            self.collect_generator_for_array_spread(iterable.clone(), &actual_type)?
-                        {
-                            iterable = collected;
-                            // The collector reports the element type.
-                            source_array_type = HirType::Array(Box::new(collected_type));
-                        }
                         let source_element_type = if explicit_target
                                 && matches!(&iterable, HirExpr::ArrayLit(values) if values.is_empty())
                             {

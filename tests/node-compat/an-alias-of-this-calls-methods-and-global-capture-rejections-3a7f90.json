@@ -1,0 +1,6 @@
+{
+  "name": "an alias of this calls methods and events.captureRejections applies to new emitters",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import events, { EventEmitter } from \"events\";\nfunction run(f) { f.call({ go() { return \"go\"; }, n: 1 }); }\nfunction main() {\n  run(function () { const that = this; console.log(that.go()); that.n = 2; console.log(that.n); });\n  events.captureRejections = true;\n  const e = new EventEmitter();\n  e.on(\"error\", (x) => console.log(\"caught\", x.message));\n  e.on(\"x\", async () => { throw new Error(\"boom\"); });\n  e.emit(\"x\");\n}\nmain();\n"
+}
