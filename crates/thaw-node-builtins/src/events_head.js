@@ -20,4 +20,4 @@ function EventEmitter(opts) {
   EventEmitter.init.call(this, opts);
 }
 Object.defineProperty(EventEmitter.prototype, kCapture, { value: false, writable: true, enumerable: false });
-var defaultMaxListeners = 10; Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, configurable: true, get: function() { return defaultMaxListeners; }, set: function(value) { validateNumber(value, 'defaultMaxListeners', 0); defaultMaxListeners = value; } }); EventEmitter.captureRejections = false;
+var defaultMaxListeners = 10; Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, configurable: true, get: function() { return defaultMaxListeners; }, set: function(value) { validateNumber(value, 'defaultMaxListeners', 0); defaultMaxListeners = value; } }); Object.defineProperty(EventEmitter, 'captureRejections', { enumerable: true, get: function() { return EventEmitter.prototype[kCapture]; }, set: function(value) { validateBoolean(value, 'EventEmitter.captureRejections'); EventEmitter.prototype[kCapture] = value; } });
