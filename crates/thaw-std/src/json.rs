@@ -66,7 +66,7 @@ mod structured_clone;
 /// use (see that function's doc comment) -- needs a plain `*mut` it can
 /// return across the FFI boundary; a `RefCell` guard's lifetime can't
 /// cross that boundary at all.
-type SharedArray = Rc<SharedValue<Vec<Value>>>;
+type SharedArray = Rc<SharedValue<Vec<Slot>>>;
 /// See `SharedArray`'s own doc comment -- identical reasoning, for
 /// objects. `IndexMap` preserves insertion order for the consumers of
 /// `ordered_object_fields`; WTF-8 keys retain UTF-16 property identity.
@@ -170,7 +170,7 @@ thread_local! {
 }
 
 enum GraphOriginRef {
-    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
+    Array(std::rc::Weak<SharedValue<Vec<Slot>>>),
     Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
@@ -766,10 +766,10 @@ pub extern "C" fn thaw_json_host_from_borrowed_handle(handle: u64) -> *mut Value
 #[no_mangle]
 pub extern "C" fn thaw_json_adopt_handle_marker(value: *mut Value) -> *mut Value {
     let handle = unsafe { value.as_ref() }
-        .and_then(Value::as_object)
+        .and_then(|v| v.as_object())
         .filter(|fields| fields.len() == 1)
         .and_then(|fields| fields.get(b"__thaw_tjs_handle__".as_slice()))
-        .and_then(Value::as_f64)
+        .and_then(|v| v.as_f64())
         // Id 0 is `undefined` (see `host_value_from_owned_handle`), so it adopts too.
         .filter(|handle| handle.is_finite() && *handle >= 0.0 && handle.fract() == 0.0)
         .map(|handle| handle as u64);
@@ -1068,7 +1068,7 @@ fn host_property_predicate(lease: &HostLease, key: &[u8], operation: u8) -> bool
     result.value != 0
 }
 
-fn host_enumerate_values(lease: &HostLease, operation: u8) -> Vec<Value> {
+fn host_enumerate_values(lease: &HostLease, operation: u8) -> Vec<Slot> {
     let Some(ops) = HOST_OPERATIONS.with(|slot| slot.get()) else {
         set_host_error("Host operations unavailable".into());
         return Vec::new();
@@ -1157,7 +1157,7 @@ fn host_enumerable_entries(lease: &HostLease) -> Vec<(Vec<u8>, Value)> {
         if HOST_ERROR.with(|error| error.borrow().is_some()) {
             break;
         }
-        let Value::Host(pair) = pair else {
+        let Value::Host(pair) = pair.into_value() else {
             set_host_error("Invalid host entry pair".into());
             break;
         };
@@ -1314,6 +1314,59 @@ pub(crate) enum Value {
     /// A native byte view (Buffer, Uint8Array, ArrayBuffer, DataView) shared with the
     /// compiled code: reads and writes alias the original store.
     Bytes(Rc<BytesRef>),
+}
+
+/// A container element. Scalars that cost nothing to copy sit in the container; anything else is a shared cell, so a
+/// handle on it needs no copy.
+#[derive(Clone)]
+pub(crate) enum Slot {
+    Inline(Value),
+    Cell(Rc<Value>),
+}
+impl std::ops::Deref for Slot {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => cell,
+        }
+    }
+}
+/// Writing to an element copies a cell that is also held elsewhere, so an element stays an independent value.
+impl std::ops::DerefMut for Slot {
+    fn deref_mut(&mut self) -> &mut Value {
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => Rc::make_mut(cell),
+        }
+    }
+}
+impl FromIterator<Value> for Vec<Slot> {
+    fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
+        values.into_iter().map(Slot::from).collect()
+    }
+}
+impl Slot {
+    /// Moves the value out; copies it only while its cell is still shared.
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Self::Inline(value) => value,
+            Self::Cell(cell) => Rc::try_unwrap(cell).unwrap_or_else(|shared| (*shared).clone()),
+        }
+    }
+
+    /// Whether something besides its container holds this element.
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Cell(cell) if Rc::strong_count(cell) > 1)
+    }
+}
+impl From<Value> for Slot {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Self::Inline(value),
+            _ => Self::Cell(Rc::new(value)),
+        }
+    }
 }
 
 /// Pins the native view record while any Json value refers to it.
@@ -1648,7 +1701,7 @@ fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
 
 /// A native view over the thaw-js store described by an `xj` node (no copy), pinned until its record is reclaimed.
 fn external_bytes_value(node: &Fields) -> Option<Value> {
-    let number = |name: &str| node.get(name.as_bytes()).and_then(Value::as_f64);
+    let number = |name: &str| node.get(name.as_bytes()).and_then(|v| v.as_f64());
     let (ptr, store_len, offset, len, kind, pin, release) = (
         number("p")? as usize,
         number("sl")? as usize,
@@ -1911,7 +1964,7 @@ fn bytes_to_json_text(bytes: &BytesRef, out: &mut Vec<u8>) {
 }
 
 impl Value {
-    fn shared_array(items: Vec<Value>) -> Value {
+    fn shared_array(items: Vec<Slot>) -> Value {
         Value::Array(Rc::new(SharedValue {
             data: UnsafeCell::new(items),
             napi_lease: RefCell::new(None),
@@ -1929,7 +1982,7 @@ impl Value {
         }))
     }
 
-    fn as_array(&self) -> Option<&Vec<Value>> {
+    fn as_array(&self) -> Option<&Vec<Slot>> {
         match self {
             Value::Array(items) => Some(shared_array_ref(items)),
             _ => None,
@@ -2113,7 +2166,7 @@ fn describe_circle(circle: &[(usize, *const Value)], _again: &Value) -> String {
         Value::Array(_) => "Array".to_string(),
         Value::Object(fields) => shared_object_ref(fields)
             .get(b"__thaw_class__".as_slice())
-            .and_then(Value::as_str)
+            .and_then(|v| v.as_str())
             .map_or_else(
                 || "Object".to_string(),
                 |name| plain_class_name(name).to_string(),
@@ -2126,7 +2179,7 @@ fn describe_circle(circle: &[(usize, *const Value)], _again: &Value) -> String {
         match holder {
             Value::Array(items) => shared_array_ref(items)
                 .iter()
-                .position(hit)
+                .position(|child| hit(child))
                 .map_or_else(String::new, |index| format!("index {index}")),
             Value::Object(fields) => shared_object_ref(fields)
                 .iter()
@@ -2199,7 +2252,7 @@ fn host_circle_message(root: &Rc<HostLease>) -> Option<String> {
             host_enumerate_values(lease, 3)
                 .into_iter()
                 .enumerate()
-                .map(|(index, value)| (format!("index {index}"), value))
+                .map(|(index, value)| (format!("index {index}"), value.into_value()))
                 .collect()
         } else {
             host_enumerable_entries(lease)
@@ -2380,7 +2433,7 @@ pub unsafe extern "C" fn thaw_json_state_key(value: *const Value) -> *const u8 {
 /// `Value::as_array`/`as_object`, which need the whole `&Value`, don't
 /// apply). See `SharedArray`'s own doc comment for why this is a raw
 /// `UnsafeCell` read (not a `RefCell` borrow) in the first place.
-fn shared_array_ref(items: &SharedArray) -> &Vec<Value> {
+fn shared_array_ref(items: &SharedArray) -> &Vec<Slot> {
     native_links::pull(Rc::as_ptr(items) as usize);
     unsafe { &*items.get() }
 }
@@ -2755,7 +2808,7 @@ thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its
     // address while a Host release callback reenters this thread.
     static NEXT_ARENA_OWNED_JSON_ROOT: Cell<u64> = const { Cell::new(0) };
-    static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64)>> = RefCell::new(PtrMap::default());
+    static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64, u32)>> = RefCell::new(PtrMap::default());
     // Boxes not yet in `ARENA_OWNED_JSON_ROOTS`: most are destroyed by generated code soon after they are made, and
     // registering one costs an arena token and two tables. They are registered when this list fills, before the
     // table is read, and before an arena reset.
@@ -2906,7 +2959,7 @@ fn register_waiting_json_roots() {
 }
 
 /// `ARENA_OWNED_JSON_ROOTS`, with every box in it.
-fn arena_owned_roots<R>(read: impl FnOnce(&RefCell<PtrMap<(usize, bool, u64)>>) -> R) -> R {
+fn arena_owned_roots<R>(read: impl FnOnce(&RefCell<PtrMap<(usize, bool, u64, u32)>>) -> R) -> R {
     register_waiting_json_roots();
     ARENA_OWNED_JSON_ROOTS.with(read)
 }
@@ -2915,8 +2968,18 @@ fn untrack_arena_owned_json_root(value: *mut Value) {
     if take_waiting_json_root(value) {
         return;
     }
-    let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow_mut().remove(&(value as usize)));
-    if removed.is_some() {
+    let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        match roots.get_mut(&(value as usize)) {
+            Some(entry) if entry.3 > 1 => {
+                entry.3 -= 1;
+                false
+            }
+            Some(_) => roots.remove(&(value as usize)).is_some(),
+            None => false,
+        }
+    });
+    if removed {
         thaw_arena::forget_references(value as usize);
     }
 }
@@ -2927,7 +2990,7 @@ fn untrack_arena_owned_json_root(value: *mut Value) {
 unsafe fn consume_owned_json_value(value: *mut Value) -> Value {
     untrack_typed_decode_child(value);
     untrack_arena_owned_json_root(value);
-    *unsafe { Box::from_raw(value) }
+    Rc::unwrap_or_clone(unsafe { Rc::from_raw(value) })
 }
 
 fn exception_json_root_is_pinned(value: *const Value) -> bool {
@@ -2974,7 +3037,7 @@ fn reset_arena_owned_json_roots(tracing: bool) {
         roots
             .borrow()
             .iter()
-            .filter_map(|(&value, &(token, was_traced, serial))| {
+            .filter_map(|(&value, &(token, was_traced, serial, _))| {
                 let reclaimed = !tracing || !was_traced || thaw_arena::was_reclaimed(token);
                 if !reclaimed {
                     return None;
@@ -3004,11 +3067,14 @@ fn reset_arena_owned_json_roots(tracing: bool) {
                 None
             }
         });
-        if removed.is_none() {
+        let Some((_, _, _, handles)) = removed else {
             continue;
-        }
+        };
         thaw_arena::forget_references(value);
-        unsafe { thaw_json_destroy(value as *mut Value) };
+        // one reference to the cell for each handle
+        for _ in 0..handles {
+            unsafe { thaw_json_destroy(value as *mut Value) };
+        }
     }
 }
 
@@ -3033,8 +3099,18 @@ fn register_json_root(value: *mut Value) -> *mut Value {
     if value.is_null() {
         return value;
     }
-    take_waiting_json_root(value);
-    if ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize))) {
+    let was_waiting = take_waiting_json_root(value);
+    let known = ARENA_OWNED_JSON_ROOTS.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        let entry = roots.get_mut(&(value as usize));
+        let known = entry.is_some();
+        // a second handle on the same cell (one that was still waiting): the reset has to end it too
+        if let Some(entry) = entry.filter(|_| was_waiting) {
+            entry.3 += 1;
+        }
+        known
+    });
+    if known {
         return value;
     }
     let traced = thaw_arena::is_tracing();
@@ -3061,7 +3137,7 @@ fn register_json_root(value: *mut Value) -> *mut Value {
     ARENA_OWNED_JSON_ROOTS.with(|roots| {
         roots
             .borrow_mut()
-            .insert(value as usize, (token as usize, traced, serial));
+            .insert(value as usize, (token as usize, traced, serial, 1));
     });
     if traced {
         thaw_arena::replace_reference(value as usize, 0, token as usize);
@@ -3085,10 +3161,10 @@ fn trace_json_error_refs(owner: usize, pending: &mut Vec<usize>) {
                 thaw_arena::push_error_ids(text.as_bytes(), pending);
             }
             Value::Array(items) if seen.insert(Rc::as_ptr(items) as usize) => {
-                work.extend(unsafe { &*items.get() });
+                work.extend(unsafe { &*items.get() }.iter().map(|slot| &**slot));
             }
             Value::Object(fields) if seen.insert(Rc::as_ptr(fields) as usize) => {
-                work.extend(unsafe { &*fields.get() }.values());
+                work.extend(unsafe { &*fields.get() }.values().map(|slot| &**slot));
             }
             _ => {}
         }
@@ -3525,7 +3601,13 @@ fn leak(value: Value) -> *mut Value {
     if thaw_arena::stats_enabled() && !JSON_STATS_REGISTERED.with(|r| r.replace(true)) {
         thaw_arena::register_stats_provider(json_box_stats);
     }
-    let raw = Box::into_raw(Box::new(value));
+    adopt(Rc::new(value))
+}
+
+/// A new handle on `cell`, to be ended by one `thaw_json_destroy` (or by an arena reset).
+#[track_caller]
+fn adopt(cell: Rc<Value>) -> *mut Value {
+    let raw = Rc::into_raw(cell).cast_mut();
     if thaw_arena::stats_enabled() {
         let site = std::panic::Location::caller();
         let mut sites = JSON_BOX_SITES.lock().unwrap_or_else(|e| e.into_inner());
@@ -3618,6 +3700,7 @@ pub extern "C" fn thaw_json_get_prototype(object: *const Value) -> *mut Value {
             host_enumerate_values(lease, 8)
                 .into_iter()
                 .next()
+                .map(Slot::into_value)
                 .unwrap_or(Value::Null),
         );
     }
@@ -3770,7 +3853,7 @@ fn napi_non_finite_value(value: f64) -> Value {
     };
     fields.insert(
         b"$__thaw_non_finite$".to_vec(),
-        Value::String(tag.to_string()),
+        (Value::String(tag.to_string())).into(),
     );
     brand_internal_value(Value::shared_object(fields))
 }
@@ -3792,13 +3875,13 @@ fn ordered_object_fields(fields: &Fields) -> Vec<(&Vec<u8>, &Value)> {
         if let Some(index) = array_index_key(key) {
             indices.push((index, key, value));
         } else {
-            names.push((key, value));
+            names.push((key, &**value));
         }
     }
     indices.sort_by_key(|(index, _, _)| *index);
     indices
         .into_iter()
-        .map(|(_, key, value)| (key, value))
+        .map(|(_, key, value)| (key, &**value))
         .chain(names)
         .collect()
 }
@@ -4146,7 +4229,7 @@ fn filtered_json_omitting_undefined(value: &Value, keys: &[Vec<u8>]) -> Value {
                 if !is_json_undefined(&resolved) {
                     fields.insert(
                         key.clone(),
-                        filtered_json_omitting_undefined(&resolved, keys),
+                        (filtered_json_omitting_undefined(&resolved, keys)).into(),
                     );
                 }
             }
@@ -4459,7 +4542,7 @@ impl<'a> JsonParser<'a> {
             return Some(Value::shared_array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push((self.parse_value()?).into());
             self.skip_whitespace();
             match self.peek()? {
                 b',' => self.position += 1,
@@ -4501,7 +4584,7 @@ impl<'a> JsonParser<'a> {
             }
             self.position += 1;
             let value = self.parse_value()?;
-            fields.insert(key, value);
+            fields.insert(key, (value).into());
             self.skip_whitespace();
             match self.peek()? {
                 b',' => self.position += 1,
@@ -4637,8 +4720,8 @@ impl DestroyNode {
     }
 
     /// The container children (the only values the graph analysis follows); scalar children are not cloned.
-    fn values(&self) -> Vec<Value> {
-        let is_container = |value: &&Value| matches!(value, Value::Array(_) | Value::Object(_));
+    fn values(&self) -> Vec<Slot> {
+        let is_container = |value: &&Slot| matches!(&***value, Value::Array(_) | Value::Object(_));
         match self {
             Self::Array(items) => shared_array_ref(items)
                 .iter()
@@ -4653,7 +4736,14 @@ impl DestroyNode {
         }
     }
 
-    fn take_values(&self) -> Vec<Value> {
+    fn for_each_slot(&self, visit: impl FnMut(&Slot)) {
+        match self {
+            Self::Array(items) => shared_array_ref(items).iter().for_each(visit),
+            Self::Object(fields) => shared_object_ref(fields).values().for_each(visit),
+        }
+    }
+
+    fn take_values(&self) -> Vec<Slot> {
         match self {
             Self::Array(items) => std::mem::take(&mut *shared_array_ref_mut(items)),
             Self::Object(fields) => std::mem::take(&mut *shared_object_ref_mut(fields))
@@ -4711,7 +4801,7 @@ fn is_unshared_tree(root: &Value) -> bool {
     while let Some(value) = stack.pop() {
         match value {
             Value::Array(items) => {
-                for child in unsafe { &*items.get() }.iter().rev() {
+                for child in unsafe { &*items.get() }.iter().map(|slot| &**slot).rev() {
                     if !child_ok(child) {
                         return false;
                     }
@@ -4721,7 +4811,7 @@ fn is_unshared_tree(root: &Value) -> bool {
                 }
             }
             Value::Object(fields) => {
-                for child in unsafe { &*fields.get() }.values().rev() {
+                for child in unsafe { &*fields.get() }.values().map(|slot| &**slot).rev() {
                     if !child_ok(child) {
                         return false;
                     }
@@ -4813,7 +4903,7 @@ fn release_isolated_json_cycles(root: &Value) {
         return;
     }
     sever_isolated_json_graph(
-        vec![root.clone()],
+        vec![(root.clone()).into()],
         object_identity_key(root),
         Some(root),
         Vec::new(),
@@ -4827,7 +4917,7 @@ fn release_isolated_json_cycles(root: &Value) {
 /// acyclic proof may be remembered. `extra_hosts` / `extra_leases` were collected by the caller and are released last,
 /// after every graph owner is gone.
 fn sever_isolated_json_graph(
-    initial: Vec<Value>,
+    initial: Vec<Slot>,
     root_identity: Option<usize>,
     verdict_root: Option<&Value>,
     extra_hosts: Vec<Rc<HostLease>>,
@@ -4836,7 +4926,7 @@ fn sever_isolated_json_graph(
     let mut nodes = PtrMap::<DestroyNode>::default();
     let mut edges = PtrMap::<Vec<usize>>::default();
     let mut pending = initial;
-    while let Some(value) = pending.pop() {
+    while let Some(value) = pending.pop().map(Slot::into_value) {
         let Some(identity) = object_identity_key(&value) else {
             continue;
         };
@@ -4851,11 +4941,14 @@ fn sever_isolated_json_graph(
         };
         let mut children = node.values();
         if let Some(prototype) = PROTOTYPES.with(|table| table.borrow().get(&identity).cloned()) {
-            children.push(prototype);
+            children.push((prototype).into());
         }
         edges.insert(
             identity,
-            children.iter().filter_map(object_identity_key).collect(),
+            children
+                .iter()
+                .filter_map(|child| object_identity_key(child))
+                .collect(),
         );
         nodes.insert(identity, node);
         pending.extend(children);
@@ -4896,6 +4989,14 @@ fn sever_isolated_json_graph(
             (node.strong_count() != accounted).then_some(*identity)
         })
         .collect::<Vec<_>>();
+    // A handle on an element cell does not show in its container's count.
+    for node in nodes.values() {
+        node.for_each_slot(|slot| {
+            if slot.is_shared() {
+                pending.extend(object_identity_key(slot));
+            }
+        });
+    }
     while let Some(identity) = pending.pop() {
         if !retained.insert(identity) {
             continue;
@@ -4919,7 +5020,7 @@ fn sever_isolated_json_graph(
         // enters the JS engine and may run user-observable code. No side-table borrow
         // or partly-cleared graph remains when the callbacks run.
         detached.extend(PROTOTYPES.with(|table| table.borrow_mut().remove(identity)));
-        detached.extend(node.take_values());
+        detached.extend(node.take_values().into_iter().map(Slot::into_value));
         pending_napi_release.extend(node.take_napi_lease());
     }
     // A HostLease release can re-enter thaw_json_destroy for another Box.
@@ -4951,25 +5052,25 @@ fn sever_isolated_json_graph(
 /// analysis as before, starting from those containers (their owners inside the freed region no longer exist, so the
 /// component the analysis sees is the old one minus the nodes that were certainly isolated).
 fn free_unique_json_tree(root: Value) {
-    let mut stack = vec![root];
+    let mut stack: Vec<Slot> = vec![root.into()];
     let mut hosts: Vec<Rc<HostLease>> = Vec::new();
     let mut leases: Vec<Rc<NapiLease>> = Vec::new();
-    let mut shared: Vec<Value> = Vec::new();
+    let mut shared: Vec<Slot> = Vec::new();
     loop {
         while let Some(node) = stack.pop() {
             // `node` is the only owner of its container (checked when it was pushed, and the container is not
             // reachable from anywhere else), so reading and emptying it through the raw cell cannot alias.
-            match &node {
+            match &*node {
                 Value::Array(items) => {
                     leases.extend(items.napi_lease.borrow_mut().take());
                     for child in std::mem::take(unsafe { &mut *items.get() }) {
-                        sort_destroy_child(child, &mut stack, &mut shared, &mut hosts);
+                        sort_destroy_child(child.into_value(), &mut stack, &mut shared, &mut hosts);
                     }
                 }
                 Value::Object(fields) => {
                     leases.extend(fields.napi_lease.borrow_mut().take());
                     for child in std::mem::take(unsafe { &mut *fields.get() }).into_values() {
-                        sort_destroy_child(child, &mut stack, &mut shared, &mut hosts);
+                        sort_destroy_child(child.into_value(), &mut stack, &mut shared, &mut hosts);
                     }
                 }
                 _ => {}
@@ -4981,9 +5082,9 @@ fn free_unique_json_tree(root: Value) {
         // one reference per set-aside container; a container whose other owners were all freed above is unique now
         let mut seen = HashSet::new();
         shared.retain(|value| object_identity_key(value).is_some_and(|key| seen.insert(key)));
-        let (unique, still_shared): (Vec<Value>, Vec<Value>) = std::mem::take(&mut shared)
+        let (unique, still_shared): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut shared)
             .into_iter()
-            .partition(|value| match value {
+            .partition(|value| match &**value {
                 Value::Array(items) => Rc::strong_count(items) == 1,
                 Value::Object(fields) => Rc::strong_count(fields) == 1,
                 _ => false,
@@ -4992,7 +5093,7 @@ fn free_unique_json_tree(root: Value) {
         if unique.is_empty() {
             break;
         }
-        stack = unique;
+        stack = unique.into_iter().map(Slot::into_value).collect();
     }
     if shared.is_empty() {
         drop(hosts);
@@ -5006,8 +5107,8 @@ fn free_unique_json_tree(root: Value) {
 /// another owner is set aside, a host lease is held for the end, anything else is dropped here.
 fn sort_destroy_child(
     child: Value,
-    stack: &mut Vec<Value>,
-    shared: &mut Vec<Value>,
+    stack: &mut Vec<Slot>,
+    shared: &mut Vec<Slot>,
     hosts: &mut Vec<Rc<HostLease>>,
 ) {
     match child {
@@ -5019,9 +5120,9 @@ fn sort_destroy_child(
                 _ => false,
             };
             if unique {
-                stack.push(container);
+                stack.push((container).into());
             } else {
-                shared.push(container);
+                shared.push((container).into());
             }
         }
         _ => {}
@@ -5030,7 +5131,13 @@ fn sort_destroy_child(
 
 /// Destroys an owned Json Box.
 fn release_json_box(value: *mut Value) {
-    let unique_root = match unsafe { &*value } {
+    // SAFETY: a handle owns one strong reference to its cell
+    let cell = unsafe { Rc::from_raw(value) };
+    // Another handle or a container element still holds the cell: nothing it refers to loses an owner.
+    if Rc::strong_count(&cell) > 1 {
+        return;
+    }
+    let unique_root = match &*cell {
         Value::Array(items) => Rc::strong_count(items) == 1,
         Value::Object(fields) => Rc::strong_count(fields) == 1,
         _ => false,
@@ -5038,11 +5145,10 @@ fn release_json_box(value: *mut Value) {
     // A table of prototype entries owns real Value clones, and a root with another owner may sit on a cycle through
     // itself: both keep the analysis-then-drop path.
     if !unique_root || PROTOTYPES.with(|table| !table.borrow().is_empty()) {
-        release_isolated_json_cycles(unsafe { &*value });
-        drop(unsafe { Box::from_raw(value) });
+        release_isolated_json_cycles(&cell);
         return;
     }
-    free_unique_json_tree(*unsafe { Box::from_raw(value) });
+    free_unique_json_tree(Rc::unwrap_or_clone(cell));
 }
 
 /// # Safety
@@ -5156,7 +5262,7 @@ pub unsafe extern "C" fn thaw_json_borrowed_handle_id(value: *const Value) -> u6
     }
     fields
         .get(b"__thaw_js_handle_id__".as_slice())
-        .and_then(Value::as_f64)
+        .and_then(|v| v.as_f64())
         .filter(|handle| {
             handle.is_finite()
                 && *handle > 0.0
@@ -5227,10 +5333,10 @@ pub unsafe extern "C" fn thaw_json_handle_id(value: *const Value) -> u64 {
     }
     unsafe { value.as_ref() }
         .filter(|value| is_branded_wrapper(value))
-        .and_then(Value::as_object)
+        .and_then(|v| v.as_object())
         .filter(|fields| fields.len() == 1)
         .and_then(|fields| fields.get(b"__thaw_js_handle_id__".as_slice()))
-        .and_then(Value::as_f64)
+        .and_then(|v| v.as_f64())
         .filter(|handle| handle.is_finite() && *handle > 0.0 && handle.fract() == 0.0)
         .map(|handle| handle as u64)
         .unwrap_or(0)
@@ -5261,10 +5367,10 @@ pub extern "C" fn thaw_json_brand_handle_placeholder(value: *mut Value) -> *mut 
         }
     }
     let is_placeholder = unsafe { value.as_ref() }
-        .and_then(Value::as_object)
+        .and_then(|v| v.as_object())
         .filter(|fields| fields.len() == 1)
         .and_then(|fields| fields.get(b"__thaw_js_handle_id__".as_slice()))
-        .and_then(Value::as_f64)
+        .and_then(|v| v.as_f64())
         .is_some_and(|handle| handle.is_finite() && handle > 0.0 && handle.fract() == 0.0);
     if is_placeholder {
         thaw_json_brand_wrapper(value)
@@ -5351,7 +5457,7 @@ fn branded_buffer_bytes(value: &Value) -> Option<Vec<u8>> {
     let items = value
         .as_object()
         .and_then(|fields| fields.get(b"data".as_slice()))
-        .and_then(Value::as_array)?;
+        .and_then(|v| v.as_array())?;
     Some(
         items
             .iter()
@@ -5387,7 +5493,7 @@ fn write_graph_token(
     value: &Value,
     out: &mut Vec<u8>,
     ids: &mut HashMap<usize, usize>,
-    nodes: &mut Vec<Value>,
+    nodes: &mut Vec<Slot>,
 ) {
     // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store). A message to
     // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
@@ -5397,7 +5503,7 @@ fn write_graph_token(
             && unsafe { thaw_bytes_console_info(bytes.record, 7.0) } != 0.0
         {
             let index = *ids.entry(bytes.record as usize).or_insert_with(|| {
-                nodes.push(value.clone());
+                nodes.push((value.clone()).into());
                 nodes.len() - 1
             });
             out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
@@ -5407,7 +5513,7 @@ fn write_graph_token(
     if let (Value::Bytes(bytes), false) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
         let key = bytes.record as usize;
         let index = *ids.entry(key).or_insert_with(|| {
-            nodes.push(value.clone());
+            nodes.push((value.clone()).into());
             nodes.len() - 1
         });
         out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
@@ -5425,7 +5531,7 @@ fn write_graph_token(
             ][usize::from(bytes.kind().min(3))]
             {
                 let mut fields = wrapper.as_object().unwrap().clone();
-                fields.insert(b"type".to_vec(), Value::String(kind.into()));
+                fields.insert(b"type".to_vec(), (Value::String(kind.into())).into());
                 return write_graph_token(
                     &brand_internal_value(Value::shared_object(fields)),
                     out,
@@ -5454,7 +5560,7 @@ fn write_graph_token(
     } else if let Some(identity) = object_identity_key(value) {
         let index = *ids.entry(identity).or_insert_with(|| {
             let index = nodes.len();
-            nodes.push(value.clone());
+            nodes.push((value.clone()).into());
             index
         });
         out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
@@ -5537,7 +5643,7 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
         if index != 0 {
             out.push(b',');
         }
-        let node = nodes[index].clone();
+        let node: Value = (*nodes[index]).clone();
         if let Value::Bytes(bytes) = &node {
             if GRAPH_COPY_BYTES.with(Cell::get) {
                 // Retained here, released by whichever thread decodes the node (`{"sab":id}`).
@@ -5568,7 +5674,7 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                 .as_object()
                 .filter(|fields| fields.len() == 1)
                 .and_then(|fields| fields.get(b"__thaw_js_handle_id__".as_slice()))
-                .and_then(Value::as_f64)
+                .and_then(|v| v.as_f64())
                 .filter(|handle| handle.is_finite() && *handle > 0.0 && handle.fract() == 0.0)
             {
                 let handle = handle as u64;
@@ -5615,10 +5721,10 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
         }
         if is_branded_wrapper(&node) {
             if let Some(fields) = node.as_object().filter(|fields| fields.len() == 2) {
-                if fields.get(b"type".as_slice()).and_then(Value::as_str) == Some("Buffer") {
+                if fields.get(b"type".as_slice()).and_then(|v| v.as_str()) == Some("Buffer") {
                     if let Some(bytes) = fields
                         .get(b"data".as_slice())
-                        .and_then(Value::as_array)
+                        .and_then(|v| v.as_array())
                         .filter(|bytes| {
                             bytes.iter().all(|byte| {
                                 byte.as_f64().is_some_and(|number| {
@@ -5691,14 +5797,16 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                 // bytes cross as a `b` node, as a native byte array does.
                 let bytes_kind = fields_ref
                     .get(b"type".as_slice())
-                    .and_then(Value::as_str)
+                    .and_then(|v| v.as_str())
                     .filter(|kind| matches!(*kind, "ArrayBuffer" | "DataView" | "Uint8Array"));
                 if is_branded_wrapper(&node)
                     && (bytes_kind.is_some() || buffer_shape_legacy(&node as *const Value) == 1)
                 {
-                    if let Some(Value::Array(data)) = fields_ref.get(b"data".as_slice()) {
+                    if let Some(Value::Array(data)) =
+                        fields_ref.get(b"data".as_slice()).map(|v| &**v)
+                    {
                         let data = shared_array_ref(data);
-                        if data.iter().all(|byte| matches!(byte, Value::Number(_))) {
+                        if data.iter().all(|byte| matches!(&**byte, Value::Number(_))) {
                             out.extend_from_slice(b"{\"b\":[");
                             for (slot, byte) in data.iter().enumerate() {
                                 if slot != 0 {
@@ -5717,8 +5825,9 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                     }
                 }
                 if is_branded_wrapper(&node) && fields_ref.len() == 1 {
-                    if let Some(Value::Array(_)) =
-                        fields_ref.get(b"__thaw_map_entries__".as_slice())
+                    if let Some(Value::Array(_)) = fields_ref
+                        .get(b"__thaw_map_entries__".as_slice())
+                        .map(|v| &**v)
                     {
                         out.extend_from_slice(b"{\"m\":");
                         write_graph_token(
@@ -5731,7 +5840,9 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                         index += 1;
                         continue;
                     }
-                    if let Some(Value::Array(_)) = fields_ref.get(b"__thaw_set_values__".as_slice())
+                    if let Some(Value::Array(_)) = fields_ref
+                        .get(b"__thaw_set_values__".as_slice())
+                        .map(|v| &**v)
                     {
                         out.extend_from_slice(b"{\"s\":");
                         write_graph_token(
@@ -5745,24 +5856,24 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                         continue;
                     }
                     if let Some(Value::Object(pattern)) =
-                        fields_ref.get(b"__thaw_regexp__".as_slice())
+                        fields_ref.get(b"__thaw_regexp__".as_slice()).map(|v| &**v)
                     {
                         let pattern = shared_object_ref(pattern);
                         if let Some(source @ (Value::String(_) | Value::Wtf8(_))) =
-                            pattern.get(b"source".as_slice())
+                            pattern.get(b"source".as_slice()).map(|v| &**v)
                         {
                             out.extend_from_slice(b"{\"re\":[");
                             write_json_value(source, &mut out, None, 0);
                             out.push(b',');
                             if let Some(flags @ (Value::String(_) | Value::Wtf8(_))) =
-                                pattern.get(b"flags".as_slice())
+                                pattern.get(b"flags".as_slice()).map(|v| &**v)
                             {
                                 write_json_value(flags, &mut out, None, 0);
                             } else {
                                 out.extend_from_slice(b"\"\"");
                             }
                             out.push(b',');
-                            match pattern.get(b"lastIndex".as_slice()) {
+                            match pattern.get(b"lastIndex".as_slice()).map(|v| &**v) {
                                 Some(number @ Value::Number(_)) => {
                                     write_json_value(number, &mut out, None, 0)
                                 }
@@ -5838,7 +5949,7 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
         write_json_string(reference.to_string().as_bytes(), &mut out);
     }
     out.push(b']');
-    let origins: Vec<u64> = nodes.iter().map(graph_origin_serial).collect();
+    let origins: Vec<u64> = nodes.iter().map(|node| graph_origin_serial(node)).collect();
     if origins.iter().any(|serial| *serial != 0) {
         out.extend_from_slice(b",\"origins\":[");
         for (index, serial) in origins.iter().enumerate() {
@@ -5872,16 +5983,16 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
 }
 
 fn graph_field<'a>(value: &'a Value, key: &[u8]) -> Option<&'a Value> {
-    value.as_object()?.get(key)
+    value.as_object()?.get(key).map(|v| &**v)
 }
 
 fn napi_wire_lease_tokens(graph: &Value) -> Vec<u64> {
     graph_field(graph, b"napiLeases")
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .map(|tokens| {
             tokens
                 .iter()
-                .filter_map(Value::as_str)
+                .filter_map(|v| v.as_str())
                 .filter_map(|token| token.parse::<u64>().ok())
                 .filter(|token| *token != 0)
                 .collect()
@@ -5912,7 +6023,7 @@ fn parse_graph_grant_snapshot(bytes: &[u8]) -> *mut Value {
 fn graph_token_value(token: &Value, nodes: &[Value]) -> Option<Value> {
     let fields = token.as_object()?;
     // `{ u: 1, fn: name }`: a function in a compiled result, which is JSON data (undefined).
-    if fields.len() == 2 && fields.get(b"u".as_slice()).and_then(Value::as_f64) == Some(1.0) {
+    if fields.len() == 2 && fields.get(b"u".as_slice()).and_then(|v| v.as_f64()) == Some(1.0) {
         return Some(function_sentinel_value(&format!(
             "f{}",
             fields.get(b"fn".as_slice())?.as_str()?
@@ -5921,23 +6032,23 @@ fn graph_token_value(token: &Value, nodes: &[Value]) -> Option<Value> {
     if fields.len() != 1 {
         return None;
     }
-    if let Some(index) = fields.get(b"r".as_slice()).and_then(Value::as_f64) {
+    if let Some(index) = fields.get(b"r".as_slice()).and_then(|v| v.as_f64()) {
         if index < 0.0 || index.fract() != 0.0 {
             return None;
         }
         return nodes.get(index as usize).cloned();
     }
-    if let Some(decimal) = fields.get(b"bi".as_slice()).and_then(Value::as_str) {
+    if let Some(decimal) = fields.get(b"bi".as_slice()).and_then(|v| v.as_str()) {
         return canonical_bigint_decimal(decimal).then(|| Value::BigInt(decimal.to_string()));
     }
     if let Some(value) = fields.get(b"v".as_slice()) {
         return matches!(
-            value,
+            &**value,
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Wtf8(_)
         )
-        .then(|| value.clone());
+        .then(|| (**value).clone());
     }
-    if fields.get(b"u".as_slice()).and_then(Value::as_f64) == Some(1.0) {
+    if fields.get(b"u".as_slice()).and_then(|v| v.as_f64()) == Some(1.0) {
         return Some(napi_undefined_value());
     }
     let non_finite = fields.get(b"nf".as_slice())?.as_str()?;
@@ -5971,8 +6082,14 @@ fn clear_unreachable_graph_nodes(nodes: &[Value], root: Option<&Value>) {
             reachable.insert(*index);
         }
         match &value {
-            Value::Array(items) => pending.extend(shared_array_ref(items).iter().cloned()),
-            Value::Object(fields) => pending.extend(shared_object_ref(fields).values().cloned()),
+            Value::Array(items) => {
+                pending.extend(shared_array_ref(items).iter().map(|slot| (**slot).clone()))
+            }
+            Value::Object(fields) => pending.extend(
+                shared_object_ref(fields)
+                    .values()
+                    .map(|slot| (**slot).clone()),
+            ),
             _ => {}
         }
     }
@@ -6000,16 +6117,16 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
         // lists every index and `length`. A native array stores only the elements, so
         // those standard entries are redundant; any other own property cannot be kept.
         let array_with_properties = fields.len() == 2
-            && fields.get(b"a".as_slice()).is_some_and(Value::is_array)
+            && fields.get(b"a".as_slice()).is_some_and(|v| v.is_array())
             && fields
                 .get(b"p".as_slice())
-                .and_then(Value::as_array)
+                .and_then(|v| v.as_array())
                 .is_some_and(|properties| {
                     properties.iter().all(|entry| {
                         let Some([key, _, _]) = entry.as_array().map(Vec::as_slice) else {
                             return false;
                         };
-                        match key {
+                        match &**key {
                             Value::String(text) => {
                                 text == "length"
                                     || text
@@ -6022,16 +6139,16 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 });
         // A byte node may also name its kind (`"k"`).
         let bytes_with_kind = fields.len() == 2
-            && fields.get(b"b".as_slice()).is_some_and(Value::is_array)
+            && fields.get(b"b".as_slice()).is_some_and(|v| v.is_array())
             && fields
                 .get(b"k".as_slice())
                 .is_some_and(|kind| kind.as_str().is_some());
         if fields.len() != 1 && !array_with_properties && !bytes_with_kind {
             return None;
         }
-        let node = if let Some(items) = fields.get(b"a".as_slice()).and_then(Value::as_array) {
+        let node = if let Some(items) = fields.get(b"a".as_slice()).and_then(|v| v.as_array()) {
             Value::shared_array(Vec::with_capacity(items.len()))
-        } else if let Some(entries) = fields.get(b"o".as_slice()).and_then(Value::as_array) {
+        } else if let Some(entries) = fields.get(b"o".as_slice()).and_then(|v| v.as_array()) {
             let plain = Value::shared_object(Fields::with_capacity(entries.len()));
             mark_graph_plain_object(&plain);
             plain
@@ -6042,18 +6159,18 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             let timestamp = if timestamp.is_null() {
                 napi_non_finite_value(f64::NAN)
             } else {
-                timestamp.clone()
+                (**timestamp).clone()
             };
             brand_internal_value(Value::shared_object(Fields::from([(
                 b"timestamp".to_vec(),
                 timestamp,
             )])))
-        } else if let Some(id) = fields.get(b"sab".as_slice()).and_then(Value::as_f64) {
+        } else if let Some(id) = fields.get(b"sab".as_slice()).and_then(|v| v.as_f64()) {
             let record = unsafe { thaw_sab_from_id(id) };
             if record.is_null() {
                 return None;
             }
-            let number = |name: &[u8]| fields.get(name).and_then(Value::as_f64);
+            let number = |name: &[u8]| fields.get(name).and_then(|v| v.as_f64());
             let (record, typed) = match (number(b"t"), number(b"o"), number(b"l")) {
                 (Some(kind), Some(offset), Some(length)) => {
                     let view = unsafe { thaw_typed_view(record, offset, length, kind) };
@@ -6069,9 +6186,9 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 _root: thaw_arena::ArenaRoot::new(record as usize),
                 typed,
             }))
-        } else if let Some(node) = fields.get(b"xj".as_slice()).and_then(Value::as_object) {
+        } else if let Some(node) = fields.get(b"xj".as_slice()).and_then(|v| v.as_object()) {
             external_bytes_value(node)?
-        } else if let Some(bytes) = fields.get(b"b".as_slice()).and_then(Value::as_array) {
+        } else if let Some(bytes) = fields.get(b"b".as_slice()).and_then(|v| v.as_array()) {
             if !bytes.iter().all(|byte| {
                 byte.as_f64()
                     .is_some_and(|number| (0.0..=255.0).contains(&number) && number.fract() == 0.0)
@@ -6084,9 +6201,9 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                     .iter()
                     .filter_map(|byte| byte.as_f64().map(|n| n as u8))
                     .collect::<Vec<_>>(),
-                fields.get(b"k".as_slice()).and_then(Value::as_str),
+                fields.get(b"k".as_slice()).and_then(|v| v.as_str()),
             )?
-        } else if let Some(handle) = fields.get(b"nh".as_slice()).and_then(Value::as_str) {
+        } else if let Some(handle) = fields.get(b"nh".as_slice()).and_then(|v| v.as_str()) {
             let handle = handle.parse::<u64>().ok()?;
             if handle == 0 {
                 return None;
@@ -6111,7 +6228,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
         } else if let Some(handle) = fields
             .get(b"hdl".as_slice())
             .or_else(|| fields.get(b"hdo".as_slice()))
-            .and_then(Value::as_f64)
+            .and_then(|v| v.as_f64())
         {
             if !handle.is_finite() || handle <= 0.0 || handle.fract() != 0.0 {
                 return None;
@@ -6145,23 +6262,24 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
     }
     let decoded = (|| -> Option<Value> {
         for (description, node) in descriptions.iter().zip(&nodes) {
-            if let Some(items) = graph_field(description, b"a").and_then(Value::as_array) {
+            if let Some(items) = graph_field(description, b"a").and_then(|v| v.as_array()) {
                 let Value::Array(array) = node else {
                     return None;
                 };
                 let mut holes = Vec::new();
                 for (slot, item) in items.iter().enumerate() {
                     if item.as_object().is_some_and(|fields| fields.len() == 1)
-                        && graph_field(item, b"h").and_then(Value::as_f64) == Some(1.0)
+                        && graph_field(item, b"h").and_then(|v| v.as_f64()) == Some(1.0)
                     {
-                        shared_array_ref_mut(array).push(Value::Null);
+                        shared_array_ref_mut(array).push((Value::Null).into());
                         holes.push(slot);
                     } else {
-                        shared_array_ref_mut(array).push(graph_token_value(item, &nodes)?);
+                        shared_array_ref_mut(array).push((graph_token_value(item, &nodes)?).into());
                     }
                 }
                 mark_array_holes(array, holes);
-            } else if let Some(entries) = graph_field(description, b"o").and_then(Value::as_array) {
+            } else if let Some(entries) = graph_field(description, b"o").and_then(|v| v.as_array())
+            {
                 let Value::Object(object) = node else {
                     return None;
                 };
@@ -6171,7 +6289,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         [key, token] | [key, token, _] => (key, token),
                         _ => return None,
                     };
-                    let bytes = match key {
+                    let bytes = match &**key {
                         Value::String(text) => text.as_bytes(),
                         Value::Wtf8(bytes) => bytes,
                         _ => return None,
@@ -6183,8 +6301,10 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         }
                         continue;
                     }
-                    shared_object_ref_mut(object)
-                        .insert(canonical_key(bytes), graph_token_value(token, &nodes)?);
+                    shared_object_ref_mut(object).insert(
+                        canonical_key(bytes),
+                        (graph_token_value(token, &nodes)?).into(),
+                    );
                 }
             }
         }
@@ -6197,24 +6317,26 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 if !entries.is_array() {
                     return None;
                 }
-                shared_object_ref_mut(object).insert(b"__thaw_map_entries__".to_vec(), entries);
+                shared_object_ref_mut(object)
+                    .insert(b"__thaw_map_entries__".to_vec(), (entries).into());
             } else if let Some(token) = graph_field(description, b"s") {
                 let values = graph_token_value(token, &nodes)?;
                 if !values.is_array() {
                     return None;
                 }
-                shared_object_ref_mut(object).insert(b"__thaw_set_values__".to_vec(), values);
-            } else if let Some(parts) = graph_field(description, b"re").and_then(Value::as_array) {
+                shared_object_ref_mut(object)
+                    .insert(b"__thaw_set_values__".to_vec(), (values).into());
+            } else if let Some(parts) = graph_field(description, b"re").and_then(|v| v.as_array()) {
                 let [source, flags, last_index] = parts.as_slice() else {
                     return None;
                 };
-                if !matches!(source, Value::String(_) | Value::Wtf8(_))
-                    || !matches!(flags, Value::String(_) | Value::Wtf8(_))
+                if !matches!(&**source, Value::String(_) | Value::Wtf8(_))
+                    || !matches!(&**flags, Value::String(_) | Value::Wtf8(_))
                 {
                     return None;
                 }
-                let last_index = match last_index {
-                    Value::Number(_) => last_index.clone(),
+                let last_index = match &**last_index {
+                    Value::Number(_) => (**last_index).clone(),
                     Value::String(text) => match text.as_str() {
                         "NaN" => number_value(f64::NAN),
                         "Infinity" => number_value(f64::INFINITY),
@@ -6226,9 +6348,11 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 let mut inner = Fields::new();
                 inner.insert(b"source".to_vec(), source.clone());
                 inner.insert(b"flags".to_vec(), flags.clone());
-                inner.insert(b"lastIndex".to_vec(), last_index);
-                shared_object_ref_mut(object)
-                    .insert(b"__thaw_regexp__".to_vec(), Value::shared_object(inner));
+                inner.insert(b"lastIndex".to_vec(), last_index.into());
+                shared_object_ref_mut(object).insert(
+                    b"__thaw_regexp__".to_vec(),
+                    (Value::shared_object(inner)).into(),
+                );
             }
             if graph_field(description, b"m").is_some()
                 || graph_field(description, b"s").is_some()
@@ -6280,9 +6404,9 @@ pub extern "C" fn thaw_json_discard_graph_wire(source: *const c_char) {
     if !parse_error {
         if let Some(ops) = HOST_OPERATIONS.with(|slot| slot.get()) {
             if let Some(handles) =
-                graph_field(unsafe { &*graph }, b"leases").and_then(Value::as_array)
+                graph_field(unsafe { &*graph }, b"leases").and_then(|v| v.as_array())
             {
-                for handle in handles.iter().filter_map(Value::as_f64).filter(|handle| {
+                for handle in handles.iter().filter_map(|v| v.as_f64()).filter(|handle| {
                     handle.is_finite()
                         && *handle > 0.0
                         && *handle <= 9_007_199_254_740_991.0
@@ -6328,7 +6452,7 @@ fn decode_flat_graph_wire(wire: &[u8]) -> Option<Value> {
             rest = rest.strip_prefix(',')?;
         }
     }
-    Some(Value::shared_array(items))
+    Some(Value::shared_array(items.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -6420,11 +6544,11 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
         Vec::new()
     } else {
         graph_field(graph, b"leases")
-            .and_then(Value::as_array)
+            .and_then(|v| v.as_array())
             .map(|handles| {
                 handles
                     .iter()
-                    .filter_map(Value::as_f64)
+                    .filter_map(|v| v.as_f64())
                     .filter(|handle| {
                         handle.is_finite()
                             && *handle > 0.0
@@ -7559,14 +7683,14 @@ fn aggregate_error_inspect_node(
     let field = |name: &str| {
         fields
             .get(name.as_bytes())
-            .and_then(Value::as_str)
+            .and_then(|v| v.as_str())
             .map(str::to_string)
     };
     let message = field("message")?;
     if field("name").as_deref() != Some("AggregateError")
         || !fields
             .get(b"errors".as_slice())
-            .is_some_and(|errors| unsafe { thaw_json_is_array(errors as *const Value) != 0 })
+            .is_some_and(|errors| unsafe { thaw_json_is_array(&**errors as *const Value) != 0 })
     {
         return None;
     }
@@ -7737,19 +7861,21 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
             let fields = shared_object_ref(shared);
             if let Some(state) = fields
                 .get(b"__thaw_promise_state__".as_slice())
-                .and_then(Value::as_f64)
+                .and_then(|v| v.as_f64())
             {
                 // `console.log(promise)`: the codegen marshals the settled value into this wrapper.
                 let value = fields.get(b"value".as_slice());
                 let reason_tag = fields
                     .get(b"__thaw_promise_reason_tag__".as_slice())
-                    .and_then(Value::as_f64);
+                    .and_then(|v| v.as_f64());
                 let settled = match (state as u8, reason_tag) {
                     (0, _) => None,
                     (2, Some(tag)) => Some(match tag as u8 {
                         1 => value.map_or(Node::Undefined, |value| inspect_node(value, stack)),
                         3 => Node::Bool(matches!(
-                            fields.get(b"__thaw_promise_reason_bool__".as_slice()),
+                            fields
+                                .get(b"__thaw_promise_reason_bool__".as_slice())
+                                .map(|v| &**v),
                             Some(Value::Bool(true))
                         )),
                         6 => Node::Null,
@@ -7762,7 +7888,7 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
                     value: settled.map(Box::new),
                 }
             } else if let Some(items @ Value::Array(_)) =
-                fields.get(b"__thaw_array_items__".as_slice())
+                fields.get(b"__thaw_array_items__".as_slice()).map(|v| &**v)
             {
                 // console.log of an `extends Array` instance: its items plus own properties.
                 let mut node = inspect_node(items, stack);
@@ -7773,7 +7899,7 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
                 node
             } else if let Some(entries) = fields
                 .get(b"__thaw_map_entries__".as_slice())
-                .and_then(Value::as_array)
+                .and_then(|v| v.as_array())
             {
                 let entries = entries
                     .iter()
@@ -7792,7 +7918,7 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
                 }
             } else if let Some(values) = fields
                 .get(b"__thaw_set_values__".as_slice())
-                .and_then(Value::as_array)
+                .and_then(|v| v.as_array())
             {
                 Node::Set {
                     id,
@@ -7808,12 +7934,12 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
                 // under a private key (see `compile_native_object_to_json_with_undefined`).
                 let class = fields
                     .get(b"__thaw_class__".as_slice())
-                    .and_then(Value::as_str)
+                    .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let field = |name: &str| {
                     fields
                         .get(name.as_bytes())
-                        .and_then(Value::as_str)
+                        .and_then(|v| v.as_str())
                         .map(str::to_string)
                 };
                 if let Some(node) = aggregate_error_inspect_node(id, fields, stack) {
@@ -7959,7 +8085,7 @@ fn frame_bag_has(suffix: &[u8], key: &[u8]) -> bool {
 fn frame_bag_text(suffix: &[u8], key: &[u8]) -> Option<String> {
     let at = suffix.iter().position(|byte| *byte == 5)?;
     let bag = JsonParser::new(&suffix[at + 1..]).parse()?;
-    match bag.as_object()?.get(key)? {
+    match &**bag.as_object()?.get(key)? {
         Value::String(text) => Some(text.clone()),
         _ => None,
     }
@@ -8004,13 +8130,14 @@ fn tagged_error_node(
     let frame = thaw_arena::error_wire::parse_tagged(bytes)?;
     let mut fields = Fields::new();
     add_error_suffix_properties(&mut fields, frame.suffix, false);
-    let text = |fields: &mut Fields, key: &[u8]| match fields.shift_remove(key) {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    };
+    let text =
+        |fields: &mut Fields, key: &[u8]| match fields.shift_remove(key).map(Slot::into_value) {
+            Some(Value::String(text)) => Some(text),
+            _ => None,
+        };
     let name = fields
         .get(b"name".as_slice())
-        .and_then(Value::as_str)
+        .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| {
             let chain = frame
@@ -8023,7 +8150,7 @@ fn tagged_error_node(
     // A Node-internal error (`\0node`) with an `ERR_` code prints as `Name [CODE]: message`.
     let name = match (
         frame_bag_text(frame.suffix, b"\0node"),
-        fields.get(b"code".as_slice()).and_then(Value::as_str),
+        fields.get(b"code".as_slice()).and_then(|v| v.as_str()),
     ) {
         (Some(_), Some(code)) if code.starts_with("ERR_") => format!("{name} [{code}]"),
         _ => name,
@@ -8078,7 +8205,7 @@ fn tagged_error_node(
     for key in [b"name".as_slice(), b"message"] {
         if fields
             .get(key)
-            .and_then(Value::as_str)
+            .and_then(|v| v.as_str())
             .is_some_and(|value| base.contains(value))
         {
             fields.shift_remove(key);
@@ -8390,18 +8517,21 @@ pub extern "C" fn thaw_json_console_string(value: *mut Value) -> *const c_char {
 /// space-separated (strings bare, everything else `util.inspect`ed).
 #[no_mangle]
 pub extern "C" fn thaw_console_format(args: *mut Value) -> *const c_char {
-    let args = unsafe { &*args }.as_array().cloned().unwrap_or_default();
+    let args: Vec<Value> = unsafe { &*args }
+        .as_array()
+        .map(|items| items.iter().map(|slot| (**slot).clone()).collect())
+        .unwrap_or_default();
     thaw_arena::owned_string(console_format(&args))
 }
 
 /// The `util.inspect` options a `console.dir(value, options)` call can set.
 fn console_inspect_options(options: Option<&Value>) -> crate::inspect::InspectOptions {
     let mut result = crate::inspect::InspectOptions::default();
-    let Some(map) = options.and_then(Value::as_object) else {
+    let Some(map) = options.and_then(|v| v.as_object()) else {
         return result;
     };
-    let number = |key: &str| map.get(key.as_bytes()).and_then(Value::as_f64);
-    match map.get(&b"depth"[..]) {
+    let number = |key: &str| map.get(key.as_bytes()).and_then(|v| v.as_f64());
+    match map.get(&b"depth"[..]).map(|v| &**v) {
         Some(Value::Null) => result.depth = None,
         Some(Value::Number(n)) => result.depth = Some(n.as_f64().unwrap_or(2.0).max(0.0) as usize),
         _ => {}
@@ -8418,7 +8548,7 @@ fn console_inspect_options(options: Option<&Value>) -> crate::inspect::InspectOp
     if let Some(n) = number("maxStringLength") {
         result.max_string_length = n.max(0.0) as usize;
     }
-    if let Some(Value::Bool(flag)) = map.get(&b"showHidden"[..]) {
+    if let Some(Value::Bool(flag)) = map.get(&b"showHidden"[..]).map(|v| &**v) {
         result.show_hidden = *flag;
     }
     result
@@ -8472,8 +8602,14 @@ fn console_table_keys(value: &Value) -> Vec<String> {
 
 fn console_table_get(value: &Value, key: &str) -> Option<Value> {
     match value {
-        Value::Array(_) => value.as_array()?.get(key.parse::<usize>().ok()?).cloned(),
-        Value::Object(_) => value.as_object()?.get(key.as_bytes()).cloned(),
+        Value::Array(_) => value
+            .as_array()?
+            .get(key.parse::<usize>().ok()?)
+            .map(|slot| (**slot).clone()),
+        Value::Object(_) => value
+            .as_object()?
+            .get(key.as_bytes())
+            .map(|slot| (**slot).clone()),
         _ => None,
     }
 }
@@ -8488,10 +8624,10 @@ fn console_table_text(data: &Value, columns: Option<&Value>) -> String {
     if let Some(fields) = data.as_object() {
         let map = fields
             .get(b"__thaw_map_entries__".as_slice())
-            .and_then(Value::as_array);
+            .and_then(|v| v.as_array());
         let set = fields
             .get(b"__thaw_set_values__".as_slice())
-            .and_then(Value::as_array);
+            .and_then(|v| v.as_array());
         if map.is_some() || set.is_some() {
             let items = map.or(set).unwrap();
             let mut index = Vec::new();
@@ -8519,7 +8655,7 @@ fn console_table_text(data: &Value, columns: Option<&Value>) -> String {
         }
     }
     let index_keys = console_table_keys(data);
-    let properties: Option<Vec<String>> = columns.and_then(Value::as_array).map(|items| {
+    let properties: Option<Vec<String>> = columns.and_then(|v| v.as_array()).map(|items| {
         items
             .iter()
             .map(|item| console_format(std::slice::from_ref(item)))
@@ -9165,6 +9301,19 @@ pub extern "C" fn thaw_json_stringify_keys_string_space(
     stringify_with_keys(value, keys, presence, &indent)
 }
 
+/// A handle on a container element, sharing its cell when it has one. A host or napi-undefined one gets its own: a
+/// later write through the handle (`thaw_json_get_mut`) replaces it in place.
+#[track_caller]
+fn share_element(slot: &Slot) -> *mut Value {
+    match slot {
+        Slot::Cell(cell) if !matches!(**cell, Value::Host(_)) && !is_napi_undefined(cell) => {
+            JSON_BOXES_CREATED.with(|c| c.set(c.get() + 1));
+            adopt(cell.clone())
+        }
+        _ => leak((**slot).clone()),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
@@ -9187,7 +9336,7 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             && !is_branded_wrapper(value)
         {
             if let Some(found) = shared_object_ref(fields).get(key) {
-                return track_typed_decode_child(leak(found.clone()));
+                return track_typed_decode_child(share_element(found));
             }
         }
     }
@@ -9290,7 +9439,7 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
         }
         Some(items) if array_index_key(key).is_some() => items
             .get(array_index_key(key).unwrap() as usize)
-            .cloned()
+            .map(|slot| (**slot).clone())
             .unwrap_or_else(napi_undefined_value),
         _ => json_get_with_prototype(value, key),
     };
@@ -9304,17 +9453,17 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
 /// isn't modelled (the prototype stores plain values).
 fn json_get_with_prototype(value: &Value, key: &[u8]) -> Value {
     if let Some(found) = value.as_object().and_then(|fields| fields.get(key)) {
-        return found.clone();
+        return (**found).clone();
     }
     let mut current = value.clone();
     let mut seen = HashSet::new();
     loop {
         if let Some(found) = current.as_object().and_then(|fields| fields.get(key)) {
-            return found.clone();
+            return (**found).clone();
         }
         if let (Value::Array(items), Some(index)) = (&current, array_index_key(key)) {
             if array_has_index(items, index as usize) {
-                return shared_array_ref(items)[index as usize].clone();
+                return (*shared_array_ref(items)[index as usize]).clone();
             }
         }
         let Some(identity) = object_identity_key(&current) else {
@@ -9415,7 +9564,12 @@ pub unsafe extern "C" fn thaw_json_take(value: *mut Value, key: *const c_char) -
     if exception_json_root_is_pinned(value) {
         let result = unsafe { value.as_ref() }
             .and_then(|value| value.as_object())
-            .and_then(|fields| fields.get(to_key(key).as_slice()).cloned())
+            .and_then(|fields| {
+                fields
+                    .get(to_key(key).as_slice())
+                    .cloned()
+                    .map(Slot::into_value)
+            })
             .unwrap_or_else(napi_undefined_value);
         unsafe { thaw_json_destroy(value) };
         return thaw_json_track_arena_owned_root(leak(result));
@@ -9423,7 +9577,11 @@ pub unsafe extern "C" fn thaw_json_take(value: *mut Value, key: *const c_char) -
     let value = unsafe { consume_owned_json_value(value) };
     let result = value
         .as_object_mut()
-        .and_then(|mut fields| fields.shift_remove(to_key(key).as_slice()))
+        .and_then(|mut fields| {
+            fields
+                .shift_remove(to_key(key).as_slice())
+                .map(Slot::into_value)
+        })
         .unwrap_or_else(napi_undefined_value);
     thaw_json_track_arena_owned_root(leak(result))
 }
@@ -9459,10 +9617,14 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
     }
     let valid_index =
         index.is_finite() && index >= 0.0 && index <= (u32::MAX - 1) as f64 && index.fract() == 0.0;
-    let result = match value {
-        Value::Array(items) if valid_index && array_has_index(items, index as usize) => {
-            shared_array_ref(items).get(index as usize).cloned()
+    if let Value::Array(items) = value {
+        if valid_index && array_has_index(items, index as usize) {
+            if let Some(found) = shared_array_ref(items).get(index as usize) {
+                return track_typed_decode_child(share_element(found));
+            }
         }
+    }
+    let result = match value {
         // A Buffer-shaped object (`{"type":"Buffer","data":[...]}`)
         // indexed numerically -- see `json_array_or_buffer_data`'s own
         // doc comment. Only wins when the object is genuinely
@@ -9481,9 +9643,12 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
             .get(index as usize)
             .map(|&byte| number_value(f64::from(byte))),
         Value::Object(_) if valid_index && json_array_or_buffer_data(value).is_some() => {
-            json_array_or_buffer_data(value).and_then(|items| items.get(index as usize).cloned())
+            json_array_or_buffer_data(value)
+                .and_then(|items| items.get(index as usize).map(|slot| (**slot).clone()))
         }
-        Value::Object(fields) => shared_object_ref(fields).get(key().as_slice()).cloned(),
+        Value::Object(fields) => shared_object_ref(fields)
+            .get(key().as_slice())
+            .map(|slot| (**slot).clone()),
         _ if valid_index => string_index_value(value, index as usize),
         _ => None,
     }
@@ -9551,12 +9716,12 @@ pub unsafe extern "C" fn thaw_json_index_set(
                     // real JS array *holes*, which read back as `undefined`
                     // (not `null`); `JSON.stringify` still emits them as
                     // `null` via `ordered_json_omitting_undefined`.
-                    items.resize(index + 1, napi_undefined_value());
+                    items.resize(index + 1, (napi_undefined_value()).into());
                 }
-                items[index] = value.clone();
+                items[index] = (value.clone()).into();
             }
             Value::Object(fields) => {
-                shared_object_ref_mut(fields).insert(to_key(key), value.clone());
+                shared_object_ref_mut(fields).insert(to_key(key), (value.clone()).into());
             }
             _ => {}
         }
@@ -9589,7 +9754,10 @@ fn json_buffer_index_store(container: &Value, index: f64, value: &Value) {
     let Value::Object(fields) = container else {
         return;
     };
-    let Some(Value::Array(data)) = shared_object_ref(fields).get(b"data".as_slice()) else {
+    let Some(Value::Array(data)) = shared_object_ref(fields)
+        .get(b"data".as_slice())
+        .map(|v| &**v)
+    else {
         return;
     };
     let number = json_to_number(value);
@@ -9599,7 +9767,7 @@ fn json_buffer_index_store(container: &Value, index: f64, value: &Value) {
         0.0
     };
     if let Some(slot) = shared_array_ref_mut(data).get_mut(index as usize) {
-        *slot = number_value(byte);
+        *slot = (number_value(byte)).into();
     }
 }
 
@@ -9641,9 +9809,9 @@ pub unsafe extern "C" fn thaw_json_get_mut(value: *mut Value, key: *const c_char
     let Value::Object(fields) = value else {
         unreachable!()
     };
-    shared_object_ref_mut(fields)
+    &mut **shared_object_ref_mut(fields)
         .entry(to_key(key))
-        .or_insert_with(|| Value::shared_object(Fields::new()))
+        .or_insert_with(|| (Value::shared_object(Fields::new())).into())
 }
 
 /// The array/computed-index counterpart to `thaw_json_get_mut`.
@@ -9674,9 +9842,9 @@ pub unsafe extern "C" fn thaw_json_index_get_mut(value: *mut Value, index: f64) 
     if items.len() <= index {
         // Intermediate slots are real JS array holes reading as
         // `undefined` (see `thaw_json_index_set`'s own comment).
-        items.resize(index + 1, napi_undefined_value());
+        items.resize(index + 1, (napi_undefined_value()).into());
     }
-    &mut items[index]
+    &mut *items[index]
 }
 
 /// `value[key]` for a plain object's own numeric field, or the `length` of an array or string, without boxing
@@ -9729,7 +9897,7 @@ pub extern "C" fn thaw_json_own_number(
     let Some(fields) = value.as_object() else {
         return f64::NAN;
     };
-    match fields.get(key) {
+    match fields.get(key).map(|v| &**v) {
         Some(field @ Value::Number(_)) => json_to_number(field),
         _ => f64::NAN,
     }
@@ -9754,7 +9922,7 @@ pub extern "C" fn thaw_json_element_number(
     shared_array_ref(items)
         .get(index as usize)
         .map_or(f64::NAN, |element| {
-            thaw_json_own_number(element, key, length)
+            thaw_json_own_number(&**element, key, length)
         })
 }
 
@@ -9783,7 +9951,10 @@ pub extern "C" fn thaw_json_field_length(
         canonical = canonical_key(bytes);
         &canonical
     };
-    match value.as_object().and_then(|fields| fields.get(key)) {
+    match value
+        .as_object()
+        .and_then(|fields| fields.get(key).map(|v| &**v))
+    {
         // a leading control byte marks a symbol or another wire value, not a string
         Some(Value::String(text)) if text.as_bytes().first().is_none_or(|byte| *byte >= b' ') => {
             utf16_length(text.as_bytes()) as f64
@@ -9995,8 +10166,8 @@ pub unsafe extern "C" fn thaw_json_array_join(
     let separator = to_str(separator);
     // A host-owned array (a live view of a native array, or a JS array) is read
     // element by element through the host.
-    let host_items: Vec<Value>;
-    let items: &[Value] = match unsafe { value.as_ref() } {
+    let host_items: Vec<Slot>;
+    let items: &[Slot] = match unsafe { value.as_ref() } {
         Some(Value::Array(items)) => shared_array_ref(items),
         Some(Value::Host(lease)) if host_query(lease, 4).as_deref() == Some("1") => {
             let length = match host_get_property(lease, b"length") {
@@ -10021,7 +10192,7 @@ pub unsafe extern "C" fn thaw_json_array_join(
         if index > 0 {
             joined.push_str(&separator);
         }
-        match item {
+        match &**item {
             Value::Null => {}
             other if is_napi_undefined(other) => {}
             other => {
@@ -10414,18 +10585,16 @@ fn is_json_undefined(value: &Value) -> bool {
         || matches!(value, Value::Host(lease) if host_query(lease, 0).as_deref() == Some("function"))
 }
 
+// The graph-plain lookup is a hash probe: these ask it only once the shape matches.
 fn is_napi_undefined(value: &Value) -> bool {
-    if is_graph_plain_object(value) {
-        return false;
-    }
     matches!(
         value,
         Value::Object(object)
             if shared_object_ref(object).len() == 1 && matches!(
-                shared_object_ref(object).get(b"$__thaw_napi_undefined$".as_slice()),
+                shared_object_ref(object).get(b"$__thaw_napi_undefined$".as_slice()).map(|v| &**v),
                 Some(Value::Bool(true))
             )
-    )
+    ) && !is_graph_plain_object(value)
 }
 
 /// True for the write-only sentinel wrapper `coerce_to_declared`'s
@@ -10618,9 +10787,6 @@ pub extern "C" fn thaw_json_has_wrapper_key(value: *const Value, key: *const c_c
 /// `is_napi_undefined`'s exact pattern for the sibling `undefined`
 /// sentinel.
 fn non_finite_number(value: &Value) -> Option<f64> {
-    if is_graph_plain_object(value) {
-        return None;
-    }
     let Value::Object(object) = value else {
         return None;
     };
@@ -10628,12 +10794,13 @@ fn non_finite_number(value: &Value) -> Option<f64> {
     if fields.len() != 1 {
         return None;
     }
-    match fields.get(b"$__thaw_non_finite$".as_slice())?.as_str()? {
-        "NaN" => Some(f64::NAN),
-        "Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => None,
-    }
+    let number = match fields.get(b"$__thaw_non_finite$".as_slice())?.as_str()? {
+        "NaN" => f64::NAN,
+        "Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ => return None,
+    };
+    (!is_graph_plain_object(value)).then_some(number)
 }
 
 /// Whether `value` is a native byte view or a `{"type":"Buffer","data":[...]}` object (Node's `Buffer.toJSON` shape).
@@ -10642,9 +10809,6 @@ fn buffer_shape_legacy(value: *const Value) -> u8 {
     let Some(value) = (unsafe { value.as_ref() }) else {
         return 0;
     };
-    if is_graph_plain_object(value) {
-        return 0;
-    }
     if matches!(value, Value::Bytes(_)) {
         return 1;
     }
@@ -10653,8 +10817,9 @@ fn buffer_shape_legacy(value: *const Value) -> u8 {
     };
     let fields = shared_object_ref(fields);
     u8::from(
-        fields.get(b"type".as_slice()).and_then(Value::as_str) == Some("Buffer")
-            && fields.get(b"data".as_slice()).is_some_and(Value::is_array),
+        fields.get(b"type".as_slice()).and_then(|v| v.as_str()) == Some("Buffer")
+            && fields.get(b"data".as_slice()).is_some_and(|v| v.is_array())
+            && !is_graph_plain_object(value),
     )
 }
 
@@ -10808,7 +10973,7 @@ pub extern "C" fn thaw_json_is_date_shape(value: *const Value) -> u8 {
         matches!(field, Some(Value::Number(_)))
             || field.is_some_and(|field| non_finite_number(field).is_some())
     };
-    u8::from(object.len() == 1 && is_timestamp(object.get(b"timestamp".as_slice())))
+    u8::from(object.len() == 1 && is_timestamp(object.get(b"timestamp".as_slice()).map(|v| &**v)))
 }
 
 /// Apply a Date setter's already-computed clipped time to the original
@@ -10846,7 +11011,7 @@ pub extern "C" fn thaw_json_date_set_timestamp(value: *mut Value, timestamp: f64
         return actual;
     }
     if let Some(mut fields) = value.as_object_mut() {
-        fields.insert(b"timestamp".to_vec(), number_value(timestamp));
+        fields.insert(b"timestamp".to_vec(), (number_value(timestamp)).into());
         return timestamp;
     }
     set_host_error("\u{1}TypeError\u{1}Date method called on a non-Date value".into());
@@ -10907,7 +11072,10 @@ thread_local! {
 
 fn napi_undefined_value() -> Value {
     let mut fields = Fields::new();
-    fields.insert(b"$__thaw_napi_undefined$".to_vec(), Value::Bool(true));
+    fields.insert(
+        b"$__thaw_napi_undefined$".to_vec(),
+        (Value::Bool(true)).into(),
+    );
     let value = brand_internal_value(Value::shared_object(fields));
     if let Some(identity) = object_identity_key(&value) {
         SENTINEL_FUNCTION_NAMES.with(|names| {
@@ -11338,7 +11506,7 @@ pub unsafe extern "C" fn thaw_jit_dictionary_query(
                 } else {
                     to_key(pointer)
                 };
-                fields.insert(key.clone(), utf8_or_wtf8(key));
+                fields.insert(key.clone(), (utf8_or_wtf8(key)).into());
             }
             f64::from_bits(leak(Value::shared_object(fields)) as usize as u64)
         }
@@ -11572,13 +11740,13 @@ fn native_array_slot_present(presence: *const u8, index: usize) -> bool {
     index >= mask_len || unsafe { presence.add(8 + index).read() } != 0
 }
 
-fn flatten_json_value(value: Value, depth: usize, out: &mut Vec<Value>) {
+fn flatten_json_value(value: Value, depth: usize, out: &mut Vec<Slot>) {
     match value {
         Value::Array(items) if depth > 0 => {
             let elements = shared_array_ref(&items);
             for (index, item) in elements.iter().enumerate() {
                 if array_has_index(&items, index) {
-                    flatten_json_value(item.clone(), depth - 1, out);
+                    flatten_json_value((**item).clone(), depth - 1, out);
                 }
             }
         }
@@ -11596,7 +11764,7 @@ fn flatten_json_value(value: Value, depth: usize, out: &mut Vec<Value>) {
                 }
             }
         }
-        other => out.push(other),
+        other => out.push((other).into()),
     }
 }
 
@@ -11657,7 +11825,7 @@ pub unsafe extern "C" fn thaw_any_array_flat(
             buffer
                 .add(8 + index * 8)
                 .cast::<*const Value>()
-                .write_unaligned(leak(value));
+                .write_unaligned(leak(value.into_value()));
         }
     }
     buffer
@@ -11834,7 +12002,7 @@ pub unsafe extern "C" fn thaw_json_is_nullish(value: *const Value) -> u8 {
 pub unsafe extern "C" fn thaw_json_instanceof_object(value: *const Value) -> u8 {
     if let Some(Value::Object(fields)) = unsafe { value.as_ref() } {
         let identity = Rc::as_ptr(fields) as usize;
-        if PROTOTYPES.with(|table| table.borrow().get(&identity).is_some_and(Value::is_null)) {
+        if PROTOTYPES.with(|table| table.borrow().get(&identity).is_some_and(|v| v.is_null())) {
             return 0;
         }
     }
@@ -11879,18 +12047,18 @@ fn enumerable_entries(value: &Value) -> Vec<(Vec<u8>, Value)> {
             .iter()
             .enumerate()
             .filter(|(index, _)| array_has_index(items, *index))
-            .map(|(index, value)| (index.to_string().into_bytes(), value.clone()))
+            .map(|(index, value)| (index.to_string().into_bytes(), (**value).clone()))
             .collect(),
         // A framed Error's own enumerable props live in its `\u{5}` bag, not in its characters.
         Value::String(text) if error_ref(value).is_some() => {
             let json = unsafe { thaw_error_entries_json(error_ref(value).unwrap()) };
             let live = JsonParser::new(unsafe { CStr::from_ptr(json) }.to_bytes()).parse();
             live.as_ref()
-                .and_then(Value::as_object)
+                .and_then(|v| v.as_object())
                 .map(|object| {
                     object
                         .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .map(|(key, value)| (key.clone(), (**value).clone()))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -11911,7 +12079,10 @@ fn enumerable_entries(value: &Value) -> Vec<(Vec<u8>, Value)> {
             }
             fields.shift_remove(b"stack".as_slice());
             fields.shift_remove(b"message".as_slice());
-            fields.into_iter().collect()
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, value.into_value()))
+                .collect()
         }
         Value::String(text) => text
             .encode_utf16()
@@ -12119,11 +12290,15 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 1)
                 .into_iter()
-                .map(|key| Box::into_raw(Box::new(key)).cast())
+                .map(|key| {
+                    Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
-    let keys: Vec<Value> = match unsafe { value.as_ref() } {
+    let keys: Vec<Slot> = match unsafe { value.as_ref() } {
         Some(Value::Array(items)) => (0..shared_array_ref(items).len())
             .filter(|index| array_has_index(items, *index))
             .map(|index| Value::String(index.to_string()))
@@ -12145,7 +12320,11 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
     };
     alloc_pointer_array(
         keys.into_iter()
-            .map(|key| Box::into_raw(Box::new(key)).cast())
+            .map(|key| {
+                Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -12158,10 +12337,10 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
 pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
         // A live object: its own keys (mode 1) list Symbols as their wire text.
-        let mut symbols: Vec<Value> = Vec::new();
+        let mut symbols: Vec<Slot> = Vec::new();
         let mut texts: Vec<Vec<u8>> = Vec::new();
         for key in host_enumerate_values(lease, 1) {
-            let (text, key) = match key {
+            let (text, key) = match key.into_value() {
                 Value::String(text) if is_symbol_key_wire(text.as_bytes()) => {
                     (text.clone().into_bytes(), Value::String(text))
                 }
@@ -12178,13 +12357,17 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
             // a string key spelled like the symbol's text is the same listing, not a second symbol
             if !texts.contains(&text) {
                 texts.push(text);
-                symbols.push(key);
+                symbols.push((key).into());
             }
         }
         return alloc_pointer_array(
             symbols
                 .into_iter()
-                .map(|key| Box::into_raw(Box::new(key)).cast())
+                .map(|key| {
+                    Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
@@ -12199,7 +12382,7 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         symbols
             .into_iter()
-            .map(|key| Box::into_raw(Box::new(Value::Wtf8(key))).cast())
+            .map(|key| Rc::into_raw(Rc::new(Value::Wtf8(key))).cast_mut().cast())
             .collect(),
     )
 }
@@ -12213,7 +12396,11 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 3)
                 .into_iter()
-                .map(|value| Box::into_raw(Box::new(value)).cast())
+                .map(|value| {
+                    Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
@@ -12226,12 +12413,12 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         values
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value: Value| Rc::into_raw(Rc::<Value>::new(value)).cast_mut().cast())
             .collect(),
     )
 }
 
-fn object_values(value: *const Value) -> Vec<Value> {
+fn object_values(value: *const Value) -> Vec<Slot> {
     match unsafe { value.as_ref() } {
         Some(Value::Host(lease)) => host_enumerate_values(lease, 3),
         Some(Value::Object(fields)) => ordered_object_fields_shared(fields)
@@ -12243,7 +12430,7 @@ fn object_values(value: *const Value) -> Vec<Value> {
 }
 
 fn alloc_scalar_array(
-    values: &[Value],
+    values: &[Slot],
     element_bytes: usize,
     write: impl Fn(*mut u8, &Value),
 ) -> *mut u8 {
@@ -12323,7 +12510,7 @@ pub unsafe extern "C" fn thaw_json_entries(value: *const Value) -> *mut u8 {
             .map(|(key, value)| {
                 wrap_array_handle(alloc_pointer_array(vec![
                     thaw_arena::owned_string(key).cast(),
-                    Box::into_raw(Box::new(value)).cast(),
+                    Rc::into_raw(Rc::<Value>::new(value)).cast_mut().cast(),
                 ]))
             })
             .collect(),
@@ -12422,7 +12609,7 @@ fn object_from_typed_entries(
             FROM_ENTRIES_ERROR.with(|error| error.set(true));
             break;
         }
-        object.insert(to_key(key), read(unsafe { entry.add(16) }));
+        object.insert(to_key(key), (read(unsafe { entry.add(16) })).into());
     }
     leak(Value::shared_object(object))
 }
@@ -12550,7 +12737,7 @@ fn json_handle_ref(value: &Value) -> Option<u64> {
             .as_object()
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| fields.get(b"__thaw_tjs_handle__".as_slice()))
-            .and_then(Value::as_f64)
+            .and_then(|v| v.as_f64())
             .filter(|id| id.is_finite() && *id >= 1.0 && id.fract() == 0.0)
             .map(|id| id as u64),
     }
@@ -12798,26 +12985,26 @@ pub unsafe extern "C" fn thaw_json_object_is_string(
 /// `value` must be null or point to a valid JSON `Value`.
 pub unsafe extern "C" fn thaw_json_object_is_bool(value: *const Value, other: bool) -> u8 {
     unsafe { value.as_ref() }
-        .and_then(Value::as_bool)
+        .and_then(|v| v.as_bool())
         .is_some_and(|value| value == other)
         .into()
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_number(array: *mut Value, value: f64) {
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
-        items.push(number_value(value));
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
+        items.push((number_value(value)).into());
     }
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_string(array: *mut Value, value: *const c_char) {
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
         // A null `Str` slot is an `undefined` element (a tagged template's invalid-escape cooked entry).
         items.push(if value.is_null() {
-            napi_undefined_value()
+            (napi_undefined_value()).into()
         } else {
-            string_value(value)
+            (string_value(value)).into()
         });
     }
 }
@@ -12825,22 +13012,22 @@ pub extern "C" fn thaw_json_array_push_string(array: *mut Value, value: *const c
 /// Pushes the complete registered native WTF-8 string, including embedded NUL bytes.
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_native_wtf8_string(array: *mut Value, value: *const c_char) {
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
         items.push(if value.is_null() {
-            Value::Null
+            (Value::Null).into()
         } else {
             let bytes = unsafe { thaw_arena::NativeStr::from_ptr(value) }
                 .to_bytes()
                 .to_vec();
-            utf8_or_wtf8(bytes)
+            (utf8_or_wtf8(bytes)).into()
         });
     }
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_bool(array: *mut Value, value: u8) {
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
-        items.push(Value::Bool(value != 0));
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
+        items.push((Value::Bool(value != 0)).into());
     }
 }
 
@@ -12895,7 +13082,7 @@ pub unsafe extern "C" fn thaw_json_array_hole_mask(value: *const Value) -> *mut 
 pub extern "C" fn thaw_json_array_push_hole(array: *mut Value) {
     if let Some(Value::Array(items)) = unsafe { array.as_ref() } {
         let index = shared_array_ref(items).len();
-        shared_array_ref_mut(items).push(napi_undefined_value());
+        shared_array_ref_mut(items).push((napi_undefined_value()).into());
         mark_array_holes(items, std::iter::once(index));
     }
 }
@@ -12920,7 +13107,7 @@ pub extern "C" fn thaw_json_array_shift(array: *mut Value) -> *mut Value {
             Some(if hole {
                 napi_undefined_value()
             } else {
-                element
+                element.into_value()
             })
         }
         _ => None,
@@ -12945,7 +13132,9 @@ pub extern "C" fn thaw_json_array_pop(array: *mut Value) -> *mut Value {
                 });
                 return napi_undefined_value();
             }
-            element.unwrap_or_else(napi_undefined_value)
+            element
+                .map(Slot::into_value)
+                .unwrap_or_else(napi_undefined_value)
         }),
         _ => None,
     };
@@ -12957,8 +13146,8 @@ pub extern "C" fn thaw_json_array_push_json(array: *mut Value, value: *mut Value
     let Some(value) = (unsafe { value.as_ref() }).cloned() else {
         return;
     };
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
-        items.push(value);
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
+        items.push((value).into());
     }
 }
 
@@ -13000,7 +13189,10 @@ pub extern "C" fn thaw_json_receiver_string(value: *const c_char) -> *mut Value 
             && PLAIN_FRAMED_STRINGS.with(|set| set.borrow().contains(&(value as usize)))
         {
             let mut fields = Fields::new();
-            fields.insert(b"__thaw_tjs_str__".to_vec(), utf8_or_wtf8(bytes.to_vec()));
+            fields.insert(
+                b"__thaw_tjs_str__".to_vec(),
+                (utf8_or_wtf8(bytes.to_vec())).into(),
+            );
             return leak(Value::shared_object(fields));
         }
         if is_error_frame_text(bytes) || bytes.starts_with(b"\x1eE1:") {
@@ -13048,8 +13240,8 @@ fn error_value_from_text(value: *const c_char, bytes: &[u8]) -> Option<Value> {
         }
     };
     let mut fields = Fields::new();
-    fields.insert(b"name".to_vec(), name);
-    fields.insert(b"message".to_vec(), message);
+    fields.insert(b"name".to_vec(), (name).into());
+    fields.insert(b"message".to_vec(), (message).into());
     // The frames recorded at construction ride along, so `any`-typed reads of `stack` keep them.
     let frames = unsafe { thaw_error_frames(value) };
     let header = if frames.is_null() {
@@ -13060,7 +13252,7 @@ fn error_value_from_text(value: *const c_char, bytes: &[u8]) -> Option<Value> {
             unsafe { CStr::from_ptr(frames) }.to_string_lossy()
         )
     };
-    fields.insert(b"stack".to_vec(), Value::String(header));
+    fields.insert(b"stack".to_vec(), (Value::String(header)).into());
     let merged = unsafe { thaw_error_with_props(value) };
     let merged = unsafe { CStr::from_ptr(merged) }.to_bytes();
     if let Some(frame) = thaw_arena::error_wire::parse_tagged(merged) {
@@ -13230,7 +13422,7 @@ fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool)
         match marker {
             2 => {
                 fields.entry(b"cause".to_vec()).or_insert_with(|| {
-                    Value::String(String::from_utf8_lossy(segment).into_owned())
+                    (Value::String(String::from_utf8_lossy(segment).into_owned())).into()
                 });
             }
             3 => code = Some(String::from_utf8_lossy(segment).into_owned()),
@@ -13240,18 +13432,18 @@ fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool)
                         for (key, value) in object.iter().filter(|(key, _)| !key.starts_with(b"\0"))
                         {
                             let value = if revive {
-                                revive_framed_errors(value.clone())
+                                revive_framed_errors((**value).clone())
                             } else {
-                                value.clone()
+                                (**value).clone()
                             };
                             // `message`/`stack` overrides replace the derived header values.
                             if key == b"\x02cause" {
                                 // The constructor's hidden `cause` (see thaw-runtime errors.rs).
-                                fields.insert(b"cause".to_vec(), value);
+                                fields.insert(b"cause".to_vec(), value.into());
                             } else if key == b"message" || key == b"stack" || key == b"cause" {
-                                fields.insert(key.clone(), value);
+                                fields.insert(key.clone(), value.into());
                             } else {
-                                fields.entry(key.clone()).or_insert(value);
+                                fields.entry(key.clone()).or_insert(value.into());
                             }
                         }
                     }
@@ -13264,7 +13456,7 @@ fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool)
     if let Some(code) = code {
         fields
             .entry(b"code".to_vec())
-            .or_insert(Value::String(code));
+            .or_insert((Value::String(code)).into());
     }
 }
 
@@ -13299,7 +13491,7 @@ fn revive_tjs_date_marker(value: &Value) -> Option<Value> {
             return memo;
         }
     }
-    let timestamp = match fields.get(b"__thaw_tjs_date__".as_slice())? {
+    let timestamp = match &**fields.get(b"__thaw_tjs_date__".as_slice())? {
         number if number.as_f64().is_some() => number.clone(),
         Value::String(text) if text == "NaN" => napi_non_finite_value(f64::NAN),
         _ => return None,
@@ -13340,7 +13532,7 @@ fn revive_framed_errors_in(value: Value) -> Value {
         Value::Array(_) => {
             if let Some(mut items) = value.as_array_mut() {
                 for item in items.iter_mut() {
-                    *item = revive_framed_errors_in(std::mem::replace(item, Value::Null));
+                    *item = (revive_framed_errors_in(std::mem::replace(item, Value::Null))).into();
                 }
             }
             value
@@ -13351,7 +13543,7 @@ fn revive_framed_errors_in(value: Value) -> Value {
             }
             if let Some(mut fields) = value.as_object_mut() {
                 for item in fields.values_mut() {
-                    *item = revive_framed_errors_in(std::mem::replace(item, Value::Null));
+                    *item = (revive_framed_errors_in(std::mem::replace(item, Value::Null))).into();
                 }
             }
             value
@@ -13447,7 +13639,12 @@ fn regexp_wrapper_property(value: &Value, key: &str) -> Option<Value> {
         .get(b"__thaw_regexp__".as_slice())?
         .as_object()?;
     if matches!(key, "source" | "flags" | "lastIndex") {
-        return Some(inner.get(key.as_bytes()).cloned().unwrap_or(Value::Null));
+        return Some(
+            inner
+                .get(key.as_bytes())
+                .map(|slot| (**slot).clone())
+                .unwrap_or(Value::Null),
+        );
     }
     let flag_char = match key {
         "global" => "g",
@@ -13462,7 +13659,7 @@ fn regexp_wrapper_property(value: &Value, key: &str) -> Option<Value> {
     };
     let flags = inner
         .get(b"flags".as_slice())
-        .and_then(Value::as_str)
+        .and_then(|v| v.as_str())
         .unwrap_or("");
     Some(Value::Bool(flags.contains(flag_char)))
 }
@@ -13536,7 +13733,7 @@ pub extern "C" fn thaw_json_map_or_set_entries(value: *mut Value) -> *mut Value 
     else {
         return leak(value.clone());
     };
-    leak(entries.clone())
+    leak((**entries).clone())
 }
 
 /// `Map.prototype.get`/`.has` (and `Set.prototype.has`) on an `any`-
@@ -13561,19 +13758,19 @@ pub extern "C" fn thaw_json_map_or_set_get(value: *const Value, key: *const Valu
     let Some(entries) = value
         .as_object()
         .and_then(|fields| fields.get(b"__thaw_map_entries__".as_slice()))
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
     else {
         return leak(napi_undefined_value());
     };
     for entry in entries {
         let Some([entry_key, entry_value]) = entry
             .as_array()
-            .and_then(|pair| <&[Value; 2]>::try_from(pair.as_slice()).ok())
+            .and_then(|pair| <&[Slot; 2]>::try_from(pair.as_slice()).ok())
         else {
             continue;
         };
-        if unsafe { thaw_json_same_value_zero(entry_key, key) } != 0 {
-            return leak(entry_value.clone());
+        if unsafe { thaw_json_same_value_zero(&**entry_key, key) } != 0 {
+            return leak((**entry_value).clone());
         }
     }
     leak(napi_undefined_value())
@@ -13589,7 +13786,7 @@ pub extern "C" fn thaw_json_map_or_set_has(value: *const Value, key: *const Valu
     let entries = fields
         .get(b"__thaw_map_entries__".as_slice())
         .or_else(|| fields.get(b"__thaw_set_values__".as_slice()))
-        .and_then(Value::as_array);
+        .and_then(|v| v.as_array());
     let Some(entries) = entries else {
         return 0;
     };
@@ -13606,7 +13803,7 @@ pub extern "C" fn thaw_json_map_or_set_has(value: *const Value, key: *const Valu
         } else {
             entry
         };
-        (unsafe { thaw_json_same_value_zero(candidate, key) }) != 0
+        (unsafe { thaw_json_same_value_zero(&**candidate, key) }) != 0
     }))
 }
 
@@ -13637,8 +13834,8 @@ pub extern "C" fn thaw_json_map_or_set_set(
     let mut fields = shared_object_ref_mut(fields_rc);
     let entries_rc = fields
         .entry(b"__thaw_map_entries__".to_vec())
-        .or_insert_with(|| Value::shared_array(Vec::new()));
-    let Value::Array(entries_rc) = entries_rc else {
+        .or_insert_with(|| (Value::shared_array(Vec::new())).into());
+    let Value::Array(entries_rc) = &mut **entries_rc else {
         unreachable!()
     };
     let mut entries = shared_array_ref_mut(entries_rc);
@@ -13646,11 +13843,16 @@ pub extern "C" fn thaw_json_map_or_set_set(
         entry
             .as_array()
             .and_then(|pair| pair.first())
-            .is_some_and(|entry_key| unsafe { thaw_json_same_value_zero(entry_key, key) } != 0)
+            .is_some_and(|entry_key| unsafe { thaw_json_same_value_zero(&**entry_key, key) } != 0)
     });
     match existing {
-        Some(entry) => *entry = Value::shared_array(vec![key.clone(), new_value.clone()]),
-        None => entries.push(Value::shared_array(vec![key.clone(), new_value.clone()])),
+        Some(entry) => {
+            *entry =
+                Value::shared_array(vec![(key.clone()).into(), (new_value.clone()).into()]).into()
+        }
+        None => entries.push(
+            Value::shared_array(vec![(key.clone()).into(), (new_value.clone()).into()]).into(),
+        ),
     }
     leak(value.clone())
 }
@@ -13671,16 +13873,16 @@ pub extern "C" fn thaw_json_map_or_set_add(
     let mut fields = shared_object_ref_mut(fields_rc);
     let values_rc = fields
         .entry(b"__thaw_set_values__".to_vec())
-        .or_insert_with(|| Value::shared_array(Vec::new()));
-    let Value::Array(values_rc) = values_rc else {
+        .or_insert_with(|| (Value::shared_array(Vec::new())).into());
+    let Value::Array(values_rc) = &mut **values_rc else {
         unreachable!()
     };
     let mut values = shared_array_ref_mut(values_rc);
     let already_present = values
         .iter()
-        .any(|candidate| unsafe { thaw_json_same_value_zero(candidate, element) } != 0);
+        .any(|candidate| unsafe { thaw_json_same_value_zero(&**candidate, element) } != 0);
     if !already_present {
-        values.push(element.clone());
+        values.push((element.clone()).into());
     }
     leak(value.clone())
 }
@@ -13699,18 +13901,23 @@ pub extern "C" fn thaw_json_map_or_set_delete(
         return leak(value.clone());
     };
     let fields = shared_object_ref(fields_rc);
-    if let Some(Value::Array(entries_rc)) = fields.get(b"__thaw_map_entries__".as_slice()) {
+    if let Some(Value::Array(entries_rc)) =
+        fields.get(b"__thaw_map_entries__".as_slice()).map(|v| &**v)
+    {
         let mut entries = shared_array_ref_mut(entries_rc);
         entries.retain(|entry| {
             let entry_key = entry.as_array().and_then(|pair| pair.first());
-            entry_key
-                .is_none_or(|entry_key| unsafe { thaw_json_same_value_zero(entry_key, key) } == 0)
+            entry_key.is_none_or(
+                |entry_key| unsafe { thaw_json_same_value_zero(&**entry_key, key) } == 0,
+            )
         });
         return leak(value.clone());
     }
-    if let Some(Value::Array(values_rc)) = fields.get(b"__thaw_set_values__".as_slice()) {
+    if let Some(Value::Array(values_rc)) =
+        fields.get(b"__thaw_set_values__".as_slice()).map(|v| &**v)
+    {
         let mut values = shared_array_ref_mut(values_rc);
-        values.retain(|candidate| unsafe { thaw_json_same_value_zero(candidate, key) } == 0);
+        values.retain(|candidate| unsafe { thaw_json_same_value_zero(&**candidate, key) } == 0);
         return leak(value.clone());
     }
     leak(value.clone())
@@ -13724,11 +13931,15 @@ pub extern "C" fn thaw_json_map_or_set_clear(value: *const Value) -> *mut Value 
     }
     if let Value::Object(fields_rc) = value {
         let fields = shared_object_ref(fields_rc);
-        if let Some(Value::Array(entries_rc)) = fields.get(b"__thaw_map_entries__".as_slice()) {
+        if let Some(Value::Array(entries_rc)) =
+            fields.get(b"__thaw_map_entries__".as_slice()).map(|v| &**v)
+        {
             shared_array_ref_mut(entries_rc).clear();
             return leak(value.clone());
         }
-        if let Some(Value::Array(values_rc)) = fields.get(b"__thaw_set_values__".as_slice()) {
+        if let Some(Value::Array(values_rc)) =
+            fields.get(b"__thaw_set_values__".as_slice()).map(|v| &**v)
+        {
             shared_array_ref_mut(values_rc).clear();
             return leak(value.clone());
         }
@@ -13750,7 +13961,7 @@ pub extern "C" fn thaw_json_map_or_set_clear(value: *const Value) -> *mut Value 
 /// only needs *something* iterable, and an eager array is one.
 /// The keys and values of a host `Map`/`Set` (a JS collection, or a native collection viewed
 /// from `any`): `(keys, Some(values))` for a Map, `(values, None)` for a Set.
-fn host_map_or_set_items(value: &Value) -> Option<(Vec<Value>, Option<Vec<Value>>)> {
+fn host_map_or_set_items(value: &Value) -> Option<(Vec<Slot>, Option<Vec<Slot>>)> {
     let Value::Host(lease) = value else {
         return None;
     };
@@ -13764,7 +13975,7 @@ fn host_map_or_set_items(value: &Value) -> Option<(Vec<Value>, Option<Vec<Value>
     }
 }
 
-fn map_or_set_keys(value: &Value) -> Vec<Value> {
+fn map_or_set_keys(value: &Value) -> Vec<Slot> {
     if let Some((keys, _)) = host_map_or_set_items(value) {
         return keys;
     }
@@ -13773,7 +13984,7 @@ fn map_or_set_keys(value: &Value) -> Vec<Value> {
     };
     if let Some(entries) = fields
         .get(b"__thaw_map_entries__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
     {
         return entries
             .iter()
@@ -13782,12 +13993,12 @@ fn map_or_set_keys(value: &Value) -> Vec<Value> {
     }
     fields
         .get(b"__thaw_set_values__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
 }
 
-fn map_or_set_values(value: &Value) -> Vec<Value> {
+fn map_or_set_values(value: &Value) -> Vec<Slot> {
     if let Some((keys, values)) = host_map_or_set_items(value) {
         return values.unwrap_or(keys);
     }
@@ -13796,7 +14007,7 @@ fn map_or_set_values(value: &Value) -> Vec<Value> {
     };
     if let Some(entries) = fields
         .get(b"__thaw_map_entries__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
     {
         return entries
             .iter()
@@ -13805,12 +14016,12 @@ fn map_or_set_values(value: &Value) -> Vec<Value> {
     }
     fields
         .get(b"__thaw_set_values__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
 }
 
-fn map_or_set_entries_view(value: &Value) -> Vec<Value> {
+fn map_or_set_entries_view(value: &Value) -> Vec<Slot> {
     if let Some((keys, values)) = host_map_or_set_items(value) {
         return match values {
             Some(values) => keys
@@ -13829,13 +14040,13 @@ fn map_or_set_entries_view(value: &Value) -> Vec<Value> {
     };
     if let Some(entries) = fields
         .get(b"__thaw_map_entries__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
     {
         return entries.clone();
     }
     fields
         .get(b"__thaw_set_values__".as_slice())
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .map(|values| {
             values
                 .iter()
@@ -13850,7 +14061,11 @@ pub extern "C" fn thaw_json_map_or_set_keys(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_keys(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -13860,7 +14075,11 @@ pub extern "C" fn thaw_json_map_or_set_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_values(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -13870,12 +14089,16 @@ pub extern "C" fn thaw_json_map_or_set_entries_view(value: *const Value) -> *mut
     alloc_pointer_array(
         map_or_set_entries_view(unsafe { &*value })
             .into_iter()
-            .map(|value| Box::into_raw(Box::new(value)).cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
 
-fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Value]>> {
+fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Slot]>> {
     use std::borrow::Cow;
     if is_graph_plain_object(value) {
         return value
@@ -13907,7 +14130,7 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
         ));
     }
     let fields = value.as_object()?;
-    if fields.get(b"type".as_slice()).and_then(Value::as_str) != Some("Buffer") {
+    if fields.get(b"type".as_slice()).and_then(|v| v.as_str()) != Some("Buffer") {
         return None;
     }
     fields
@@ -14088,12 +14311,12 @@ pub extern "C" fn thaw_json_array_length(value: *mut Value) -> i64 {
 #[no_mangle]
 pub extern "C" fn thaw_json_array_extend(array: *mut Value, other: *mut Value) {
     let Some(extra) = (unsafe { other.as_ref() })
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .map(|items| items.to_vec())
     else {
         return;
     };
-    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(Value::as_array_mut) {
+    if let Some(mut items) = (unsafe { array.as_ref() }).and_then(|v| v.as_array_mut()) {
         items.extend(extra);
     }
 }
@@ -14104,12 +14327,12 @@ pub extern "C" fn thaw_json_array_extend(array: *mut Value, other: *mut Value) {
 #[no_mangle]
 pub extern "C" fn thaw_json_array_assign(target: *mut Value, source: *mut Value) -> *mut Value {
     let Some(items) = (unsafe { source.as_ref() })
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array())
         .map(|items| items.to_vec())
     else {
         return target;
     };
-    if let Some(mut slot) = (unsafe { target.as_ref() }).and_then(Value::as_array_mut) {
+    if let Some(mut slot) = (unsafe { target.as_ref() }).and_then(|v| v.as_array_mut()) {
         *slot = items;
     }
     target
@@ -14134,7 +14357,7 @@ pub extern "C" fn thaw_json_array_slice(value: *mut Value, start: i64) -> *mut V
                 if array_has_index(source, index) {
                     shared_array_ref(source)[index].clone()
                 } else {
-                    napi_undefined_value()
+                    (napi_undefined_value()).into()
                 }
             })
             .collect(),
@@ -14283,12 +14506,12 @@ fn object_insert(object: *mut Value, key: *const c_char, value: Value) {
             if length > old {
                 mark_array_holes(items, old..length);
             }
-            shared_array_ref_mut(items).resize(length, napi_undefined_value());
+            shared_array_ref_mut(items).resize(length, (napi_undefined_value()).into());
         }
         return;
     }
-    if let Some(mut fields) = (unsafe { object.as_ref() }).and_then(Value::as_object_mut) {
-        fields.insert(key, value);
+    if let Some(mut fields) = (unsafe { object.as_ref() }).and_then(|v| v.as_object_mut()) {
+        fields.insert(key, (value).into());
     }
 }
 
@@ -14373,12 +14596,12 @@ pub extern "C" fn thaw_json_object_delete(object: *mut Value, key: *const c_char
             let index = index as usize;
             if array_has_index(items, index) {
                 mark_array_holes(items, std::iter::once(index));
-                shared_array_ref_mut(items)[index] = napi_undefined_value();
+                shared_array_ref_mut(items)[index] = (napi_undefined_value()).into();
             }
         }
         return 1;
     }
-    if let Some(mut fields) = (unsafe { object.as_ref() }).and_then(Value::as_object_mut) {
+    if let Some(mut fields) = (unsafe { object.as_ref() }).and_then(|v| v.as_object_mut()) {
         // `serde_json::Map::remove` (with the `preserve_order` feature
         // this crate builds with) is `swap_remove` -- it moves the map's
         // last entry into the removed slot instead of shifting the
@@ -14474,8 +14697,8 @@ pub unsafe extern "C" fn thaw_json_object_assign(
             ASSIGN_ERROR.with(|error| error.set(true));
             break;
         }
-        if let Some(mut fields) = (unsafe { target.as_ref() }).and_then(Value::as_object_mut) {
-            fields.insert(key, value);
+        if let Some(mut fields) = (unsafe { target.as_ref() }).and_then(|v| v.as_object_mut()) {
+            fields.insert(key, (value).into());
         }
     }
     target
@@ -14537,21 +14760,21 @@ pub unsafe extern "C" fn thaw_json_object_merge_store(
     };
     let declared: Vec<(Vec<u8>, Value)> = fields
         .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .map(|(key, value)| (key.clone(), (**value).clone()))
         .collect();
     fields.clear();
     let mut taken = 0;
     for (key, value) in declared {
         if let Some(&count) = counts.get(&key) {
             while taken < count.min(entries.len()) {
-                fields.insert(entries[taken].0.clone(), entries[taken].1.clone());
+                fields.insert(entries[taken].0.clone(), (entries[taken].1.clone()).into());
                 taken += 1;
             }
         }
-        fields.insert(key, value);
+        fields.insert(key, (value).into());
     }
     for (key, value) in &entries[taken..] {
-        fields.insert(key.clone(), value.clone());
+        fields.insert(key.clone(), (value.clone()).into());
     }
 }
 
@@ -15740,11 +15963,11 @@ mod tests {
         };
         let fields = shared_object_ref(fields);
         assert_eq!(
-            fields.get(b"name".as_slice()).and_then(Value::as_str),
+            fields.get(b"name".as_slice()).and_then(|v| v.as_str()),
             Some("TypeError")
         );
         assert_eq!(
-            fields.get(b"message".as_slice()).and_then(Value::as_str),
+            fields.get(b"message".as_slice()).and_then(|v| v.as_str()),
             Some("native failure")
         );
         unsafe {
@@ -15766,7 +15989,7 @@ mod tests {
             assert_eq!(
                 shared_object_ref(fields)
                     .get(b"__thaw_tjs_str__".as_slice())
-                    .and_then(Value::as_str),
+                    .and_then(|v| v.as_str()),
                 Some("\u{1}Error\u{1}boom")
             );
             // a string no JS string produced is still the native Error it is taken for
@@ -15793,20 +16016,20 @@ mod tests {
             panic!("object should stay an object");
         };
         let fields = shared_object_ref(fields);
-        let Some(Value::Object(error)) = fields.get(b"error".as_slice()) else {
+        let Some(Value::Object(error)) = fields.get(b"error".as_slice()).map(|v| &**v) else {
             panic!("nested framed Error should become an object");
         };
         let error = shared_object_ref(error);
         assert_eq!(
-            error.get(b"name".as_slice()).and_then(Value::as_str),
+            error.get(b"name".as_slice()).and_then(|v| v.as_str()),
             Some("TypeError")
         );
         assert_eq!(
-            error.get(b"message".as_slice()).and_then(Value::as_str),
+            error.get(b"message".as_slice()).and_then(|v| v.as_str()),
             Some("native failure")
         );
         assert!(matches!(
-            fields.get(b"status".as_slice()),
+            fields.get(b"status".as_slice()).map(|v| &**v),
             Some(Value::Null)
         ));
     }
@@ -15820,22 +16043,25 @@ mod tests {
             (b"n".to_vec(), marker(Value::String("NaN".to_string()))),
             (
                 b"a".to_vec(),
-                Value::shared_array(vec![marker(number_value(0.0))]),
+                Value::shared_array(vec![(marker(number_value(0.0))).into()]),
             ),
         ]));
         let revived = revive_framed_errors(root);
         let fields = revived.as_object().expect("root stays an object");
         let date = fields.get(b"d".as_slice()).expect("d is present");
-        assert_eq!(thaw_json_is_date_shape(date as *const Value), 1);
-        assert_eq!(thaw_json_date_timestamp(date as *const Value), 86400000.0);
+        assert_eq!(thaw_json_is_date_shape(&**date as *const Value), 1);
+        assert_eq!(
+            thaw_json_date_timestamp(&**date as *const Value),
+            86400000.0
+        );
         let invalid = fields.get(b"n".as_slice()).expect("n is present");
-        assert_eq!(thaw_json_is_date_shape(invalid as *const Value), 1);
-        assert!(thaw_json_date_timestamp(invalid as *const Value).is_nan());
+        assert_eq!(thaw_json_is_date_shape(&**invalid as *const Value), 1);
+        assert!(thaw_json_date_timestamp(&**invalid as *const Value).is_nan());
         let items = fields
             .get(b"a".as_slice())
-            .and_then(Value::as_array)
+            .and_then(|v| v.as_array())
             .expect("a is an array");
-        assert_eq!(thaw_json_is_date_shape(&items[0] as *const Value), 1);
+        assert_eq!(thaw_json_is_date_shape(&*items[0] as *const Value), 1);
     }
 
     #[test]
@@ -15860,13 +16086,13 @@ mod tests {
             ]))
         };
         let revived = revive_framed_errors(Value::shared_array(vec![
-            marker(1234.0, 1.0),
-            marker(1234.0, 1.0),
-            marker(1234.0, 2.0),
+            (marker(1234.0, 1.0)).into(),
+            (marker(1234.0, 1.0)).into(),
+            (marker(1234.0, 2.0)).into(),
         ]));
         let items = revived.as_array().expect("root stays an array");
-        assert_eq!(thaw_json_is_date_shape(&items[0] as *const Value), 1);
-        assert_eq!(thaw_json_date_timestamp(&items[2] as *const Value), 1234.0);
+        assert_eq!(thaw_json_is_date_shape(&*items[0] as *const Value), 1);
+        assert_eq!(thaw_json_date_timestamp(&*items[2] as *const Value), 1234.0);
         assert_eq!(
             object_identity_key(&items[0]),
             object_identity_key(&items[1])
@@ -15888,7 +16114,10 @@ mod tests {
                 number_value(1234.0),
             )]))
         };
-        let revived = revive_framed_errors(Value::shared_array(vec![marker(), marker()]));
+        let revived = revive_framed_errors(Value::shared_array(vec![
+            (marker()).into(),
+            (marker()).into(),
+        ]));
         let items = revived.as_array().expect("root stays an array");
         assert_ne!(
             object_identity_key(&items[0]),
@@ -15922,7 +16151,7 @@ mod tests {
             let key = CString::new(key).unwrap();
             let out = thaw_json_get(value, key.as_ptr());
             let text = unsafe { out.as_ref() }
-                .and_then(Value::as_str)
+                .and_then(|v| v.as_str())
                 .map(str::to_string);
             unsafe { thaw_json_destroy(out) };
             text
@@ -16071,7 +16300,7 @@ mod tests {
     fn stale_root_serial_cannot_request_destruction_of_a_pinned_incarnation() {
         std::thread::spawn(|| {
             thaw_arena::thaw_arena_enable_tracing();
-            let value = leak(Value::shared_array(vec![Value::Null]));
+            let value = leak(Value::shared_array(vec![(Value::Null).into()]));
             assert_eq!(thaw_json_track_arena_owned_root(value), value);
             let serial = arena_owned_roots(|roots| roots.borrow()[&(value as usize)].2);
             let lease = thaw_json_root_pin(value);
@@ -16121,7 +16350,7 @@ mod tests {
     fn captured_json_binding_shares_borrows_and_retires_overwrites() {
         std::thread::spawn(|| {
             thaw_arena::thaw_arena_enable_tracing();
-            let source = leak(Value::shared_array(vec![Value::Null]));
+            let source = leak(Value::shared_array(vec![(Value::Null).into()]));
             let owner = thaw_arena::thaw_arena_alloc(std::mem::size_of::<*mut Value>(), 8);
             assert!(!owner.is_null());
             let slot = owner.cast::<*mut Value>();
@@ -16213,7 +16442,7 @@ mod tests {
             REENTRANT_BINDING_CELL.with(|cell| {
                 cell.set((owner as usize, slot as usize, reentrant_source as usize));
             });
-            let outer_source = leak(Value::shared_array(vec![Value::Null]));
+            let outer_source = leak(Value::shared_array(vec![(Value::Null).into()]));
             let outer = unsafe { store_json_binding(key, slot, edge_owner, outer_source, 1) };
             assert!(outer.error.is_null());
             assert_eq!(
@@ -16260,7 +16489,7 @@ mod tests {
             let first_id = unsafe { thaw_json_register_global_binding(slot_ptr) };
             assert_ne!(first_id, 0);
 
-            let source = leak(Value::shared_array(vec![Value::Null]));
+            let source = leak(Value::shared_array(vec![(Value::Null).into()]));
             let first = unsafe { thaw_json_store_global_binding(first_id, source, 0) };
             assert!(first.error.is_null());
             assert_ne!(first.value, source);
@@ -16343,13 +16572,13 @@ mod tests {
             // This Box is deliberately outside the runtime's tracked-root map.
             // The checked pin operation must reject it without treating its
             // address as ownership authority or scheduling any retirement.
-            let untracked = Box::into_raw(Box::new(Value::Null));
+            let untracked = Rc::into_raw(Rc::<Value>::new(Value::Null)).cast_mut();
             assert_eq!(thaw_json_root_pin(untracked), 0);
             assert!(!arena_owned_roots(|roots| roots
                 .borrow()
                 .contains_key(&(untracked as usize))));
             unsafe {
-                drop(Box::from_raw(untracked));
+                drop(Rc::from_raw(untracked));
             }
             thaw_arena::thaw_arena_reset();
         })
@@ -16369,7 +16598,7 @@ mod tests {
             }
             let owner_root = thaw_arena::ArenaRoot::new(owner as usize);
             let (key, edge_owner) = json_arena_binding_owner_key(owner, slot).unwrap();
-            let initial = leak(Value::shared_array(vec![Value::Null]));
+            let initial = leak(Value::shared_array(vec![(Value::Null).into()]));
             let first = unsafe { store_json_binding(key, slot, edge_owner, initial, 1) };
             assert!(first.error.is_null());
             assert_eq!(thaw_json_root_unpin(first.result_lease), 1);
@@ -16432,11 +16661,11 @@ mod tests {
         thaw_json_array_push_native_wtf8_string(array, native);
         thaw_json_array_push_native_wtf8_string(array, std::ptr::null());
         let items = unsafe { &*array }.as_array().unwrap();
-        match &items[0] {
+        match &*items[0] {
             Value::Wtf8(bytes) => assert_eq!(bytes, b"left\0\xed\xa0\x80right"),
             _ => panic!("expected full native WTF-8 string"),
         }
-        assert!(matches!(&items[1], Value::Null));
+        assert!(matches!(&*items[1], Value::Null));
         unsafe {
             thaw_arena::destroy_string(native);
             thaw_json_destroy(array);
@@ -17284,7 +17513,7 @@ mod tests {
         assert_eq!(thaw_json_as_number(thaw_json_get(object, pair)), 2.0);
         assert_eq!(
             unsafe { object.as_ref() }
-                .and_then(Value::as_object)
+                .and_then(|v| v.as_object())
                 .unwrap()
                 .len(),
             1
@@ -17343,7 +17572,7 @@ mod tests {
         assert_eq!(thaw_json_object_delete(object, answer.as_ptr()), 1);
         assert_eq!(thaw_json_object_delete(object, missing.as_ptr()), 1);
         assert!(unsafe { object.as_ref() }
-            .and_then(Value::as_object)
+            .and_then(|v| v.as_object())
             .is_some_and(|fields| fields.is_empty()));
     }
 
@@ -18014,8 +18243,8 @@ mod tests {
         let value = thaw_json_graph_decode(source.as_ptr());
         assert_eq!(thaw_json_take_graph_error(), 0);
         let items = unsafe { &*value }.as_array().unwrap();
-        assert_eq!(thaw_json_is_date_shape(&items[0]), 1);
-        assert_eq!(thaw_json_is_date_shape(&items[1]), 0);
+        assert_eq!(thaw_json_is_date_shape(&*items[0]), 1);
+        assert_eq!(thaw_json_is_date_shape(&*items[1]), 0);
         assert!(is_napi_undefined(&items[2]));
         assert!(!is_napi_undefined(&items[3]));
         let wire = thaw_json_graph_encode(value);
@@ -18991,7 +19220,7 @@ mod tests {
             unreachable!()
         };
         let weak = Rc::downgrade(fields);
-        shared_object_ref_mut(fields).insert(b"self".to_vec(), object.clone());
+        shared_object_ref_mut(fields).insert(b"self".to_vec(), (object.clone()).into());
         let first = leak(object.clone());
         let second = leak(object);
         unsafe { thaw_json_destroy(first) };
@@ -19018,13 +19247,14 @@ mod tests {
         };
         let parent_weak = Rc::downgrade(parent_fields);
         let child_weak = Rc::downgrade(child_fields);
-        shared_object_ref_mut(child_fields).insert(b"parent".to_vec(), parent.clone());
+        shared_object_ref_mut(child_fields).insert(b"parent".to_vec(), (parent.clone()).into());
         shared_object_ref_mut(child_fields).insert(
             b"host".to_vec(),
-            Value::Host(Rc::new(HostLease {
+            (Value::Host(Rc::new(HostLease {
                 handle: 47,
                 release: count_host_release,
-            })),
+            })))
+            .into(),
         );
         let parent = leak(parent);
         let child = leak(child);
@@ -19053,15 +19283,16 @@ mod tests {
         };
         let outer_weak = Rc::downgrade(outer_fields);
         let nested_weak = Rc::downgrade(nested_fields);
-        shared_object_ref_mut(nested_fields).insert(b"self".to_vec(), nested.clone());
-        shared_object_ref_mut(outer_fields).insert(b"self".to_vec(), outer.clone());
-        shared_object_ref_mut(outer_fields).insert(b"nested".to_vec(), nested.clone());
+        shared_object_ref_mut(nested_fields).insert(b"self".to_vec(), (nested.clone()).into());
+        shared_object_ref_mut(outer_fields).insert(b"self".to_vec(), (outer.clone()).into());
+        shared_object_ref_mut(outer_fields).insert(b"nested".to_vec(), (nested.clone()).into());
         shared_object_ref_mut(outer_fields).insert(
             b"host".to_vec(),
-            Value::Host(Rc::new(HostLease {
+            (Value::Host(Rc::new(HostLease {
                 handle: 48,
                 release: release_and_destroy_nested,
-            })),
+            })))
+            .into(),
         );
         let outer = leak(outer);
         let nested = leak(nested);
@@ -19257,7 +19488,7 @@ mod tests {
                 handle: 12,
                 release: release_with_cleanup_host_error,
             }));
-            let array = leak(Value::shared_array(vec![host]));
+            let array = leak(Value::shared_array(vec![(host).into()]));
             set_host_error("original conversion error".into());
             thaw_json_typed_decode_scope_begin();
             let child = thaw_json_index(array, 0.0, std::ptr::null());
@@ -19296,6 +19527,51 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_on_an_element_survives_the_release_of_a_cyclic_owner() {
+        let root = leak(Value::shared_object(Fields::new()));
+        let child = parse(r#"{"n":1}"#);
+        unsafe {
+            thaw_json_object_set_json(child, c"back".as_ptr(), root);
+            thaw_json_object_set_json(root, c"child".as_ptr(), child);
+            thaw_json_destroy(child);
+        }
+        let held = thaw_json_get(root, c"child".as_ptr());
+        unsafe { thaw_json_destroy(root) };
+        let n = thaw_json_get(held, c"n".as_ptr());
+        assert_eq!(thaw_json_as_number(n), 1.0);
+        unsafe {
+            thaw_json_destroy(n);
+            thaw_json_destroy(held);
+        }
+    }
+
+    #[test]
+    fn a_reset_ends_every_handle_on_a_cell() {
+        std::thread::spawn(|| {
+            let root = parse(r#"{"child":{}}"#);
+            let Value::Object(fields) = (unsafe { &*root }) else {
+                unreachable!()
+            };
+            let Some(Slot::Cell(cell)) = shared_object_ref(fields).get(b"child".as_slice()) else {
+                unreachable!()
+            };
+            let cell = cell.clone();
+            let first = thaw_json_get(root, c"child".as_ptr());
+            wait_as_json_root(first);
+            register_waiting_json_roots();
+            assert_eq!(thaw_json_get(root, c"child".as_ptr()), first);
+            wait_as_json_root(first);
+            register_waiting_json_roots();
+            assert_eq!(Rc::strong_count(&cell), 4);
+            thaw_arena::thaw_arena_reset();
+            // the test's and the container's
+            assert_eq!(Rc::strong_count(&cell), 2);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn typed_decode_scope_tracks_dynamic_retains_merges_and_excludes_reentry() {
         std::thread::spawn(|| {
             HOST_RELEASES.with(|count| count.set(0));
@@ -19317,7 +19593,10 @@ mod tests {
                 handle: 7,
                 release: count_host_release,
             }));
-            let array = leak(Value::shared_array(vec![host.clone(), host]));
+            let array = leak(Value::shared_array(vec![
+                (host.clone()).into(),
+                (host).into(),
+            ]));
             thaw_json_typed_decode_scope_begin();
             for index in 0..2 {
                 let child = thaw_json_index(array, index as f64, std::ptr::null());
@@ -19330,21 +19609,23 @@ mod tests {
 
             let nested = leak(Value::shared_array(vec![Value::shared_object(
                 Fields::from([(b"ok".to_vec(), number_value(1.0))]),
-            )]));
+            )
+            .into()]));
             let Value::Array(items) = (unsafe { &*nested }) else {
                 unreachable!()
             };
-            let Value::Object(fields) = &shared_array_ref(items)[0] else {
+            // the child handle shares the element's cell
+            let Slot::Cell(cell) = &shared_array_ref(items)[0] else {
                 unreachable!()
             };
-            let before = Rc::strong_count(fields);
+            let before = Rc::strong_count(cell);
             thaw_json_typed_decode_scope_begin();
             thaw_json_typed_decode_scope_begin();
             let _child = thaw_json_index(nested, 0.0, std::ptr::null());
-            assert_eq!(Rc::strong_count(fields), before + 1);
+            assert_eq!(Rc::strong_count(cell), before + 1);
             thaw_json_typed_decode_scope_end(2);
             thaw_json_typed_decode_scope_end(1);
-            assert_eq!(Rc::strong_count(fields), before);
+            assert_eq!(Rc::strong_count(cell), before);
 
             let source = parse(r#"{"x":{"ok":1}}"#);
             REENTRANT_SOURCE.with(|slot| slot.set(source));
@@ -20115,12 +20396,15 @@ mod tests {
             for hop in 0..depth {
                 let next = Value::shared_object(Fields::new());
                 if let Value::Object(fields) = &tail {
-                    unsafe { (*fields.get()).insert(format!("k{hop}").into_bytes(), next.clone()) };
+                    unsafe {
+                        (*fields.get())
+                            .insert(format!("k{hop}").into_bytes(), (next.clone()).into())
+                    };
                 }
                 tail = next;
             }
             if let Value::Object(fields) = &tail {
-                unsafe { (*fields.get()).insert(b"back".to_vec(), root.clone()) };
+                unsafe { (*fields.get()).insert(b"back".to_vec(), (root.clone()).into()) };
             }
             root
         }
@@ -20250,9 +20534,9 @@ mod fused_destroy_tests {
     fn set(parent: &Value, key: &str, child: Value) {
         match parent {
             Value::Object(fields) => {
-                shared_object_ref_mut(fields).insert(key.as_bytes().to_vec(), child);
+                shared_object_ref_mut(fields).insert(key.as_bytes().to_vec(), (child).into());
             }
-            Value::Array(items) => shared_array_ref_mut(items).push(child),
+            Value::Array(items) => shared_array_ref_mut(items).push((child).into()),
             _ => unreachable!(),
         }
     }
@@ -20273,7 +20557,7 @@ mod fused_destroy_tests {
 
     fn destroy_old(value: *mut Value) {
         release_isolated_json_cycles(unsafe { &*value });
-        drop(unsafe { Box::from_raw(value) });
+        drop(unsafe { Rc::from_raw(value) });
     }
 
     #[test]
@@ -20510,14 +20794,14 @@ mod fused_destroy_tests {
         };
         reset_counts();
         let count = 2 + next(14);
-        let nodes: Vec<Value> = (0..count)
+        let nodes: Vec<Slot> = (0..count)
             .map(|index| match next(5) {
                 0 => array(),
                 1 if index > 0 => Value::shared_object_with_lease(Fields::new(), Some(lease())),
                 _ => object(),
             })
             .collect();
-        let alive: Vec<_> = nodes.iter().map(weak_of).collect();
+        let alive: Vec<_> = nodes.iter().map(|node| weak_of(node)).collect();
         let shape = next(3);
         let mut children = vec![Vec::new(); count];
         for (index, parent) in nodes.iter().enumerate() {
@@ -20528,7 +20812,7 @@ mod fused_destroy_tests {
                     0 => continue,
                     _ => next(count),
                 };
-                set(parent, &format!("k{edge}"), nodes[target].clone());
+                set(parent, &format!("k{edge}"), (*nodes[target]).clone());
                 children[index].push(target);
             }
             if next(4) == 0 {
@@ -20540,7 +20824,7 @@ mod fused_destroy_tests {
         owned[0] = true;
         for (index, node) in nodes.iter().enumerate().skip(1) {
             if next(4) == 0 {
-                outside.push(leak(node.clone()));
+                outside.push(leak((**node).clone()));
                 owned[index] = true;
             }
         }
@@ -20557,10 +20841,10 @@ mod fused_destroy_tests {
         }
         for (index, node) in nodes.iter().enumerate() {
             if !reached[index] {
-                outside.push(leak(node.clone()));
+                outside.push(leak((**node).clone()));
             }
         }
-        let root = leak(nodes[0].clone());
+        let root = leak((*nodes[0]).clone());
         drop(nodes);
         destroy(root);
         let after_root = (alive.iter().map(|alive| alive()).collect(), counts());
@@ -20612,7 +20896,11 @@ mod lazy_walk_tests {
                     if (!is_root && count != 1) || back || items.napi_lease.borrow().is_some() {
                         return false;
                     }
-                    stack.extend(unsafe { &*items.get() }.iter().map(|child| (child, false)));
+                    stack.extend(
+                        unsafe { &*items.get() }
+                            .iter()
+                            .map(|child| (&**child, false)),
+                    );
                 }
                 Value::Object(fields) => {
                     let count = Rc::strong_count(fields);
@@ -20623,7 +20911,7 @@ mod lazy_walk_tests {
                     stack.extend(
                         unsafe { &*fields.get() }
                             .values()
-                            .map(|child| (child, false)),
+                            .map(|child| (&**child, false)),
                     );
                 }
                 Value::Host(_) => return false,
@@ -20655,9 +20943,10 @@ mod lazy_walk_tests {
     fn add(parent: &Value, key: usize, child: Value) {
         match parent {
             Value::Object(fields) => {
-                shared_object_ref_mut(fields).insert(format!("k{key}").into_bytes(), child);
+                shared_object_ref_mut(fields)
+                    .insert(format!("k{key}").into_bytes(), (child).into());
             }
-            Value::Array(items) => shared_array_ref_mut(items).push(child),
+            Value::Array(items) => shared_array_ref_mut(items).push((child).into()),
             _ => unreachable!(),
         }
     }
@@ -20681,7 +20970,7 @@ mod lazy_walk_tests {
                 (state % bound as u64) as usize
             };
             let count = 1 + next(12);
-            let nodes: Vec<Value> = (0..count)
+            let nodes: Vec<Slot> = (0..count)
                 .map(|_| container(next(2) == 0, next(8) == 0))
                 .collect();
             // 0: tree (children after parents), 1: DAG/aliases and cycles anywhere
@@ -20697,7 +20986,7 @@ mod lazy_walk_tests {
                     } else {
                         next(count)
                     };
-                    add(parent, edge, nodes[target].clone());
+                    add(parent, edge, (*nodes[target]).clone());
                 }
                 match next(6) {
                     0 => add(
@@ -20724,7 +21013,7 @@ mod lazy_walk_tests {
             }
             // sever so nothing leaks into later seeds
             for node in &nodes {
-                match node {
+                match &**node {
                     Value::Array(items) => shared_array_ref_mut(items).clear(),
                     Value::Object(fields) => shared_object_ref_mut(fields).clear(),
                     _ => {}
@@ -20738,8 +21027,8 @@ mod lazy_walk_tests {
     fn prototype_entries_keep_the_walk_false() {
         let object = container(false, false);
         let prototype = container(false, false);
-        let handle = Box::into_raw(Box::new(object.clone()));
-        let proto = Box::into_raw(Box::new(prototype));
+        let handle = Rc::into_raw(Rc::<Value>::new(object.clone())).cast_mut();
+        let proto = Rc::into_raw(Rc::<Value>::new(prototype)).cast_mut();
         unsafe { thaw_json_set_prototype(handle, proto) };
         assert!(!is_unshared_tree(&object));
         assert!(!is_unshared_tree_reference(&object));

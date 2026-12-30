@@ -44,7 +44,7 @@ enum CloneJob {
 enum PendingFill {
     Array {
         target: SharedArray,
-        values: Vec<Value>,
+        values: Vec<Slot>,
         holes: HashSet<usize>,
     },
     Object {
@@ -230,7 +230,7 @@ impl GraphCloner {
                     set_host_error("Invalid host array length".into());
                     return Err(());
                 };
-                // ponytail: arrays are dense Vec<Value>, so a host array with a huge
+                // ponytail: arrays are dense Vec<Slot>, so a host array with a huge
                 // sparse length cannot be represented; fail fast instead of allocating it.
                 if length > MAX_CLONED_HOST_ARRAY_LENGTH {
                     let message = format!(
@@ -247,7 +247,7 @@ impl GraphCloner {
                     );
                     return Err(());
                 }
-                let mut values = Vec::new();
+                let mut values: Vec<Slot> = Vec::new();
                 if values.try_reserve_exact(length).is_err() {
                     set_host_error("Unable to allocate host array".into());
                     return Err(());
@@ -260,7 +260,7 @@ impl GraphCloner {
                 }
                 let mut present: Vec<usize> = keys
                     .iter()
-                    .filter_map(|key| match key {
+                    .filter_map(|key| match &**key {
                         Value::String(text) => text
                             .parse::<usize>()
                             .ok()
@@ -274,7 +274,7 @@ impl GraphCloner {
                 let mut holes = HashSet::new();
                 for index in 0..length {
                     if present.peek() != Some(&index) {
-                        values.push(napi_undefined_value());
+                        values.push(napi_undefined_value().into());
                         if holes.try_reserve(1).is_err() {
                             set_host_error("Unable to allocate host array holes".into());
                             return Err(());
@@ -287,7 +287,7 @@ impl GraphCloner {
                     if host_operation_failed() {
                         return Err(());
                     }
-                    values.push(self.intern(&value)?);
+                    values.push(self.intern(&value)?.into());
                 }
                 self.fills.push(PendingFill::Array {
                     target,
@@ -309,8 +309,8 @@ impl GraphCloner {
                     let mut entries = Vec::with_capacity(keys.len());
                     for (key, value) in keys.iter().zip(values.iter()) {
                         entries.push(Value::shared_array(vec![
-                            self.intern(key)?,
-                            self.intern(value)?,
+                            (self.intern(key)?).into(),
+                            (self.intern(value)?).into(),
                         ]));
                     }
                     (b"__thaw_map_entries__".as_slice(), entries)
@@ -326,7 +326,10 @@ impl GraphCloner {
                     (b"__thaw_set_values__".as_slice(), items)
                 };
                 let mut fields = Fields::new();
-                fields.insert(field.to_vec(), Value::shared_array(items));
+                fields.insert(
+                    field.to_vec(),
+                    (Value::shared_array(items.into_iter().collect())).into(),
+                );
                 self.fills.push(PendingFill::Object { target, fields });
             }
             CloneJob::HostObject { source, target } => {
@@ -753,7 +756,9 @@ mod tests {
     }
 
     fn destroy(value: Value) {
-        unsafe { thaw_json_destroy(Box::into_raw(Box::new(value))) };
+        unsafe {
+            thaw_json_destroy(std::rc::Rc::into_raw(std::rc::Rc::<Value>::new(value)).cast_mut())
+        };
     }
 
     #[test]
@@ -768,7 +773,7 @@ mod tests {
             .as_object()
             .unwrap()
             .get(b"__thaw_map_entries__".as_slice())
-            .and_then(Value::as_array)
+            .and_then(|v| v.as_array())
             .unwrap();
         assert_eq!(entries.len(), 2);
         let first = entries[0].as_array().unwrap();
@@ -780,10 +785,10 @@ mod tests {
             .as_object()
             .unwrap()
             .get(b"__thaw_set_values__".as_slice())
-            .and_then(Value::as_array)
+            .and_then(|v| v.as_array())
             .unwrap();
         assert_eq!(
-            values.iter().filter_map(Value::as_f64).collect::<Vec<_>>(),
+            values.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>(),
             [3.0, 4.0]
         );
         destroy(map);
@@ -852,7 +857,7 @@ mod tests {
         let left = fields.get(b"left".as_slice()).unwrap();
         let right = fields.get(b"right".as_slice()).unwrap();
         assert!(strict_identity(left, right));
-        assert!(matches!(left, Value::Object(_)));
+        assert!(matches!(&**left, Value::Object(_)));
         HOST_ENUM_COUNTS.with(|counts| {
             assert_eq!(counts.borrow().get(&700), Some(&1));
             assert_eq!(counts.borrow().get(&701), Some(&1));
@@ -875,7 +880,7 @@ mod tests {
         install_clone_test_host_operations();
         let source = host_value(710);
         let cloned = super::clone_value(&source, CloneMode::Structured).unwrap();
-        let Value::Array(list) = cloned.as_object().unwrap().get(b"list".as_slice()).unwrap()
+        let Value::Array(list) = &**cloned.as_object().unwrap().get(b"list".as_slice()).unwrap()
         else {
             panic!("expected native array")
         };
@@ -949,7 +954,7 @@ mod tests {
         let Value::Object(source_fields) = &source else {
             unreachable!()
         };
-        shared_object_ref_mut(source_fields).insert(b"self".to_vec(), source.clone());
+        shared_object_ref_mut(source_fields).insert(b"self".to_vec(), (source.clone()).into());
 
         let cloned = super::clone_value(&source, CloneMode::Structured).unwrap();
 
@@ -976,10 +981,10 @@ mod tests {
         assert!(strict_identity(left, right));
         assert!(!strict_identity(source_left, left));
         assert!(!strict_identity(&source, &cloned));
-        let Value::Object(left_fields) = left else {
+        let Value::Object(left_fields) = &**left else {
             unreachable!()
         };
-        shared_object_ref_mut(left_fields).insert(b"x".to_vec(), number_value(2.0));
+        shared_object_ref_mut(left_fields).insert(b"x".to_vec(), (number_value(2.0)).into());
         assert_eq!(
             source_left
                 .as_object()
@@ -1020,15 +1025,15 @@ mod tests {
             unreachable!()
         };
         shared_array_ref_mut(items).extend([
-            source.clone(),
-            napi_undefined_value(),
-            napi_undefined_value(),
+            source.clone().into(),
+            napi_undefined_value().into(),
+            napi_undefined_value().into(),
         ]);
         mark_array_holes(items, [1]);
 
         let cloned = super::clone_value(&source, CloneMode::Structured).unwrap();
         let Value::Array(cloned_list) =
-            cloned.as_object().unwrap().get(b"list".as_slice()).unwrap()
+            &**cloned.as_object().unwrap().get(b"list".as_slice()).unwrap()
         else {
             unreachable!()
         };

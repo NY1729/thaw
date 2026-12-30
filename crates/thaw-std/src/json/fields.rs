@@ -2,16 +2,16 @@
 //!
 //! Most objects have a handful of fields, so up to `SMALL_MAX` fields live in a plain vector searched
 //! linearly (no hash table to build, hash or free); a larger object moves to an `IndexMap` and stays there.
-use super::Value;
+use super::Slot;
 use indexmap::IndexMap;
 
-type Large = IndexMap<Vec<u8>, Value>;
+type Large = IndexMap<Vec<u8>, Slot>;
 
 const SMALL_MAX: usize = 8;
 
 #[derive(Clone)]
 pub(crate) enum Fields {
-    Small(Vec<(Vec<u8>, Value)>),
+    Small(Vec<(Vec<u8>, Slot)>),
     Large(Large),
 }
 
@@ -22,8 +22,8 @@ impl Default for Fields {
 }
 
 pub(crate) enum Iter<'a> {
-    Small(std::slice::Iter<'a, (Vec<u8>, Value)>),
-    Large(indexmap::map::Iter<'a, Vec<u8>, Value>),
+    Small(std::slice::Iter<'a, (Vec<u8>, Slot)>),
+    Large(indexmap::map::Iter<'a, Vec<u8>, Slot>),
 }
 
 impl DoubleEndedIterator for Iter<'_> {
@@ -36,7 +36,7 @@ impl DoubleEndedIterator for Iter<'_> {
 }
 
 impl<'a> Iterator for Iter<'a> {
-    type Item = (&'a Vec<u8>, &'a Value);
+    type Item = (&'a Vec<u8>, &'a Slot);
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(items) => items.next().map(|(key, value)| (key, value)),
@@ -52,12 +52,12 @@ impl<'a> Iterator for Iter<'a> {
 }
 
 pub(crate) enum IterMut<'a> {
-    Small(std::slice::IterMut<'a, (Vec<u8>, Value)>),
-    Large(indexmap::map::IterMut<'a, Vec<u8>, Value>),
+    Small(std::slice::IterMut<'a, (Vec<u8>, Slot)>),
+    Large(indexmap::map::IterMut<'a, Vec<u8>, Slot>),
 }
 
 impl<'a> Iterator for IterMut<'a> {
-    type Item = (&'a Vec<u8>, &'a mut Value);
+    type Item = (&'a Vec<u8>, &'a mut Slot);
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(items) => items.next().map(|(key, value)| (&*key, value)),
@@ -73,12 +73,12 @@ impl<'a> Iterator for IterMut<'a> {
 }
 
 pub(crate) enum IntoIter {
-    Small(std::vec::IntoIter<(Vec<u8>, Value)>),
-    Large(indexmap::map::IntoIter<Vec<u8>, Value>),
+    Small(std::vec::IntoIter<(Vec<u8>, Slot)>),
+    Large(indexmap::map::IntoIter<Vec<u8>, Slot>),
 }
 
 impl Iterator for IntoIter {
-    type Item = (Vec<u8>, Value);
+    type Item = (Vec<u8>, Slot);
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(items) => items.next(),
@@ -100,10 +100,10 @@ pub(crate) struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    pub(super) fn or_insert(self, value: Value) -> &'a mut Value {
+    pub(super) fn or_insert(self, value: Slot) -> &'a mut Slot {
         self.or_insert_with(|| value)
     }
-    pub(super) fn or_insert_with(self, make: impl FnOnce() -> Value) -> &'a mut Value {
+    pub(super) fn or_insert_with(self, make: impl FnOnce() -> Slot) -> &'a mut Slot {
         let Self { fields, key } = self;
         if matches!(fields, Fields::Small(items) if items.len() >= SMALL_MAX && !items.iter().any(|(held, _)| *held == key))
         {
@@ -168,7 +168,7 @@ impl Fields {
             Self::Large(map) => map.reserve(n),
         }
     }
-    pub(super) fn insert(&mut self, key: Vec<u8>, value: Value) -> Option<Value> {
+    pub(super) fn insert(&mut self, key: Vec<u8>, value: Slot) -> Option<Slot> {
         match self {
             Self::Small(items) => {
                 if let Some((_, held)) = items.iter_mut().find(|(held, _)| *held == key) {
@@ -184,7 +184,7 @@ impl Fields {
             Self::Large(map) => map.insert(key, value),
         }
     }
-    pub(super) fn get(&self, key: &[u8]) -> Option<&Value> {
+    pub(super) fn get(&self, key: &[u8]) -> Option<&Slot> {
         match self {
             Self::Small(items) => items
                 .iter()
@@ -196,7 +196,7 @@ impl Fields {
     pub(super) fn contains_key(&self, key: &[u8]) -> bool {
         self.get(key).is_some()
     }
-    pub(super) fn shift_remove(&mut self, key: &[u8]) -> Option<Value> {
+    pub(super) fn shift_remove(&mut self, key: &[u8]) -> Option<Slot> {
         match self {
             Self::Small(items) => {
                 let index = items.iter().position(|(held, _)| held == key)?;
@@ -214,13 +214,13 @@ impl Fields {
     pub(super) fn keys(&self) -> impl DoubleEndedIterator<Item = &Vec<u8>> {
         self.iter().map(|(key, _)| key)
     }
-    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &Value> {
+    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &Slot> {
         self.iter().map(|(_, value)| value)
     }
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
         self.iter_mut().map(|(_, value)| value)
     }
-    pub(super) fn into_values(self) -> impl Iterator<Item = Value> {
+    pub(super) fn into_values(self) -> impl Iterator<Item = Slot> {
         self.into_iter().map(|(_, value)| value)
     }
     pub(super) fn iter_mut(&mut self) -> IterMut<'_> {
@@ -233,20 +233,35 @@ impl Fields {
         Entry { fields: self, key }
     }
 }
-impl<const N: usize> From<[(Vec<u8>, Value); N]> for Fields {
-    fn from(items: [(Vec<u8>, Value); N]) -> Self {
+impl<const N: usize> From<[(Vec<u8>, Slot); N]> for Fields {
+    fn from(items: [(Vec<u8>, Slot); N]) -> Self {
         items.into_iter().collect()
     }
 }
-impl FromIterator<(Vec<u8>, Value)> for Fields {
-    fn from_iter<I: IntoIterator<Item = (Vec<u8>, Value)>>(iter: I) -> Self {
+impl<const N: usize> From<[(Vec<u8>, super::Value); N]> for Fields {
+    fn from(items: [(Vec<u8>, super::Value); N]) -> Self {
+        items
+            .into_iter()
+            .map(|(key, value)| (key, Slot::from(value)))
+            .collect()
+    }
+}
+impl FromIterator<(Vec<u8>, super::Value)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (Vec<u8>, super::Value)>>(iter: I) -> Self {
+        iter.into_iter()
+            .map(|(key, value)| (key, Slot::from(value)))
+            .collect()
+    }
+}
+impl FromIterator<(Vec<u8>, Slot)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (Vec<u8>, Slot)>>(iter: I) -> Self {
         let mut fields = Self::new();
         fields.extend(iter);
         fields
     }
 }
 impl IntoIterator for Fields {
-    type Item = (Vec<u8>, Value);
+    type Item = (Vec<u8>, Slot);
     type IntoIter = IntoIter;
     fn into_iter(self) -> IntoIter {
         match self {
@@ -256,21 +271,21 @@ impl IntoIterator for Fields {
     }
 }
 impl<'a> IntoIterator for &'a Fields {
-    type Item = (&'a Vec<u8>, &'a Value);
+    type Item = (&'a Vec<u8>, &'a Slot);
     type IntoIter = Iter<'a>;
     fn into_iter(self) -> Iter<'a> {
         self.iter()
     }
 }
 impl<'a> IntoIterator for &'a mut Fields {
-    type Item = (&'a Vec<u8>, &'a mut Value);
+    type Item = (&'a Vec<u8>, &'a mut Slot);
     type IntoIter = IterMut<'a>;
     fn into_iter(self) -> IterMut<'a> {
         self.iter_mut()
     }
 }
-impl Extend<(Vec<u8>, Value)> for Fields {
-    fn extend<I: IntoIterator<Item = (Vec<u8>, Value)>>(&mut self, iter: I) {
+impl Extend<(Vec<u8>, Slot)> for Fields {
+    fn extend<I: IntoIterator<Item = (Vec<u8>, Slot)>>(&mut self, iter: I) {
         for (key, value) in iter {
             self.insert(key, value);
         }
@@ -280,6 +295,7 @@ impl Extend<(Vec<u8>, Value)> for Fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Value;
     use indexmap::IndexMap;
 
     fn key(rng: &mut u64) -> Vec<u8> {
@@ -306,8 +322,8 @@ mod tests {
             _ => "?".into(),
         }
     }
-    fn show_opt(v: &Option<Value>) -> String {
-        v.as_ref().map_or("none".into(), show)
+    fn show_opt(v: Option<&Value>) -> String {
+        v.map_or("none".into(), show)
     }
 
     fn same(f: &Fields, m: &IndexMap<Vec<u8>, Value>) {
@@ -336,17 +352,17 @@ mod tests {
                 let k = key(&mut rng);
                 match rng >> 40 & 7 {
                     0..=2 => {
-                        let a = f.insert(k.clone(), num(step));
+                        let a = f.insert(k.clone(), num(step).into());
                         let b = m.insert(k, num(step));
-                        assert_eq!(show_opt(&a), show_opt(&b));
+                        assert_eq!(show_opt(a.as_deref()), show_opt(b.as_ref()));
                     }
                     3 => {
                         let a = f.shift_remove(&k);
                         let b = m.shift_remove(&k);
-                        assert_eq!(show_opt(&a), show_opt(&b));
+                        assert_eq!(show_opt(a.as_deref()), show_opt(b.as_ref()));
                     }
                     4 => {
-                        f.entry(k.clone()).or_insert_with(|| num(step));
+                        f.entry(k.clone()).or_insert_with(|| num(step).into());
                         m.entry(k).or_insert_with(|| num(step));
                     }
                     5 => {

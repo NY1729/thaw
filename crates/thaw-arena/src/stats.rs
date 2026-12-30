@@ -45,6 +45,7 @@ fn config() -> &'static Config {
 }
 
 /// True when `THAW_ARENA_STATS` is set; providers register only then.
+#[inline]
 pub fn stats_enabled() -> bool {
     config().stats
 }
