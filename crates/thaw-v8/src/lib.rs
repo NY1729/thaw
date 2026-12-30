@@ -25,9 +25,13 @@ mod sockets;
 fn q(s: &str) -> String {
     serde_json::Value::from(s).to_string()
 }
-mod zlib {
-    pub(crate) use crate::hexcodec::{hex_decode, hex_encode};
-}
+#[path = "../../thaw-js/src/fs_native.rs"]
+#[allow(dead_code)]
+mod fs_native;
+mod node;
+#[path = "../../thaw-js/src/zlib.rs"]
+#[allow(dead_code)]
+mod zlib;
 /// What `net.rs` asks of TLS when the build has none.
 mod tls {
     pub(crate) fn socket_option(_: u32, _: &str, _: bool, _: u32) -> Option<std::io::Result<()>> {
