@@ -752,3 +752,33 @@ fn values_read_from_a_released_field_stay_valid() {
         "2013000 2003 b 2003 2 2 [1,2]\n"
     );
 }
+
+/// A read that is only tested is released too; one whose value is taken by `&&`/`||` or `?:` is not.
+#[test]
+fn values_read_and_only_tested_are_released_safely() {
+    let source = r#"
+        function main(): void {
+            const items: any = JSON.parse('[{"name":"n","tags":["a"],"o":{"v":1}},{"name":"","o":null}]');
+            const kept: any[] = [];
+            let s = "";
+            for (let k = 0; k < 300; k++) for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                const n: any = it.name;
+                const t: any = it.tags;
+                const o: any = it.o;
+                const p: any = it.o;
+                const q: any = it.name;
+                if (n && t) kept.push(1);
+                if (!n || typeof t === "undefined" || o === null) kept.push(2);
+                const z: any = p || "none";
+                const w: any = q ? q : t;
+                if (k === 299) s += JSON.stringify(z) + JSON.stringify(w) + ";";
+            }
+            console.log(s, kept.length);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "values_read_and_only_tested_are_released_safely"),
+        "{\"v\":1}\"n\";\"none\"undefined; 600\n"
+    );
+}

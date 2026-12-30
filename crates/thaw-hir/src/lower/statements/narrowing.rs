@@ -3609,6 +3609,22 @@ impl<'a> ReadOnlyUses<'a> {
         !uses.escapes
     }
 
+    /// An operand only examined (a condition, `!`, a comparison, `typeof`): naming the value there keeps nothing.
+    fn examine(&mut self, expr: &swc_ecma_ast::Expr) {
+        use swc_ecma_ast::{BinaryOp, Expr, UnaryOp};
+        use swc_ecma_visit::VisitWith;
+        match expr {
+            Expr::Ident(_) if !self.strict => {}
+            Expr::Paren(paren) => self.examine(&paren.expr),
+            Expr::Unary(unary) if unary.op == UnaryOp::Bang => self.examine(&unary.arg),
+            Expr::Bin(bin) if matches!(bin.op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) => {
+                self.examine(&bin.left);
+                self.examine(&bin.right);
+            }
+            _ => expr.visit_with(self),
+        }
+    }
+
     fn strictly(&mut self, visit: impl FnOnce(&mut Self)) {
         let outer = std::mem::replace(&mut self.strict, true);
         visit(self);
@@ -3628,6 +3644,40 @@ impl swc_ecma_visit::Visit for ReadOnlyUses<'_> {
             member.obj.visit_with(self);
         }
         member.prop.visit_with(self);
+    }
+
+    fn visit_if_stmt(&mut self, stmt: &swc_ecma_ast::IfStmt) {
+        use swc_ecma_visit::VisitWith;
+        self.examine(&stmt.test);
+        stmt.cons.visit_with(self);
+        stmt.alt.visit_with(self);
+    }
+
+    fn visit_cond_expr(&mut self, cond: &swc_ecma_ast::CondExpr) {
+        use swc_ecma_visit::VisitWith;
+        self.examine(&cond.test);
+        cond.cons.visit_with(self);
+        cond.alt.visit_with(self);
+    }
+
+    fn visit_unary_expr(&mut self, unary: &swc_ecma_ast::UnaryExpr) {
+        use swc_ecma_ast::UnaryOp;
+        use swc_ecma_visit::VisitWith;
+        match unary.op {
+            UnaryOp::Bang | UnaryOp::TypeOf => self.examine(&unary.arg),
+            _ => unary.visit_children_with(self),
+        }
+    }
+
+    fn visit_bin_expr(&mut self, bin: &swc_ecma_ast::BinExpr) {
+        use swc_ecma_ast::BinaryOp::{EqEq, EqEqEq, NotEq, NotEqEq};
+        use swc_ecma_visit::VisitWith;
+        if matches!(bin.op, EqEq | EqEqEq | NotEq | NotEqEq) {
+            self.examine(&bin.left);
+            self.examine(&bin.right);
+        } else {
+            bin.visit_children_with(self);
+        }
     }
 
     fn visit_callee(&mut self, callee: &swc_ecma_ast::Callee) {
