@@ -449,5 +449,39 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
 /// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
 pub(crate) fn run_loop(scope: Scope) -> i32 {
     while loop_turn(scope) {}
-    EXIT.take().unwrap_or(0)
+    // an uncaught error ends the process here, as in Node: a live server would otherwise keep compiled code's
+    // terminal loop going
+    if let Some(status) = EXIT.take() {
+        let _ = std::io::stdout().flush();
+        std::process::exit(status);
+    }
+    // compiled code still has work: not the end yet
+    if pending() || crate::bridge::native_work_pending() {
+        return 0;
+    }
+    exit_event(scope)
+}
+
+/// Emits `process`'s `exit` (once) and returns the program's status.
+fn exit_event(scope: Scope) -> i32 {
+    v8::tc_scope!(let tc, scope);
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__thaw_exit_event").unwrap();
+    let Some(run) = global
+        .get(tc, key.into())
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+    else {
+        return 0;
+    };
+    match run.call(tc, global.into(), &[]) {
+        Some(status) => status.int32_value(tc).unwrap_or(0),
+        None => {
+            let why = tc
+                .stack_trace()
+                .or_else(|| tc.exception())
+                .map(|e| e.to_rust_string_lossy(tc));
+            uncaught(&why.unwrap_or_default());
+            EXIT.take().unwrap_or(1)
+        }
+    }
 }

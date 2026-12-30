@@ -78,8 +78,8 @@ fn function<'s>(
     v8::Local::try_from(found).unwrap_or_else(|_| panic!("thaw-v8: the bridge has no `{name}`"))
 }
 
-/// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs the call
-/// left run when the outermost call returns.
+/// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs and ticks
+/// the call queued wait for the event loop: compiled code still running (the main module above all) comes first.
 pub(crate) fn call<T>(
     name: &str,
     args: &[Arg],
@@ -104,10 +104,6 @@ pub(crate) fn call<T>(
             }
         };
         DEPTH.set(DEPTH.get() - 1);
-        // reclaiming a slot queues nothing
-        if DEPTH.get() == 0 && name != "reclaim" {
-            crate::host::drain(tc);
-        }
         out
     })
 }
@@ -136,23 +132,62 @@ pub(crate) fn triple(name: &str, args: &[Arg]) -> Result<[u64; 3], String> {
 /// The compiled program's table of runtime functions (`thaw_tjs_register_host_symbols`).
 pub(crate) fn register_host_symbols(table: *const c_void, count: usize) {
     HOST.set((table, count));
+    install_hooks();
+}
+
+/// Hands the compiled runtime this thread's hooks, when the program has one.
+pub(crate) fn install_hooks() {
     if let Some(set) = host_symbol(c"thaw_runtime_set_js_turn_hook") {
         // SAFETY: the runtime's function of that name.
         let set: extern "C" fn(extern "C" fn() -> u8) = unsafe { std::mem::transmute(set) };
         set(turn);
     }
+    if let Some(set) = host_symbol(c"thaw_runtime_set_js_job_hooks") {
+        // V8 queues no jobs through the runtime; this hands it the text of a thrown script value.
+        // SAFETY: the runtime's function of that name; it keeps no pointer when `hooks` is null.
+        let set: extern "C" fn(
+            extern "C" fn(u64),
+            *mut c_void,
+            extern "C" fn(u64) -> *const c_char,
+        ) = unsafe { std::mem::transmute(set) };
+        set(no_job, std::ptr::null_mut(), report_text);
+    }
 }
 
-/// A function of the compiled runtime, when the program linked it.
+extern "C" fn no_job(_queue: u64) {}
+
+/// The uncaught-exception report of a thrown script value; owned by this thread until the next call.
+extern "C" fn report_text(handle: u64) -> *const c_char {
+    thread_local! {
+        static REPORT: RefCell<std::ffi::CString> = RefCell::default();
+    }
+    let Ok(text) = text("reportText", &[Arg::Num(handle as f64)]) else {
+        return std::ptr::null();
+    };
+    REPORT.with(|slot| {
+        *slot.borrow_mut() = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+        slot.borrow().as_ptr()
+    })
+}
+
+/// A function of the compiled runtime, when the program linked it: the registered table first, then `dlsym`.
 fn host_symbol(name: &CStr) -> Option<*mut c_void> {
     let (table, count) = HOST.get();
     // SAFETY: compiled code passes `count` static entries with NUL-terminated names.
     let entries = (!table.is_null())
         .then(|| unsafe { std::slice::from_raw_parts(table.cast::<HostSymbol>(), count) });
-    entries?
+    let registered = entries
+        .unwrap_or(&[])
         .iter()
         .find(|e| !e.address.is_null() && unsafe { CStr::from_ptr(e.name) } == name)
-        .map(|e| e.address)
+        .map(|e| e.address);
+    #[cfg(unix)]
+    // SAFETY: plain symbol lookup in the running program.
+    let registered = registered.or_else(|| {
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null()).then_some(found)
+    });
+    registered
 }
 
 /// The runtime calls this when native code waits and has nothing of its own left to run.
@@ -217,6 +252,15 @@ extern "C" fn settled(index: *mut u8, _result: *const u8) {
     complete(index as usize);
 }
 
+/// Whether the compiled runtime still has asynchronous work of its own.
+pub(crate) fn native_work_pending() -> bool {
+    host_symbol(c"thaw_runtime_async_work_pending").is_some_and(|f| {
+        // SAFETY: the runtime's function of that name.
+        let pending: extern "C" fn() -> u8 = unsafe { std::mem::transmute(f) };
+        pending() != 0
+    })
+}
+
 pub(crate) fn pending_native() -> bool {
     PENDING.with(|p| p.borrow().iter().any(Option::is_some))
 }
@@ -273,9 +317,10 @@ pub(crate) unsafe fn callback(
     )
 }
 
-/// The text of an adapter's result, which this consumes: a result wire, a framed error, or `None` for undefined.
+/// The text of an adapter's result, which this consumes: a result wire, a framed error, a thrown value
+/// (`\u{4}`, see [`thrown_value`]), or `None` for undefined.
 fn take_result(result: *mut c_char) -> Option<String> {
-    let thrown = thaw_arena::take_owned_exception(result).is_some();
+    let packet = thaw_arena::take_owned_exception(result);
     let text = (!result.is_null()).then(|| {
         // SAFETY: the adapter returns an arena-owned string that this call consumes.
         unsafe {
@@ -285,14 +330,59 @@ fn take_result(result: *mut c_char) -> Option<String> {
             text
         }
     });
-    match text {
+    let Some(packet) = packet else {
+        return text.filter(|text| !text.is_empty());
+    };
+    let text = text.unwrap_or_default();
+    Some(match thrown_value(&packet, &text) {
+        Some(thrown) => thrown,
         // a thrown value that is not framed text still has to throw
-        Some(text) if thrown && !text.starts_with(['\u{1}', '\u{2}']) => {
-            Some(format!("\u{2}{text}"))
-        }
-        Some(text) if !text.is_empty() => Some(text),
-        _ => None,
+        None if !text.starts_with(['\u{1}', '\u{2}']) => format!("\u{2}{text}"),
+        None => text,
+    })
+}
+
+/// What compiled code really threw, from the exception packet, where the result text is only its rendering:
+/// thaw-js's `original_js_exception`, `thrown_primitive` and `thrown_native_error_text`. The kind letter follows
+/// `\u{4}`: `h` a script value by handle, `n`/`i`/`s` a number, BigInt or string, `t`/`f`/`u`/`z` true, false,
+/// undefined, null.
+fn thrown_value(packet: &thaw_arena::exception::ExceptionPacket, text: &str) -> Option<String> {
+    if packet.native != 0 || packet.aggregate != 0 {
+        return None;
     }
+    if packet.object != 0 {
+        if packet.tag != 7 {
+            return None;
+        }
+        // the handle is kept across the packet's release; the script releases it
+        if packet.bigint != 0 && crate::handles::retain(packet.bigint) {
+            return Some(format!("\u{4}h{}", packet.bigint));
+        }
+        let read = host_symbol(c"thaw_json_borrowed_tracked_error_text")?;
+        // SAFETY: thaw-std's function of that name, which reads only a tracked Json root.
+        let error = unsafe {
+            let read: unsafe extern "C" fn(*const c_void) -> *const c_char =
+                std::mem::transmute(read);
+            read(packet.object as *const c_void)
+        };
+        // SAFETY: null or an arena string.
+        return unsafe { borrowed(error) }.map(|error| error.into_owned());
+    }
+    let text = text.strip_prefix('\u{2}').unwrap_or(text);
+    Some(match packet.tag {
+        1 => format!("\u{4}n{}", f64::from_bits(packet.number)),
+        2 => format!("\u{4}i{}", packet.bigint as i64),
+        3 => format!("\u{4}{}", if packet.boolean != 0 { 't' } else { 'f' }),
+        4 if packet.native_text != 0
+            && packet.native_error_identity == 0
+            && !text.starts_with('\u{1}') =>
+        {
+            format!("\u{4}s{text}")
+        }
+        5 => "\u{4}u".into(),
+        6 => "\u{4}z".into(),
+        _ => return None,
+    })
 }
 
 /// Runs compiled callback `index` on an argument wire. A synchronous one gives its result text; an async one calls
@@ -448,6 +538,44 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
                     s.throw_exception(exception);
                 }
             }
+        }
+        // a compiled byte store as an ArrayBuffer over the same memory
+        // ponytail: the pin is never released, so the store lives as long as the process; release it from the
+        // backing store's deleter (on this thread) if long-running programs show the growth.
+        "__native_store" => |s, a, r| {
+            unsafe extern "C" fn keep(_: *mut c_void, _: usize, _: *mut c_void) {}
+            let address = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            let length = a.get(1).number_value(s).unwrap_or(0.0) as usize;
+            let buffer = if address == 0 || length == 0 {
+                v8::ArrayBuffer::new(s, 0)
+            } else {
+                // SAFETY: compiled code's store is valid for `length` bytes while pinned.
+                let store = unsafe {
+                    v8::ArrayBuffer::new_backing_store_from_ptr(
+                        address as *mut c_void,
+                        length,
+                        keep,
+                        std::ptr::null_mut(),
+                    )
+                };
+                v8::ArrayBuffer::with_backing_store(s, &store.make_shared())
+            };
+            r.set(buffer.into());
+        }
+        // releases a pin that was not needed (the store is already aliased)
+        "__unpin" => |s, a, r| {
+            let unpin = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            let pin = a.get(1).number_value(s).unwrap_or(0.0) as u64;
+            if unpin != 0 {
+                // SAFETY: the wire's `u` is the address of the program's `thaw_bytes_unpin`.
+                let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+                unpin(pin);
+            }
+        }
+        "__layout_contains" => |s, a, r| {
+            let actual = a.get(0).to_rust_string_lossy(s);
+            let expected = a.get(1).to_rust_string_lossy(s);
+            r.set_bool(crate::layout::layout_contains(&actual, &expected));
         }
         "__settle" => |s, a, r| {
             let index = a.get(0).number_value(s).unwrap_or(0.0) as usize;

@@ -307,28 +307,192 @@ pub unsafe extern "C" fn thaw_tjs_error_from_tagged_handle(value: *const c_char)
     handle(bridge::number("errorFromTagged", &[Arg::Text(&value)]))
 }
 
-/// ponytail: no native-object interning, so an instance crossing twice gets two script wrappers.
 #[no_mangle]
-pub extern "C" fn thaw_tjs_lookup_native_object(
-    _pointer: *const c_void,
-    _layout: *const c_char,
+pub unsafe extern "C" fn thaw_tjs_lookup_native_object(
+    pointer: *const c_void,
+    layout: *const c_char,
 ) -> HandleResult {
-    HandleResult {
-        value: 0,
-        error: ptr::null_mut(),
-    }
+    texts!(handle, layout);
+    handle(bridge::number(
+        "lookupNative",
+        &[Arg::Num(pointer as usize as f64), Arg::Text(&layout)],
+    ))
 }
 
 #[no_mangle]
-pub extern "C" fn thaw_tjs_intern_native_object(
-    _pointer: *const c_void,
-    _layout: *const c_char,
+pub unsafe extern "C" fn thaw_tjs_intern_native_object(
+    pointer: *const c_void,
+    layout: *const c_char,
     candidate: u64,
 ) -> HandleResult {
-    HandleResult {
-        value: candidate,
-        error: ptr::null_mut(),
+    texts!(handle, layout);
+    // ponytail: the object stays rooted for the process, so its address is never reused under a live wrapper;
+    // release it from a V8 weak finalizer if servers show the growth.
+    std::mem::forget(thaw_arena::ArenaRoot::new(pointer as usize));
+    handle(bridge::number(
+        "internNative",
+        &[
+            Arg::Num(pointer as usize as f64),
+            Arg::Text(&layout),
+            id(candidate),
+        ],
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_native_object_pointer(
+    value: u64,
+    expected_layout: *const c_char,
+) -> HandleResult {
+    texts!(handle, expected_layout);
+    // a stale handle is not an error: 0 says it is no wrapper
+    let found = bridge::number("nativePointer", &[id(value), Arg::Text(&expected_layout)]);
+    handle(Ok(found.unwrap_or(0.0)))
+}
+
+// ----- properties, keys, iteration -----
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_is_number(value: u64) -> f64 {
+    bridge::number("isNumber", &[id(value)]).unwrap_or(0.0)
+}
+
+/// NaN for a value that is not a number.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_number_value(value: u64) -> f64 {
+    bridge::number("numberValue", &[id(value)]).unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_to_string(value: u64) -> *const c_char {
+    let text = bridge::text("handleText", &[id(value)]);
+    thaw_arena::owned_string(text.unwrap_or_else(|_| "[invalid JsValue]".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_has_property_result(
+    value: u64,
+    name: *const c_char,
+) -> HandleResult {
+    texts!(handle, name);
+    handle(bridge::number(
+        "hasProperty",
+        &[id(value), Arg::Text(&name)],
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_set_property_json_graph_result(
+    value: u64,
+    name: *const c_char,
+    args: *const c_char,
+) -> ThawResult {
+    texts!(plain, name, args);
+    graph(bridge::text(
+        "setJson",
+        &[id(value), Arg::Text(&name), Arg::Text(&args)],
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_event_key_handle_result(
+    wire: *const c_char,
+    is_symbol: u8,
+) -> HandleResult {
+    texts!(handle, wire);
+    handle(bridge::number(
+        "eventKey",
+        &[Arg::Text(&wire), Arg::Bool(is_symbol != 0)],
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_typed_array_probe(value: u64) -> *const c_char {
+    match bridge::text("typedProbe", &[id(value)]) {
+        Ok(text) if !text.is_empty() => thaw_arena::owned_string(text),
+        _ => ptr::null(),
     }
+}
+
+/// -1 for a value that is not a typed array.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_length(value: u64) -> f64 {
+    bridge::number("typedLength", &[id(value)]).unwrap_or(-1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_is_number(value: u64, index: f64) -> f64 {
+    bridge::number("typedIsNumber", &[id(value), Arg::Num(index)]).unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_number(value: u64, index: f64) -> f64 {
+    bridge::number("typedGet", &[id(value), Arg::Num(index)]).unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_set_number(value: u64, index: f64, number: f64) -> f64 {
+    bridge::number("typedSet", &[id(value), Arg::Num(index), Arg::Num(number)]).unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_is_plain_data(value: u64) -> u8 {
+    u8::from(bridge::number("isPlainData", &[id(value)]) == Ok(1.0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_new_function(args: *const c_char) -> HandleResult {
+    texts!(handle, args);
+    handle(bridge::number("newFunction", &[Arg::Text(&args)]))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_delete_property_result(
+    value: u64,
+    name: *const c_char,
+) -> HandleResult {
+    texts!(handle, name);
+    handle(bridge::number(
+        "deleteProperty",
+        &[id(value), Arg::Text(&name)],
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_set_property_result(
+    value: u64,
+    name: *const c_char,
+    new_value: u64,
+) -> HandleResult {
+    texts!(handle, name);
+    handle(bridge::number(
+        "setHandleProperty",
+        &[id(value), Arg::Text(&name), id(new_value)],
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_to_iterator_exact_result(source: u64) -> ExactResult {
+    exact(bridge::triple("toIterator", &[id(source)]))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_to_async_iterator_exact_result(source: u64) -> ExactResult {
+    exact(bridge::triple("toAsyncIterator", &[id(source)]))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_iterator_step_exact_result(
+    iterator: u64,
+    mode: u8,
+    thrown_text: *const c_char,
+) -> ExactResult {
+    // SAFETY: null or NUL-terminated.
+    let thrown = unsafe { borrowed(thrown_text) }.unwrap_or_default();
+    exact(bridge::triple(
+        "iteratorStep",
+        &[id(iterator), Arg::Num(f64::from(mode)), Arg::Text(&thrown)],
+    ))
 }
 
 // ----- calls -----
@@ -523,6 +687,144 @@ pub unsafe extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
     ))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_call_handle_graph_result(
+    value: u64,
+    args: *const c_char,
+) -> ThawResult {
+    texts!(plain, args);
+    graph(bridge::text("handleGraph", &[id(value), Arg::Text(&args)]))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_call_handle_with_this_graph_wire_result(
+    value: u64,
+    args: *const c_char,
+) -> ThawResult {
+    texts!(plain, args);
+    graph(bridge::text("thisGraph", &[id(value), Arg::Text(&args)]))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_call_method_graph_result(
+    value: u64,
+    name: *const c_char,
+    args: *const c_char,
+) -> ThawResult {
+    texts!(plain, name, args);
+    graph(bridge::text(
+        "methodGraph",
+        &[id(value), Arg::Text(&name), Arg::Text(&args)],
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_call_handle_value_graph_result(value: u64, argument: u64) -> ThawResult {
+    graph(bridge::text("valueGraph", &[id(value), id(argument)]))
+}
+
+/// One argument of [`thaw_tjs_call_primitive_result`]: `tag` 0 is a number (`bits` holds the f64), 1 a
+/// boolean, 2 a compiled string (`bits` is its pointer), 3 the JSON wire text of one argument (owned by the call).
+#[repr(C)]
+pub struct PrimitiveArg {
+    tag: u64,
+    bits: u64,
+}
+
+/// # Safety
+/// A tag 2 or 3 `bits` is a live compiled string; a tag 3 string is destroyed here.
+unsafe fn primitive_json(arg: &PrimitiveArg, out: &mut String) {
+    match arg.tag {
+        0 => {
+            let n = f64::from_bits(arg.bits);
+            if n.is_finite() && !(n == 0.0 && n.is_sign_negative()) {
+                out.push_str(&n.to_string());
+            } else {
+                let text = match n {
+                    n if n.is_nan() => "NaN",
+                    0.0 => "-0",
+                    n if n > 0.0 => "Infinity",
+                    _ => "-Infinity",
+                };
+                out.push_str(&format!("{{\"__thaw_tjs_num__\":\"{text}\"}}"));
+            }
+        }
+        1 => out.push_str(if arg.bits != 0 { "true" } else { "false" }),
+        3 => {
+            let text = arg.bits as usize as *mut c_char;
+            // SAFETY: per the caller.
+            unsafe {
+                out.push_str(&String::from_utf8_lossy(
+                    thaw_arena::NativeStr::from_ptr(text).to_bytes(),
+                ));
+                thaw_arena::destroy_string(text);
+            }
+        }
+        _ => {
+            // SAFETY: per the caller.
+            let bytes = unsafe {
+                thaw_arena::NativeStr::from_ptr(arg.bits as usize as *const c_char).to_bytes()
+            };
+            // escaped by UTF-16 unit, so lone surrogates survive
+            out.push('"');
+            for unit in thaw_arena::wtf8_decode_utf16(bytes) {
+                match unit {
+                    0x20..=0x7e if unit != 0x22 && unit != 0x5c => out.push(unit as u8 as char),
+                    _ => out.push_str(&format!("\\u{unit:04x}")),
+                }
+            }
+            out.push('"');
+        }
+    }
+}
+
+/// [`thaw_tjs_call_typed_result`] for primitive arguments: a result of the wanted kind (`want` 0 number,
+/// 1 boolean, 2 ignored) is written to `out` and `value` is null.
+///
+/// # Safety
+/// `args` points to `count` [`PrimitiveArg`]s and `out` to a writable f64.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_call_primitive_result(
+    symbol: *const c_char,
+    args: *const PrimitiveArg,
+    count: usize,
+    want: u64,
+    out: *mut f64,
+) -> ThawResult {
+    texts!(plain, symbol);
+    // SAFETY: per the caller.
+    let args = unsafe { std::slice::from_raw_parts(args, count) };
+    let mut json = String::from("[");
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        // SAFETY: per the caller.
+        unsafe { primitive_json(arg, &mut json) };
+    }
+    json.push(']');
+    let result = bridge::call(
+        "callPrimitive",
+        &[Arg::Text(&symbol), Arg::Text(&json), Arg::Num(want as f64)],
+        |scope, value| match value.number_value(scope) {
+            Some(number) if value.is_number() => Err(number),
+            _ => Ok(value.to_rust_string_lossy(scope)),
+        },
+    );
+    match result {
+        Ok(Err(number)) => {
+            // SAFETY: per the caller.
+            unsafe { *out = number };
+            ThawResult {
+                value: ptr::null_mut(),
+                error: ptr::null_mut(),
+            }
+        }
+        Ok(Ok(text)) => plain(Ok(text)),
+        Err(error) => failed(error),
+    }
+}
+
 // ----- compiled callbacks and promises -----
 
 #[no_mangle]
@@ -542,6 +844,31 @@ pub unsafe extern "C" fn thaw_tjs_register_native_callback_graph(
 ) -> HandleResult {
     // SAFETY: the adapter and context come from compiled code together.
     handle(unsafe { bridge::callback(adapter, context, mask, params, finish, has_rest != 0) })
+}
+
+/// An object-literal method: the receiver already crosses as the leading `this` of every graph callback.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_register_native_method_callback_graph(
+    adapter: *const c_void,
+    context: *const c_void,
+    mask: u64,
+    params: u64,
+    void_result: u8,
+    finish: *const c_void,
+    has_rest: u8,
+) -> HandleResult {
+    // SAFETY: as for a plain callback.
+    unsafe {
+        thaw_tjs_register_native_callback_graph(
+            adapter,
+            context,
+            mask,
+            params,
+            void_result,
+            finish,
+            has_rest,
+        )
+    }
 }
 
 #[no_mangle]
@@ -584,9 +911,13 @@ pub extern "C" fn thaw_tjs_emit_rejection_handled_result() -> HandleResult {
     UNHANDLED
 }
 
-/// No `process.nextTick` queue of its own: ticks are microtasks here.
+/// A routed entry calls this before the compiled promise queue: ticks run before promise jobs, as in Node.
 #[no_mangle]
-pub extern "C" fn thaw_tjs_drain_next_ticks() {}
+pub extern "C" fn thaw_tjs_drain_next_ticks() {
+    crate::enter(|scope, _| {
+        crate::host::run_ticks(scope);
+    });
+}
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_terminal_work_pending() -> u8 {
@@ -648,40 +979,26 @@ unimplemented_symbols! {
     thaw_tjs_aot_self,
     thaw_tjs_aot_written,
     thaw_tjs_call,
-    thaw_tjs_call_handle_graph_result,
-    thaw_tjs_call_handle_value_graph_result,
     thaw_tjs_call_handle_with_this_graph_result,
-    thaw_tjs_call_handle_with_this_graph_wire_result,
-    thaw_tjs_call_method_graph_result,
-    thaw_tjs_call_primitive_result,
     thaw_tjs_call_reference,
     thaw_tjs_call_reference_graph,
     thaw_tjs_construct_derived,
     thaw_tjs_declare,
     thaw_tjs_define_callback_property_key_handle_result,
     thaw_tjs_define_data_property_key_handle_graph_result,
-    thaw_tjs_delete_property_result,
     thaw_tjs_dynamic_object_query,
     thaw_tjs_eval_json,
-    thaw_tjs_event_key_handle_result,
     thaw_tjs_free,
     thaw_tjs_get_property_json_key_with_exception_result,
     thaw_tjs_get_property_key_handle_with_exception_result,
     thaw_tjs_get_prototype_handle_result,
     thaw_tjs_graph_native_pair_matches_result,
-    thaw_tjs_handle_is_number,
-    thaw_tjs_handle_is_plain_data,
     thaw_tjs_handle_is_promise_result,
-    thaw_tjs_handle_number_value,
     thaw_tjs_handle_to_console_string,
-    thaw_tjs_handle_to_string,
-    thaw_tjs_handle_typed_array_probe,
-    thaw_tjs_has_property_result,
     thaw_tjs_host_object_integrity_result,
     thaw_tjs_host_property_names_result,
     thaw_tjs_instanceof_graph_result,
     thaw_tjs_instanceof_handles_result,
-    thaw_tjs_iterator_step_exact_result,
     thaw_tjs_last_error,
     thaw_tjs_load,
     thaw_tjs_napi_call_reference_graph,
@@ -694,33 +1011,22 @@ unimplemented_symbols! {
     thaw_tjs_napi_symbol_set_pin,
     thaw_tjs_napi_symbol_weak_live,
     thaw_tjs_native_extras_json,
-    thaw_tjs_native_object_pointer,
     thaw_tjs_native_symbol_handle_result,
-    thaw_tjs_new_function,
     thaw_tjs_origin_serial,
     thaw_tjs_property_predicate_key_handle_result,
     thaw_tjs_register_aot_class,
     thaw_tjs_register_callback,
     thaw_tjs_register_napi_bridge,
     thaw_tjs_register_napi_shutdown_bridge,
-    thaw_tjs_register_native_method_callback_graph,
     thaw_tjs_release_store,
     thaw_tjs_resolve_handle_handle_result,
     thaw_tjs_set_process_env,
     thaw_tjs_set_property_graph_with_exception_result,
-    thaw_tjs_set_property_json_graph_result,
     thaw_tjs_set_property_key_handle_graph_with_exception_result,
-    thaw_tjs_set_property_result,
     thaw_tjs_set_prototype_graph_result,
     thaw_tjs_set_receiver_data_graph_with_exception_result,
     thaw_tjs_strict_equal_handle_scalar_result,
     thaw_tjs_strict_equal_handles_result,
     thaw_tjs_string_from_utf16_units_result,
-    thaw_tjs_to_async_iterator_exact_result,
-    thaw_tjs_to_iterator_exact_result,
-    thaw_tjs_typed_element_is_number,
-    thaw_tjs_typed_element_number,
-    thaw_tjs_typed_element_set_number,
-    thaw_tjs_typed_length,
     thaw_tjs_unload,
 }

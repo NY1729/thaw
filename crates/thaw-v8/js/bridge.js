@@ -1,7 +1,7 @@
 // The `thaw_tjs_*` semantics of thaw-js's host.rs, in script: handles, the graph wire, calls, host queries and
 // compiled callbacks. Rust (bridge.rs) only marshals. Evaluates to the object bridge.rs calls into.
-// ponytail: one realm; no zero-copy byte stores ("x"/"xj": byte values are copied), no native-error identity
-// packets, no async compiled callbacks yet.
+// ponytail: one realm; no script byte stores aliased by compiled code ("xj": byte results are copied), no
+// native-error identity packets.
 (function () {
   const U1 = '\u0001', U2 = '\u0002', U3 = '\u0003';
 
@@ -66,16 +66,68 @@
     }
     return String(e);
   };
+  // `\u0001name\u0001message`, or thaw-arena's tagged `\u0001name\u0001\u001eE1:<units>:<units|->:message[original]`
+  // (error_wire.rs), then `\u0003code` and `\u0005<json own properties>`
   const fromFramed = (text) => {
     if (text[0] === U2) text = text.slice(1);
     if (text[0] !== U1) return new Error(text);
-    const [, name, rest = ''] = text.split(U1);
-    const [message, code] = rest.split(U3);
+    let name, message, suffix;
+    const tagged = /^\u0001([^\u0001]*)\u0001\u001eE1:(\d+):(-|\d+):/.exec(text);
+    if (tagged) {
+      const at = tagged[0].length, end = at + Number(tagged[2]);
+      name = tagged[1];
+      message = text.slice(at, end);
+      suffix = text.slice(end + (tagged[3] === '-' ? 0 : Number(tagged[3])));
+    } else {
+      const at = text.indexOf(U1, 1);
+      name = text.slice(1, at < 0 ? undefined : at);
+      const rest = at < 0 ? '' : text.slice(at + 1);
+      const end = rest.search(/[\u0002-\u0006]/);
+      message = end < 0 ? rest : rest.slice(0, end);
+      suffix = end < 0 ? '' : rest.slice(end);
+    }
     const Type = typeof globalThis[name] === 'function' && globalThis[name].prototype instanceof Error ? globalThis[name] : Error;
     const error = new Type(message);
     if (error.name !== name) Object.defineProperty(error, 'name', { value: name, writable: true, configurable: true });
-    if (code !== undefined) error.code = code.split(/[\u0002\u0005]/)[0];
+    const segment = (mark) => suffix.split(mark)[1]?.split(/[\u0002-\u0006]/)[0];
+    const code = segment(U3), bag = segment('\u0005');
+    if (code !== undefined) error.code = code;
+    if (bag) for (const [k, v] of Object.entries(JSON.parse(bag))) if (k[0] !== '\0') error[k] = v;
     return error;
+  };
+
+  // ----- compiled byte stores (`{"x":{p,sl,o,l,k,pin,u}}`), aliased -----
+  const stores = new Map(), views = new Map();
+  const viewTypes = [, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, globalThis.Float16Array];
+  const external = ({ p, sl, o, l, k, pin, u }) => {
+    let store = stores.get(p);
+    if (store && store.byteLength === sl) __unpin(u, pin);
+    else stores.set(p, (store = __native_store(p, sl)));
+    if (k === 1) return store;
+    if (k === 2) return new DataView(store, o, l);
+    const key = `${p}:${o}:${l}:${k}`;
+    let view = views.get(key)?.deref();
+    if (!view || view.buffer !== store) {
+      view = k === 0 ? Buffer.from(store, o, l) : new (k >= 16 ? viewTypes[k - 16] : Uint8Array)(store, o, l);
+      views.set(key, new WeakRef(view));
+    }
+    return view;
+  };
+
+  // what compiled code threw (bridge.rs `take_result`): a framed Error, or `\u0004` and the value itself
+  const fromThrown = (text) => {
+    if (text[0] !== '\u0004') return fromFramed(text);
+    const rest = text.slice(2);
+    switch (text[1]) {
+      case 'h': { const v = value(Number(rest)); release(Number(rest)); return v; }
+      case 'n': return rest === 'inf' ? Infinity : rest === '-inf' ? -Infinity : Number(rest);
+      case 'i': return BigInt(rest);
+      case 's': return rest;
+      case 't': return true;
+      case 'f': return false;
+      case 'z': return null;
+      default: return undefined;
+    }
   };
 
   // ----- graph wire -> values -----
@@ -112,6 +164,7 @@
         }
         return out;
       }
+      if (n.x) return (memo[i] = external(n.x));
       if ('hdl' in n) {
         const v = value(n.hdl);
         release(n.hdl);
@@ -306,6 +359,7 @@
     if (only === '__thaw_tjs_map__') return new Map(fromJson(v[only], dates));
     if (only === '__thaw_tjs_set__') return new Set(fromJson(v[only], dates));
     if (only === '$__thaw_napi_undefined$') return undefined;
+    if (only === '__thaw_tjs_bytes__' && v[only].x) return external(v[only].x);
     if ('__thaw_tjs_date__' in v) {
       const n = v.__thaw_tjs_id__;
       if (n !== undefined && dates.has(n)) return dates.get(n);
@@ -339,7 +393,7 @@
   };
 
   let thrown = 0;
-  const callTyped = (symbol, argsJson) => {
+  const callTyped = (symbol, argsJson, fastWant) => {
     let want = 0, date = false, pending = false, liveAny = false, bytes = false;
     for (;; symbol = symbol.slice(1)) {
       if (symbol[0] === U1) throw new Error(symbol.slice(1));
@@ -359,6 +413,10 @@
         if (result instanceof Promise) return JSON.stringify({ __thaw_tjs_pending__: store(result) });
       } else result = awaited(result);
       if (want) return String(store(result));
+      // a primitive call's number (0), boolean (1) or ignored (2) result needs no JSON
+      if (fastWant === 0 && typeof result === 'number') return result;
+      if (fastWant === 1 && typeof result === 'boolean') return Number(result);
+      if (fastWant === 2) return 0;
       const live = typeof result === 'object' && result !== null && !Array.isArray(result) && !(result instanceof Error) && !isPlain(result) && !(result instanceof Uint8Array) && !(result instanceof ArrayBuffer);
       const liveMembers = liveAny && typeof result === 'object' && result !== null && (result instanceof Uint8Array || Object.values(result).some((x) => typeof x === 'function'));
       if (((live || liveMembers || typeof result === 'function') && !(date && result instanceof Date)) || ids.has(result) || (bytes && result instanceof Uint8Array)) {
@@ -408,6 +466,33 @@
     return wantHandle ? String(store(result)) : JSON.stringify(toJson(result));
   };
 
+  // ----- typed arrays -----
+  const typedOf = (v) => (ArrayBuffer.isView(v) && !(v instanceof DataView) ? v : undefined);
+  // `{"n":name,"v":[text, ..]}` for compiled code's inspector, else ''
+  // ponytail: no extra own properties, no SharedArrayBuffer bytes
+  const typedProbe = (v) => {
+    const t = typedOf(v);
+    if (!t) return '';
+    const n = Buffer.isBuffer(t) ? 'Buffer' : t[Symbol.toStringTag];
+    return JSON.stringify({ n, v: Array.from(t, (x) => (typeof x === 'bigint' ? `${x}n` : Object.is(x, -0) ? '-0' : String(x))) });
+  };
+  // the number at an in-range index of a typed array, else undefined
+  const element = (handle, index) => {
+    const t = typedOf(value(handle));
+    return t && Number.isInteger(index) && index >= 0 && index < t.length && typeof t[index] === 'number' ? t : undefined;
+  };
+  // an array is data only if no element is a non-plain object
+  const plainData = (v, above = new Set()) => {
+    if (typeof v !== 'object' || v === null) return false;
+    const proto = Object.getPrototypeOf(v);
+    if (!Array.isArray(v)) return (proto === Object.prototype || proto === null) && !(Symbol.toStringTag in v);
+    if (above.has(v)) return true;
+    above.add(v);
+    const all = v.every((x) => typeof x !== 'object' && typeof x !== 'function' ? true : x === null || plainData(x, above));
+    above.delete(v);
+    return all;
+  };
+
   // ----- host queries -----
   const flag = (b) => (b ? '1' : '0');
   const numberText = (v) => (typeof v === 'bigint' ? String(v) : Object.is(v, -0) ? '-0' : String(Number(v)));
@@ -446,6 +531,7 @@
         return v instanceof RegExp ? 'regexp' : '';
       }
       case 25: return '0';
+      case 27: return typedProbe(v);
       case 26: return flag(isRef(v) && Object.getPrototypeOf(v) === null);
       case 28: return '{}';
       case 29: return flag(mustStayLive(v));
@@ -516,11 +602,11 @@
       nodes.push(null);
       nodes[0] = { a: items.map(merge) };
       const wire = JSON.stringify({ root: { r: 0 }, nodes, leases, napiLeases: [] });
-      const failed = (out) => out !== null && (out[0] === U1 || out[0] === U2);
+      const failed = (out) => out !== null && (out[0] === U1 || out[0] === U2 || out[0] === '\u0004');
       if (__is_async(make)) {
         return new Promise((resolve, reject) => {
           __invoke(make, wire, (rejected, out) => {
-            if (failed(out || null)) reject(fromFramed(out));
+            if (failed(out || null)) reject(fromThrown(out));
             else if (rejected) reject(new Error('native Promise rejected'));
             else resolve(out ? decode(out) : undefined);
           });
@@ -528,13 +614,50 @@
       }
       const out = __invoke(make, wire);
       if (out === null) return undefined;
-      if (failed(out)) throw fromFramed(out);
+      if (failed(out)) throw fromThrown(out);
       return decode(out);
     };
     Object.defineProperty(f, 'length', { value: hasRest ? params - 1 : params, configurable: true });
     identities.set(key, f);
     return store(f);
   };
+
+  // ----- native wrapper identity: one live script wrapper per native object and layout -----
+  const wrappers = new Map(), owners = new WeakMap();
+  const liveWrapper = (pointer, layout) => wrappers.get(pointer)?.get(layout)?.deref();
+
+  // ----- iteration -----
+  const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
+  // [result handle, exception handle, the exception is an object]
+  const exact = (work) => {
+    try { return [store(work()), 0, 0]; } catch (e) { return [0, store(e), isObject(e) ? 1 : 0]; }
+  };
+  const iteratorHelpers = globalThis.__thaw_iterator_helpers;
+  delete globalThis.__thaw_iterator_helpers;
+  const iteratorStep = (handle, mode, thrownText) => {
+    if (mode > 23 || (mode >= 6 && mode < 12)) throw new Error('Invalid iterator step mode');
+    const begin = mode >= 12 && mode < 18, finish = mode >= 18;
+    if (begin || finish) mode -= begin ? 12 : 18;
+    const capture = mode >= 3;
+    if (capture) mode -= 3;
+    const iterator = value(handle);
+    return exact(() => {
+      let step = iterator;
+      if (!finish) {
+        const next = iterator[['next', 'return', 'throw'][mode]];
+        if (mode === 1 && (next === undefined || next === null)) return capture ? { done: true, value: undefined } : { done: true };
+        if (typeof next !== 'function') throw new TypeError('Iterator method is not callable');
+        step = Reflect.apply(next, iterator, mode === 2 ? [thrownText] : []);
+        if (begin) return step;
+      }
+      if (!isObject(step)) throw new TypeError('Iterator result is not an object');
+      if (mode === 1 && !capture) return { done: true };
+      const out = { done: !!step.done };
+      if (!out.done || capture) out.value = step.value;
+      return out;
+    });
+  };
+  const propertyKey = globalThis.__thaw_property_key;
 
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
@@ -561,6 +684,86 @@
       else p.then(() => process.nextTick(done), (reason) => process.nextTick(() => __settle(index, false, describe(reason))));
       return true;
     },
+    // ponytail: without thaw-js's own-property listing and 'error' event note
+    reportText: (handle) => {
+      const v = value(handle);
+      if (typeof v?.name !== 'string' || typeof v.message !== 'string') return String(v);
+      return v.message ? `${v.name}: ${v.message}` : v.name;
+    },
+    isNumber: (handle) => (typeof value(handle) === 'number' ? 1 : 0),
+    numberValue: (handle) => { const v = value(handle); return typeof v === 'number' ? v : NaN; },
+    typedProbe: (handle) => typedProbe(value(handle)),
+    typedLength: (handle) => typedOf(value(handle))?.length ?? -1,
+    typedIsNumber: (handle, index) => (element(handle, index) ? 1 : 0),
+    typedGet: (handle, index) => element(handle, index)?.[index] ?? NaN,
+    typedSet: (handle, index, x) => { const t = element(handle, index); if (t) t[index] = x; return t ? 1 : 0; },
+    isPlainData: (handle) => (plainData(value(handle)) ? 1 : 0),
+    newFunction: (args) => store(Reflect.construct(Function, JSON.parse(args).map((a) => fromJson(a, new Map())))),
+    deleteProperty: (handle, name) => (Reflect.deleteProperty(value(handle), propertyKey(name)) ? 1 : 0),
+    setHandleProperty: (handle, name, v) => { 'use strict'; value(handle)[propertyKey(name)] = value(v); return 1; },
+    handleText: (handle) => String(value(handle)),
+    hasProperty: (handle, name) => (Reflect.has(value(handle), propertyKey(name)) ? 1 : 0),
+    // a Promise the jobs fulfil is unwrapped; one still pending is kept, and the caller suspends on it
+    handleGraph: (handle, args) => encode(data(invoke(value(handle), undefined, decode(args)))),
+    methodGraph: (handle, name, args) => {
+      const self = value(handle), key = propertyKey(name), f = self?.[key];
+      if (typeof f !== 'function') throw new TypeError(`${String(key)} is not a function`);
+      return encode(data(Reflect.apply(f, self, decode(args))), { receiver: self });
+    },
+    thisGraph: (handle, args) => {
+      const [self, ...rest] = decode(args);
+      return encode(data(invoke(value(handle), self, rest)));
+    },
+    valueGraph: (handle, argument) => encode(data(invoke(value(handle), undefined, [value(argument)]))),
+    setJson: (handle, name, args) => {
+      'use strict';
+      const assigned = decode(args)[0];
+      value(handle)[propertyKey(name)] = assigned;
+      return encode(assigned);
+    },
+    eventKey: (json, isSymbol) => {
+      const items = JSON.parse(json);
+      if (!Array.isArray(items) || items.length !== 1) throw new Error('native scalar wire array must contain one string');
+      const [item] = items;
+      if (!isSymbol) {
+        if (item !== null && typeof item !== 'string') throw new Error('native scalar wire element must be a string or null');
+        return store(item);
+      }
+      const symbol = propertyKey(item);
+      if (typeof symbol !== 'symbol') throw new Error('native Symbol token did not decode to a Symbol');
+      return store(symbol);
+    },
+    lookupNative: (pointer, layout) => {
+      let found = liveWrapper(pointer, layout);
+      if (!found) {
+        for (const [actual, ref] of wrappers.get(pointer) ?? []) {
+          if (__layout_contains(actual, layout) && (found = ref.deref())) break;
+        }
+      }
+      return found ? store(found) : 0;
+    },
+    internNative: (pointer, layout, candidate) => {
+      const wrapper = value(candidate);
+      let canonical = liveWrapper(pointer, layout);
+      if (!canonical) {
+        canonical = wrapper;
+        if (!wrappers.has(pointer)) wrappers.set(pointer, new Map());
+        wrappers.get(pointer).set(layout, new WeakRef(wrapper));
+        if (!owners.has(wrapper)) owners.set(wrapper, []);
+        owners.get(wrapper).push([pointer, layout]);
+      }
+      const id = store(canonical);
+      release(candidate);
+      return id;
+    },
+    nativePointer: (handle, expected) => {
+      const found = owners.get(value(handle))?.find(([, layout]) => __layout_contains(layout, expected));
+      return found ? found[0] : 0;
+    },
+    toIterator: (handle) => { const source = value(handle); return exact(() => iteratorHelpers.sync(source)); },
+    toAsyncIterator: (handle) => { const source = value(handle); return exact(() => iteratorHelpers.async(source)); },
+    iteratorStep,
+    callPrimitive: (symbol, args, want) => callTyped(symbol, args, want),
     deferMark: () => deferred.length,
     deferPush: (id) => { deferred.push(id); },
     deferDrain: (mark) => { while (deferred.length > mark) release(deferred.pop()); },

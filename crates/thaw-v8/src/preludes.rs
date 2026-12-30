@@ -21,6 +21,11 @@ macro_rules! thaw_js {
 pub(crate) fn run(scope: &mut v8::PinScope) {
     let wrapped = |source: &str| format!("(function () {{\n{source}\n}})();");
     let bridge = format!("globalThis.{BRIDGE} = {}", include_str!("../js/bridge.js"));
+    // thaw-js's iterator acquisition, which the bridge takes over
+    let iterators = format!(
+        "globalThis.__thaw_iterator_helpers = {}",
+        embedded(thaw_js!("host.rs"), "const ITERATOR_HELPERS")
+    );
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
         (
@@ -46,6 +51,12 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             "dynamic.js",
             embedded(thaw_js!("sysio.rs"), "const DYNAMIC_HELPERS").to_string(),
         ),
+        // the helpers thaw-js installs in the realm that serves compiled code
+        (
+            "dynamic_prelude.js",
+            thaw_js!("dynamic_prelude.js").to_string(),
+        ),
+        ("iterators.js", iterators),
         ("bridge.js", bridge),
     ];
     for (name, source) in sources {

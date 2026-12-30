@@ -4,5 +4,16 @@
 "object,object"
 "linux,true"
 TypeError: boom
+"n,items"
+[object Object] true false
+5
+1
+2
+{"name":"made"}
+object native
+number 7
+main
 "listening"
+tick
 received 4194304 bytes, then eof
+exit 0

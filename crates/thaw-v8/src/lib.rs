@@ -6,6 +6,8 @@ mod bridge;
 mod codecache;
 mod handles;
 mod host;
+#[path = "../../thaw-js/src/layout.rs"]
+mod layout;
 mod preludes;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/hexcodec.rs"]
@@ -97,6 +99,7 @@ impl Runtime {
             let api = v8::Local::<v8::Object>::try_from(api).expect("bridge.js is an object");
             (v8::Global::new(scope, context), v8::Global::new(scope, api))
         };
+        bridge::install_hooks();
         Self {
             isolate: Box::into_raw(Box::new(isolate)),
             context,
