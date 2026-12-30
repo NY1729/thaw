@@ -5193,17 +5193,29 @@ impl<'a> FnLowerer<'a> {
             && call.args.iter().all(|arg| arg.spread.is_none())
         {
             if let Some([HirType::Function(params, _)]) = self.signatures.get(&callee_name).map(|s| s.params.as_slice()) {
-                if let [HirType::Object(request), HirType::Object(_)] = params.as_slice() {
+                if let [HirType::Object(request), HirType::Object(response)] = params.as_slice() {
                     if request.iter().any(|(name, _)| name == "__thaw_bodyHex") {
-                        // A wrapped listener (`createServer(wrap(handler))`) is already a dynamic value that
-                        // only ever saw copies of the records, so it gets the JS server's real objects.
                         let needs_js = crate::lower::js_http_server()
-                            || call.args.last().is_some_and(|last| matches!(last.expr.as_ref(), Expr::Call(_)));
+                            || call.args.last().is_some_and(|last| {
+                                wrapped_listener_leaves_records(&last.expr, [request, response])
+                            });
                         if needs_js
                             && !crate::lower::UPGRADE_LISTENER_REWRITTEN.with(std::cell::Cell::get)
                             && self.signatures.contains_key(JS_CREATE_SERVER)
                         {
-                            return self.lower_call(&js_create_server_call(call));
+                            let mut routed = call.clone();
+                            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                JS_CREATE_SERVER.into(),
+                                call.span,
+                            ))));
+                            while routed.args.len() < 2 {
+                                let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
+                                routed.args.push(swc_ecma_ast::ExprOrSpread {
+                                    spread: None,
+                                    expr: Box::new(Expr::Ident(undefined)),
+                                });
+                            }
+                            return self.lower_call(&routed);
                         }
                         crate::lower::NATIVE_HTTP_SERVER_USED.with(|used| used.set(true));
                     }
@@ -5218,12 +5230,6 @@ impl<'a> FnLowerer<'a> {
                 matches!(signature.params.as_slice(), [HirType::Function(..) | HirType::CallableFunction(..)])
             })
         {
-            // A listenerless server is driven through `server.on(..)`, which needs the JS server's emitter.
-            if !crate::lower::UPGRADE_LISTENER_REWRITTEN.with(std::cell::Cell::get)
-                && self.signatures.contains_key(JS_CREATE_SERVER)
-            {
-                return self.lower_call(&js_create_server_call(call));
-            }
             let mut routed = call.clone();
             routed.args.push(swc_ecma_ast::ExprOrSpread {
                 spread: None,
@@ -8303,18 +8309,43 @@ impl<'a> FnLowerer<'a> {
     }
 }
 
-/// `createServer(..)` retargeted at the JS server, which takes `(options, listener)`.
-fn js_create_server_call(call: &CallExpr) -> CallExpr {
-    let mut routed = call.clone();
-    routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-        JS_CREATE_SERVER.into(),
-        call.span,
-    ))));
-    while routed.args.len() < 2 {
-        let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
-        routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(undefined)) });
+/// Whether `wrapper(listener, ..)`'s listener literal reads a member its request/response record does not
+/// declare.
+// ponytail: by parameter name, ignoring shadowing; a false hit only picks the (complete) JS server.
+fn wrapped_listener_leaves_records(wrapper: &Expr, records: [&Vec<(String, HirType)>; 2]) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Uses<'a> {
+        params: Vec<(String, &'a Vec<(String, HirType)>)>,
+        found: bool,
     }
-    routed
+    impl Visit for Uses<'_> {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            member.visit_children_with(self);
+            let (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop)
+            else {
+                return;
+            };
+            self.found |= self.params.iter().any(|(name, fields)| {
+                object.sym.as_ref() == name && !fields.iter().any(|(field, _)| field == property.sym.as_ref())
+            });
+        }
+    }
+    let Expr::Call(wrapper) = wrapper else { return false };
+    wrapper.args.iter().any(|argument| {
+        let patterns: Vec<&swc_ecma_ast::Pat> = match argument.expr.as_ref() {
+            Expr::Arrow(arrow) => arrow.params.iter().collect(),
+            Expr::Fn(function) => function.function.params.iter().map(|param| &param.pat).collect(),
+            _ => return false,
+        };
+        let params = patterns
+            .iter()
+            .zip(records)
+            .filter_map(|(pattern, fields)| Some((pattern.as_ident()?.id.sym.to_string(), fields)))
+            .collect();
+        let mut uses = Uses { params, found: false };
+        argument.expr.visit_with(&mut uses);
+        uses.found
+    })
 }
 
 /// The JS implementation of `node:http` `createServer` (`node:http::__thaw_jsCreateServer`, hex).
