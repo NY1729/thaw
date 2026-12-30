@@ -43,7 +43,7 @@ enum Target {
 
 /// The Json container a link mirrors (weak: the link must not keep it alive).
 enum JsonRef {
-    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
+    Array(std::rc::Weak<SharedValue<Vec<Slot>>>),
     Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
@@ -371,8 +371,8 @@ unsafe fn write_native(target: &Target, raw: &[u64]) -> bool {
     true
 }
 
-fn vec_at(address: usize) -> *mut Vec<Value> {
-    unsafe { (*(address as *const SharedValue<Vec<Value>>)).get() }
+fn vec_at(address: usize) -> *mut Vec<Slot> {
+    unsafe { (*(address as *const SharedValue<Vec<Slot>>)).get() }
 }
 
 fn map_at(address: usize) -> *mut Fields {
@@ -746,19 +746,19 @@ pub extern "C" fn thaw_json_linked_array(pointer: *const u8) -> *mut Value {
 
 /// Guard returned by `shared_array_ref_mut`: mirrors the mutation when it ends.
 pub(super) struct ArrayMut<'a> {
-    pub(super) vec: &'a mut Vec<Value>,
+    pub(super) vec: &'a mut Vec<Slot>,
     pub(super) address: usize,
 }
 
 impl std::ops::Deref for ArrayMut<'_> {
-    type Target = Vec<Value>;
-    fn deref(&self) -> &Vec<Value> {
+    type Target = Vec<Slot>;
+    fn deref(&self) -> &Vec<Slot> {
         self.vec
     }
 }
 
 impl std::ops::DerefMut for ArrayMut<'_> {
-    fn deref_mut(&mut self) -> &mut Vec<Value> {
+    fn deref_mut(&mut self) -> &mut Vec<Slot> {
         self.vec
     }
 }

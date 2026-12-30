@@ -44,7 +44,7 @@ enum CloneJob {
 enum PendingFill {
     Array {
         target: SharedArray,
-        values: Vec<Value>,
+        values: Vec<Slot>,
         holes: HashSet<usize>,
     },
     Object {
@@ -230,7 +230,7 @@ impl GraphCloner {
                     set_host_error("Invalid host array length".into());
                     return Err(());
                 };
-                // ponytail: arrays are dense Vec<Value>, so a host array with a huge
+                // ponytail: arrays are dense Vec<Slot>, so a host array with a huge
                 // sparse length cannot be represented; fail fast instead of allocating it.
                 if length > MAX_CLONED_HOST_ARRAY_LENGTH {
                     let message = format!(

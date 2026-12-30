@@ -66,7 +66,7 @@ mod structured_clone;
 /// use (see that function's doc comment) -- needs a plain `*mut` it can
 /// return across the FFI boundary; a `RefCell` guard's lifetime can't
 /// cross that boundary at all.
-type SharedArray = Rc<SharedValue<Vec<Value>>>;
+type SharedArray = Rc<SharedValue<Vec<Slot>>>;
 /// See `SharedArray`'s own doc comment -- identical reasoning, for
 /// objects. `IndexMap` preserves insertion order for the consumers of
 /// `ordered_object_fields`; WTF-8 keys retain UTF-16 property identity.
@@ -170,7 +170,7 @@ thread_local! {
 }
 
 enum GraphOriginRef {
-    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
+    Array(std::rc::Weak<SharedValue<Vec<Slot>>>),
     Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
@@ -1068,7 +1068,7 @@ fn host_property_predicate(lease: &HostLease, key: &[u8], operation: u8) -> bool
     result.value != 0
 }
 
-fn host_enumerate_values(lease: &HostLease, operation: u8) -> Vec<Value> {
+fn host_enumerate_values(lease: &HostLease, operation: u8) -> Vec<Slot> {
     let Some(ops) = HOST_OPERATIONS.with(|slot| slot.get()) else {
         set_host_error("Host operations unavailable".into());
         return Vec::new();
@@ -1314,6 +1314,32 @@ pub(crate) enum Value {
     /// A native byte view (Buffer, Uint8Array, ArrayBuffer, DataView) shared with the
     /// compiled code: reads and writes alias the original store.
     Bytes(Rc<BytesRef>),
+}
+
+/// A container element: an immutable, shared cell.
+#[derive(Clone)]
+pub(crate) struct Slot(Rc<Value>);
+impl std::ops::Deref for Slot {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+/// Writing to an element copies a cell that is also held elsewhere, so an element stays an independent value.
+impl std::ops::DerefMut for Slot {
+    fn deref_mut(&mut self) -> &mut Value {
+        Rc::make_mut(&mut self.0)
+    }
+}
+impl FromIterator<Value> for Vec<Slot> {
+    fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
+        values.into_iter().map(Slot::from).collect()
+    }
+}
+impl From<Value> for Slot {
+    fn from(value: Value) -> Self {
+        Self(Rc::new(value))
+    }
 }
 
 /// Pins the native view record while any Json value refers to it.
@@ -1911,7 +1937,7 @@ fn bytes_to_json_text(bytes: &BytesRef, out: &mut Vec<u8>) {
 }
 
 impl Value {
-    fn shared_array(items: Vec<Value>) -> Value {
+    fn shared_array(items: Vec<Slot>) -> Value {
         Value::Array(Rc::new(SharedValue {
             data: UnsafeCell::new(items),
             napi_lease: RefCell::new(None),
@@ -1929,7 +1955,7 @@ impl Value {
         }))
     }
 
-    fn as_array(&self) -> Option<&Vec<Value>> {
+    fn as_array(&self) -> Option<&Vec<Slot>> {
         match self {
             Value::Array(items) => Some(shared_array_ref(items)),
             _ => None,
@@ -2380,7 +2406,7 @@ pub unsafe extern "C" fn thaw_json_state_key(value: *const Value) -> *const u8 {
 /// `Value::as_array`/`as_object`, which need the whole `&Value`, don't
 /// apply). See `SharedArray`'s own doc comment for why this is a raw
 /// `UnsafeCell` read (not a `RefCell` borrow) in the first place.
-fn shared_array_ref(items: &SharedArray) -> &Vec<Value> {
+fn shared_array_ref(items: &SharedArray) -> &Vec<Slot> {
     native_links::pull(Rc::as_ptr(items) as usize);
     unsafe { &*items.get() }
 }
@@ -4637,7 +4663,7 @@ impl DestroyNode {
     }
 
     /// The container children (the only values the graph analysis follows); scalar children are not cloned.
-    fn values(&self) -> Vec<Value> {
+    fn values(&self) -> Vec<Slot> {
         let is_container = |value: &&Value| matches!(value, Value::Array(_) | Value::Object(_));
         match self {
             Self::Array(items) => shared_array_ref(items)
@@ -4653,7 +4679,7 @@ impl DestroyNode {
         }
     }
 
-    fn take_values(&self) -> Vec<Value> {
+    fn take_values(&self) -> Vec<Slot> {
         match self {
             Self::Array(items) => std::mem::take(&mut *shared_array_ref_mut(items)),
             Self::Object(fields) => std::mem::take(&mut *shared_object_ref_mut(fields))
@@ -4827,7 +4853,7 @@ fn release_isolated_json_cycles(root: &Value) {
 /// acyclic proof may be remembered. `extra_hosts` / `extra_leases` were collected by the caller and are released last,
 /// after every graph owner is gone.
 fn sever_isolated_json_graph(
-    initial: Vec<Value>,
+    initial: Vec<Slot>,
     root_identity: Option<usize>,
     verdict_root: Option<&Value>,
     extra_hosts: Vec<Rc<HostLease>>,
@@ -4954,7 +4980,7 @@ fn free_unique_json_tree(root: Value) {
     let mut stack = vec![root];
     let mut hosts: Vec<Rc<HostLease>> = Vec::new();
     let mut leases: Vec<Rc<NapiLease>> = Vec::new();
-    let mut shared: Vec<Value> = Vec::new();
+    let mut shared: Vec<Slot> = Vec::new();
     loop {
         while let Some(node) = stack.pop() {
             // `node` is the only owner of its container (checked when it was pushed, and the container is not
@@ -4981,7 +5007,7 @@ fn free_unique_json_tree(root: Value) {
         // one reference per set-aside container; a container whose other owners were all freed above is unique now
         let mut seen = HashSet::new();
         shared.retain(|value| object_identity_key(value).is_some_and(|key| seen.insert(key)));
-        let (unique, still_shared): (Vec<Value>, Vec<Value>) = std::mem::take(&mut shared)
+        let (unique, still_shared): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut shared)
             .into_iter()
             .partition(|value| match value {
                 Value::Array(items) => Rc::strong_count(items) == 1,
@@ -5006,8 +5032,8 @@ fn free_unique_json_tree(root: Value) {
 /// another owner is set aside, a host lease is held for the end, anything else is dropped here.
 fn sort_destroy_child(
     child: Value,
-    stack: &mut Vec<Value>,
-    shared: &mut Vec<Value>,
+    stack: &mut Vec<Slot>,
+    shared: &mut Vec<Slot>,
     hosts: &mut Vec<Rc<HostLease>>,
 ) {
     match child {
@@ -5387,7 +5413,7 @@ fn write_graph_token(
     value: &Value,
     out: &mut Vec<u8>,
     ids: &mut HashMap<usize, usize>,
-    nodes: &mut Vec<Value>,
+    nodes: &mut Vec<Slot>,
 ) {
     // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store). A message to
     // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
@@ -9995,7 +10021,7 @@ pub unsafe extern "C" fn thaw_json_array_join(
     let separator = to_str(separator);
     // A host-owned array (a live view of a native array, or a JS array) is read
     // element by element through the host.
-    let host_items: Vec<Value>;
+    let host_items: Vec<Slot>;
     let items: &[Value] = match unsafe { value.as_ref() } {
         Some(Value::Array(items)) => shared_array_ref(items),
         Some(Value::Host(lease)) if host_query(lease, 4).as_deref() == Some("1") => {
@@ -11572,7 +11598,7 @@ fn native_array_slot_present(presence: *const u8, index: usize) -> bool {
     index >= mask_len || unsafe { presence.add(8 + index).read() } != 0
 }
 
-fn flatten_json_value(value: Value, depth: usize, out: &mut Vec<Value>) {
+fn flatten_json_value(value: Value, depth: usize, out: &mut Vec<Slot>) {
     match value {
         Value::Array(items) if depth > 0 => {
             let elements = shared_array_ref(&items);
@@ -12123,7 +12149,7 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
                 .collect(),
         );
     }
-    let keys: Vec<Value> = match unsafe { value.as_ref() } {
+    let keys: Vec<Slot> = match unsafe { value.as_ref() } {
         Some(Value::Array(items)) => (0..shared_array_ref(items).len())
             .filter(|index| array_has_index(items, *index))
             .map(|index| Value::String(index.to_string()))
@@ -12158,7 +12184,7 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
 pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
         // A live object: its own keys (mode 1) list Symbols as their wire text.
-        let mut symbols: Vec<Value> = Vec::new();
+        let mut symbols: Vec<Slot> = Vec::new();
         let mut texts: Vec<Vec<u8>> = Vec::new();
         for key in host_enumerate_values(lease, 1) {
             let (text, key) = match key {
@@ -12231,7 +12257,7 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
     )
 }
 
-fn object_values(value: *const Value) -> Vec<Value> {
+fn object_values(value: *const Value) -> Vec<Slot> {
     match unsafe { value.as_ref() } {
         Some(Value::Host(lease)) => host_enumerate_values(lease, 3),
         Some(Value::Object(fields)) => ordered_object_fields_shared(fields)
@@ -13750,7 +13776,7 @@ pub extern "C" fn thaw_json_map_or_set_clear(value: *const Value) -> *mut Value 
 /// only needs *something* iterable, and an eager array is one.
 /// The keys and values of a host `Map`/`Set` (a JS collection, or a native collection viewed
 /// from `any`): `(keys, Some(values))` for a Map, `(values, None)` for a Set.
-fn host_map_or_set_items(value: &Value) -> Option<(Vec<Value>, Option<Vec<Value>>)> {
+fn host_map_or_set_items(value: &Value) -> Option<(Vec<Slot>, Option<Vec<Slot>>)> {
     let Value::Host(lease) = value else {
         return None;
     };
@@ -13764,7 +13790,7 @@ fn host_map_or_set_items(value: &Value) -> Option<(Vec<Value>, Option<Vec<Value>
     }
 }
 
-fn map_or_set_keys(value: &Value) -> Vec<Value> {
+fn map_or_set_keys(value: &Value) -> Vec<Slot> {
     if let Some((keys, _)) = host_map_or_set_items(value) {
         return keys;
     }
@@ -13787,7 +13813,7 @@ fn map_or_set_keys(value: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn map_or_set_values(value: &Value) -> Vec<Value> {
+fn map_or_set_values(value: &Value) -> Vec<Slot> {
     if let Some((keys, values)) = host_map_or_set_items(value) {
         return values.unwrap_or(keys);
     }
@@ -13810,7 +13836,7 @@ fn map_or_set_values(value: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn map_or_set_entries_view(value: &Value) -> Vec<Value> {
+fn map_or_set_entries_view(value: &Value) -> Vec<Slot> {
     if let Some((keys, values)) = host_map_or_set_items(value) {
         return match values {
             Some(values) => keys
@@ -20510,7 +20536,7 @@ mod fused_destroy_tests {
         };
         reset_counts();
         let count = 2 + next(14);
-        let nodes: Vec<Value> = (0..count)
+        let nodes: Vec<Slot> = (0..count)
             .map(|index| match next(5) {
                 0 => array(),
                 1 if index > 0 => Value::shared_object_with_lease(Fields::new(), Some(lease())),
@@ -20681,7 +20707,7 @@ mod lazy_walk_tests {
                 (state % bound as u64) as usize
             };
             let count = 1 + next(12);
-            let nodes: Vec<Value> = (0..count)
+            let nodes: Vec<Slot> = (0..count)
                 .map(|_| container(next(2) == 0, next(8) == 0))
                 .collect();
             // 0: tree (children after parents), 1: DAG/aliases and cycles anywhere
