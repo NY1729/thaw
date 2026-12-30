@@ -15,7 +15,6 @@
 //! array (O(n)); keep it while links are rare, add a version word to the native header if not.
 
 use super::*;
-use std::collections::HashMap;
 
 type Field = (Vec<u8>, usize, Kind);
 
@@ -81,7 +80,7 @@ struct Link {
 }
 
 thread_local! {
-    static LINKS: RefCell<HashMap<usize, Vec<Link>>> = RefCell::new(HashMap::new());
+    static LINKS: RefCell<super::PtrMap<Vec<Link>>> = RefCell::new(super::PtrMap::default());
     static LINK_COUNT: Cell<usize> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     // Containers dropped while `LINKS` was borrowed (a pull replaced nested values).
