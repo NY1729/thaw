@@ -1,3 +1,4 @@
+import { createServer, request } from "http";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -39,6 +40,30 @@ callDynamic("later", JSON.parse("[]"));
 console.log("main");
 // the host emits `exit` when the loop ends
 process.on('exit', (code) => console.log("exit " + code));
+// a compiled class extending a script class: the base calls its override, and iterators over native values work
+loadScript(`globalThis.Base = class { constructor(n) { this.n = n; } run() { return this.hello(); } };`);
+const Base: any = getDynamicValue("Base");
+class Child extends Base {
+  constructor() { super(5); }
+  hello(): string { return "child " + Number(this.n); }
+}
+console.log(String(new Child().run()));
+for (const byte of Buffer.from([7]).values()) console.log(Number(byte));
+// a native `http` server answers a script client
+const server = createServer((req, res) => res.end());
+server.on("connect", (req, socket) => {
+  console.log("server connect " + req.url);
+  socket.end("HTTP/1.1 200 ok\r\n\r\n");
+});
+server.listen(0, () => {
+  const req = request({ port: server.address().port, method: "CONNECT", path: "a:1" });
+  req.on("connect", (res, socket) => {
+    console.log("client connect " + res.statusCode);
+    socket.destroy();
+    server.close();
+  });
+  req.end();
+});
 // sockets: a server and a client in one program, served by the event loop
 loadScript(`
   globalThis.echo = () => {

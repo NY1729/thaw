@@ -3,6 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bridge::{self, borrowed, handle_list, Arg, Settle};
 
@@ -62,7 +63,7 @@ fn plain(text: Result<String, String>) -> ThawResult {
     }
 }
 
-fn handle(value: Result<f64, String>) -> HandleResult {
+pub(crate) fn handle(value: Result<f64, String>) -> HandleResult {
     match value {
         Ok(value) => HandleResult {
             value: value as u64,
@@ -888,27 +889,52 @@ pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settl
 
 // ----- process -----
 
-/// ponytail: no `process` listeners yet, so nothing is handled.
-const UNHANDLED: HandleResult = HandleResult {
-    value: 0,
-    error: ptr::null_mut(),
-};
+/// Set when an `uncaughtException` listener threw: Node then exits with status 7.
+static LISTENER_FAILED: AtomicBool = AtomicBool::new(false);
 
-#[no_mangle]
-pub extern "C" fn thaw_tjs_emit_uncaught_result(_message: *const c_char) -> HandleResult {
-    UNHANDLED
+/// `value` 1: a listener took it (or threw, and `error` is what).
+fn emitted(name: &str, args: &[Arg]) -> HandleResult {
+    match bridge::number(name, args) {
+        Ok(handled) => handle(Ok(handled)),
+        Err(error) => HandleResult {
+            value: 1,
+            error: thaw_arena::owned_string(error),
+        },
+    }
+}
+
+/// Compiled code asks with null when nothing failed.
+fn reported(name: &str, message: *const c_char) -> HandleResult {
+    // SAFETY: null or a NUL-terminated string from compiled code.
+    match unsafe { borrowed(message) } {
+        Some(text) => emitted(name, &[Arg::Text(&text)]),
+        None => handle(Ok(0.0)),
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn thaw_tjs_emit_unhandled_rejection_result(
-    _message: *const c_char,
-) -> HandleResult {
-    UNHANDLED
+pub extern "C" fn thaw_tjs_emit_uncaught_result(message: *const c_char) -> HandleResult {
+    let result = reported("emitUncaught", message);
+    if !result.error.is_null() {
+        LISTENER_FAILED.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_emit_unhandled_rejection_result(message: *const c_char) -> HandleResult {
+    reported("emitRejection", message)
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_emit_rejection_handled_result() -> HandleResult {
-    UNHANDLED
+    emitted("emitRejectionHandled", &[])
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_to_console_string(value: u64) -> *const c_char {
+    let text = bridge::text("consoleText", &[id(value)]);
+    thaw_arena::owned_string(text.unwrap_or_else(|_| "[invalid JsValue]".into()))
 }
 
 /// A routed entry calls this before the compiled promise queue: ticks run before promise jobs, as in Node.
@@ -957,7 +983,11 @@ pub extern "C" fn thaw_tjs_run_cli() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_failure_status() -> i32 {
-    1
+    if LISTENER_FAILED.load(Ordering::Relaxed) {
+        7
+    } else {
+        1
+    }
 }
 
 // The rest of the ABI links, and stops the program by name if reached.
@@ -973,16 +1003,10 @@ macro_rules! unimplemented_symbols {
 
 unimplemented_symbols! {
     thaw_tjs_abstract_to_string_units_result,
-    thaw_tjs_aot_base_handle,
-    thaw_tjs_aot_constructed,
-    thaw_tjs_aot_eval_class,
-    thaw_tjs_aot_self,
-    thaw_tjs_aot_written,
     thaw_tjs_call,
     thaw_tjs_call_handle_with_this_graph_result,
     thaw_tjs_call_reference,
     thaw_tjs_call_reference_graph,
-    thaw_tjs_construct_derived,
     thaw_tjs_declare,
     thaw_tjs_define_callback_property_key_handle_result,
     thaw_tjs_define_data_property_key_handle_graph_result,
@@ -994,7 +1018,6 @@ unimplemented_symbols! {
     thaw_tjs_get_prototype_handle_result,
     thaw_tjs_graph_native_pair_matches_result,
     thaw_tjs_handle_is_promise_result,
-    thaw_tjs_handle_to_console_string,
     thaw_tjs_host_object_integrity_result,
     thaw_tjs_host_property_names_result,
     thaw_tjs_instanceof_graph_result,
@@ -1014,7 +1037,6 @@ unimplemented_symbols! {
     thaw_tjs_native_symbol_handle_result,
     thaw_tjs_origin_serial,
     thaw_tjs_property_predicate_key_handle_result,
-    thaw_tjs_register_aot_class,
     thaw_tjs_register_callback,
     thaw_tjs_register_napi_bridge,
     thaw_tjs_register_napi_shutdown_bridge,
