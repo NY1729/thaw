@@ -134,7 +134,9 @@ def setup_work(work, tree):
 
 
 def lim():
-    resource.setrlimit(resource.RLIMIT_AS, (RLIMIT_AS, RLIMIT_AS))
+    # V8 reserves far more address space than this and aborts ("CagedHeap reservation"), so no limit for it
+    if os.environ.get('THAW_ENGINE') != 'v8':
+        resource.setrlimit(resource.RLIMIT_AS, (RLIMIT_AS, RLIMIT_AS))
 
 
 def sh(cmd, cwd, timeout, env=None, limit=True):
@@ -263,11 +265,14 @@ def run_one(n, a, tid, shimhash, bindir):
     elif rc != 0 or not os.path.exists(exe):
         r.update(status='build-fail', message=build_msg(o))
     else:
+        if os.environ.get('THAW_ENGINE') == 'v8':  # a program that needs no engine is the same native build
+            r['engine'] = b'libthaw_rt_v8' in open(exe, 'rb').read()
         rc, o = sh([exe], work, RUN_TIMEOUT)
         if rc == 'timeout':
             r.update(status='timeout', message='run')
         elif rc < 0 or rc >= 128:
-            r.update(status='crash', message=f'rc={rc}')
+            why = re.search(r'^(?:thaw-v8:|# Fatal).*', o, re.M)  # what thaw-v8 or V8 said before aborting
+            r.update(status='crash', message=f'rc={rc}' + (f' {why[0][:200]}' if why else ''))
         elif rc != 0:
             r.update(status='runtime-fail', message=run_msg(o))
         else:
