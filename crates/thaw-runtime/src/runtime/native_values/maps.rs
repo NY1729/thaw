@@ -334,6 +334,22 @@ fn ensure_capacity_for_insert(header: &mut MapHeader) -> bool {
     }
 }
 
+thread_local! {
+    /// `(map, key word, entry)` of the last key found: `has` then `get` then `set` of one key hash it once.
+    static LAST_FOUND: std::cell::Cell<(usize, u64, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// The entry `key` was last found at in this map. Only a hint: the entry is used when it still holds an equal key
+/// (keys are unique in a map), so a stale one is never wrong.
+unsafe fn remembered_entry<K: KeyKind>(header: &MapHeader, map: *const u8, key: u64) -> Option<usize> {
+    let (found_map, found_key, index) = LAST_FOUND.get();
+    if found_map != map as usize || found_key != key || index >= header.entries_len as usize {
+        return None;
+    }
+    let entry = unsafe { &*header.entries.add(index) };
+    (entry.state == ENTRY_LIVE && K::eq(entry.key, key)).then_some(index)
+}
+
 unsafe fn map_get<K: KeyKind>(map: *const u8, key: u64) -> Option<u64> {
     if map.is_null() {
         return None;
@@ -342,9 +358,15 @@ unsafe fn map_get<K: KeyKind>(map: *const u8, key: u64) -> Option<u64> {
     if header.buckets_len == 0 {
         return None;
     }
+    if let Some(index) = unsafe { remembered_entry::<K>(header, map, key) } {
+        return Some(unsafe { (*header.entries.add(index)).value });
+    }
     let hash = K::hash(key);
     let (_, entry_index) = unsafe { find_bucket::<K>(header, key, hash) };
-    entry_index.map(|index| unsafe { (*header.entries.add(index)).value })
+    entry_index.map(|index| {
+        LAST_FOUND.set((map as usize, key, index));
+        unsafe { (*header.entries.add(index)).value }
+    })
 }
 
 unsafe fn map_has<K: KeyKind>(map: *const u8, key: u64) -> bool {
@@ -358,6 +380,10 @@ unsafe fn map_set<K: KeyKind>(map: *mut u8, key: u64, value: u64) -> bool {
         return false;
     }
     let header = unsafe { header_of(map) };
+    if let Some(index) = unsafe { remembered_entry::<K>(header, map, key) } {
+        unsafe { (*header.entries.add(index)).value = value };
+        return true;
+    }
     let hash = K::hash(key);
     if header.buckets_len != 0 {
         let (_, entry_index) = unsafe { find_bucket::<K>(header, key, hash) };
