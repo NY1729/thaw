@@ -12271,7 +12271,11 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 1)
                 .into_iter()
-                .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
+                .map(|key| {
+                    Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
@@ -12297,7 +12301,11 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
     };
     alloc_pointer_array(
         keys.into_iter()
-            .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
+            .map(|key| {
+                Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -12336,7 +12344,11 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             symbols
                 .into_iter()
-                .map(|key| Rc::into_raw(Rc::new(key)).cast_mut().cast())
+                .map(|key| {
+                    Rc::into_raw(Rc::<Value>::new(key.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
@@ -12365,7 +12377,11 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 3)
                 .into_iter()
-                .map(|value| Rc::into_raw(Rc::new(value.into_value())).cast_mut().cast())
+                .map(|value| {
+                    Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                        .cast_mut()
+                        .cast()
+                })
                 .collect(),
         );
     }
@@ -12378,7 +12394,7 @@ pub unsafe extern "C" fn thaw_json_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         values
             .into_iter()
-            .map(|value: Value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
+            .map(|value: Value| Rc::into_raw(Rc::<Value>::new(value)).cast_mut().cast())
             .collect(),
     )
 }
@@ -12475,7 +12491,7 @@ pub unsafe extern "C" fn thaw_json_entries(value: *const Value) -> *mut u8 {
             .map(|(key, value)| {
                 wrap_array_handle(alloc_pointer_array(vec![
                     thaw_arena::owned_string(key).cast(),
-                    Rc::into_raw(Rc::new(value)).cast_mut().cast(),
+                    Rc::into_raw(Rc::<Value>::new(value)).cast_mut().cast(),
                 ]))
             })
             .collect(),
@@ -14026,7 +14042,11 @@ pub extern "C" fn thaw_json_map_or_set_keys(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_keys(unsafe { &*value })
             .into_iter()
-            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -14036,7 +14056,11 @@ pub extern "C" fn thaw_json_map_or_set_values(value: *const Value) -> *mut u8 {
     alloc_pointer_array(
         map_or_set_values(unsafe { &*value })
             .into_iter()
-            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -14046,7 +14070,11 @@ pub extern "C" fn thaw_json_map_or_set_entries_view(value: *const Value) -> *mut
     alloc_pointer_array(
         map_or_set_entries_view(unsafe { &*value })
             .into_iter()
-            .map(|value| Rc::into_raw(Rc::new(value)).cast_mut().cast())
+            .map(|value| {
+                Rc::into_raw(Rc::<Value>::new(value.into_value()))
+                    .cast_mut()
+                    .cast()
+            })
             .collect(),
     )
 }
@@ -16525,7 +16553,7 @@ mod tests {
             // This Box is deliberately outside the runtime's tracked-root map.
             // The checked pin operation must reject it without treating its
             // address as ownership authority or scheduling any retirement.
-            let untracked = Rc::into_raw(Rc::new(Value::Null)).cast_mut();
+            let untracked = Rc::into_raw(Rc::<Value>::new(Value::Null)).cast_mut();
             assert_eq!(thaw_json_root_pin(untracked), 0);
             assert!(!arena_owned_roots(|roots| roots
                 .borrow()
@@ -20952,8 +20980,8 @@ mod lazy_walk_tests {
     fn prototype_entries_keep_the_walk_false() {
         let object = container(false, false);
         let prototype = container(false, false);
-        let handle = Rc::into_raw(Rc::new(object.clone())).cast_mut();
-        let proto = Rc::into_raw(Rc::new(prototype)).cast_mut();
+        let handle = Rc::into_raw(Rc::<Value>::new(object.clone())).cast_mut();
+        let proto = Rc::into_raw(Rc::<Value>::new(prototype)).cast_mut();
         unsafe { thaw_json_set_prototype(handle, proto) };
         assert!(!is_unshared_tree(&object));
         assert!(!is_unshared_tree_reference(&object));
