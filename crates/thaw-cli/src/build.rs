@@ -2988,10 +2988,10 @@ fn rt_shared_export_file() -> &'static str {
     include_str!("../../thaw-rt-dylib/thaw_rt.map")
 }
 
-/// The Mach-O equivalent of the version script: every `thaw_*` / `__thaw_*` symbol (C names carry a `_` prefix).
+/// The Mach-O equivalent of the version script (C names carry a `_` prefix).
 #[cfg(target_vendor = "apple")]
 fn rt_shared_export_file() -> &'static str {
-    "_thaw_*\n___thaw_*\n"
+    "_thaw_*\n___thaw_*\n_createServer\n_existsSync\n_readFileSync\n_writeFileSync\n_mkdirSync\n"
 }
 
 #[cfg(not(target_vendor = "apple"))]

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use crate::os_native as os;
 use crate::sockets::WATCHES;
 
 struct Timer {
@@ -263,6 +264,32 @@ pub(crate) fn install(scope: Scope) {
             let code = a.get(0).number_value(s).unwrap_or(0.0) as i32;
             let _ = std::io::stdout().flush();
             std::process::exit(code);
+        }
+        // node:os (os_native.rs, shared with thaw-js)
+        "__thaw_os_identity" => |s, a, r| { ret(s, &mut r, &os::identity()); }
+        "__thaw_os_info" => |s, a, r| { ret(s, &mut r, &os::info()); }
+        "__thaw_os_get_priority" => |s, a, r| {
+            let pid = a.get(0).number_value(s).unwrap_or(0.0) as i32;
+            ret(s, &mut r, &os::priority_result(os::get_priority(pid)));
+        }
+        "__thaw_os_set_priority" => |s, a, r| {
+            let pid = a.get(0).number_value(s).unwrap_or(0.0) as i32;
+            let priority = a.get(1).number_value(s).unwrap_or(0.0) as i32;
+            ret(s, &mut r, &os::priority_result(os::set_priority(pid, priority)));
+        }
+        "__thaw_os_network_interfaces" => |s, a, r| {
+            match os::network_interfaces_json() {
+                Ok(json) => ret(s, &mut r, &json),
+                Err(message) => {
+                    let message = v8::String::new(s, &message).unwrap();
+                    let error = v8::Exception::error(s, message);
+                    s.throw_exception(error);
+                }
+            }
+        }
+        "__thaw_process_is_tty" => |s, a, r| {
+            let fd = a.get(0).number_value(s).unwrap_or(0.0) as i32;
+            r.set_bool(os::fd_is_tty(fd));
         }
     );
     crate::sockets::install(scope);

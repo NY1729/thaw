@@ -2,6 +2,7 @@
 9
 [2,4]
 "object,object"
+"linux,true"
 TypeError: boom
 "listening"
 received 4194304 bytes, then eof

@@ -55,8 +55,18 @@ pub(crate) fn import_lib_name(variant: RtVariant, abi_hash: &str) -> String {
     format!("{}-{abi_hash}.lib", variant.dll_stem())
 }
 
+/// The runtime's exports without the `thaw_` prefix: thaw-std's `node:http` / `node:fs` entry points, under the
+/// names programs declare. Also listed in `thaw_rt.map`.
+const UNPREFIXED: [&str; 5] = [
+    "createServer",
+    "existsSync",
+    "readFileSync",
+    "writeFileSync",
+    "mkdirSync",
+];
+
 /// Function names to export, from `llvm-nm --defined-only -g --format=posix` of the runtime archive:
-/// text symbols with the `thaw_` / `__thaw_` prefixes (the same filter as `thaw_rt.map`). Data symbols are
+/// text symbols with the `thaw_` / `__thaw_` prefixes and [`UNPREFIXED`] (the same filter as `thaw_rt.map`). Data symbols are
 /// refused later by the linker rather than exported without `dllimport`.
 pub(crate) fn export_names(nm_output: &str) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = nm_output
@@ -69,7 +79,9 @@ pub(crate) fn export_names(nm_output: &str) -> Result<Vec<String>, String> {
                 .filter(|_| cfg!(target_arch = "x86"))
                 .unwrap_or(name);
             (matches!(kind, "T" | "t")
-                && (name.starts_with("thaw_") || name.starts_with("__thaw_")))
+                && (name.starts_with("thaw_")
+                    || name.starts_with("__thaw_")
+                    || UNPREFIXED.contains(&name)))
             .then(|| name.to_string())
         })
         .collect();
@@ -357,6 +369,35 @@ mod tests {
             "LIBRARY x.dll\nEXPORTS\n    __thaw_b\n    thaw_a\n    thaw_c\n"
         );
         assert!(export_names("rust_other T 1\n").is_err());
+    }
+
+    #[test]
+    fn shared_runtime_exports_every_std_entry_point() {
+        let map = include_str!("../../thaw-rt-dylib/thaw_rt.map");
+        for name in UNPREFIXED {
+            assert!(
+                map.contains(&format!(" {name};")),
+                "{name} is not in thaw_rt.map"
+            );
+        }
+        // a new unprefixed `#[no_mangle]` in these files has to join the list
+        for source in [
+            include_str!("../../thaw-std/src/http.rs"),
+            include_str!("../../thaw-std/src/fs.rs"),
+        ] {
+            for item in source.split("#[no_mangle]").skip(1) {
+                let name = item
+                    .split_once("fn ")
+                    .and_then(|(_, rest)| rest.split(['(', '<']).next())
+                    .unwrap();
+                assert!(
+                    name.starts_with("thaw_")
+                        || name.starts_with("__thaw_")
+                        || UNPREFIXED.contains(&name),
+                    "{name} would be missing from the shared runtime"
+                );
+            }
+        }
     }
 
     #[test]

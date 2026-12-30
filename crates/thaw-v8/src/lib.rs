@@ -14,7 +14,14 @@ mod hexcodec;
 #[path = "../../thaw-js/src/net.rs"]
 #[allow(dead_code)]
 mod net;
+#[path = "../../thaw-js/src/os_native.rs"]
+#[allow(dead_code)]
+mod os_native;
 mod sockets;
+/// What `os_native.rs` quotes its JSON with.
+fn q(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
 mod zlib {
     pub(crate) use crate::hexcodec::{hex_decode, hex_encode};
 }
