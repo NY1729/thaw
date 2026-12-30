@@ -1219,11 +1219,11 @@ impl<'a> FnLowerer<'a> {
             2 => HirExpr::NullishValue(Box::new(left), payload.as_ref().clone()),
             _ => unreachable!(),
         };
-        let result = HirExpr::Block(vec![HirStmt::If(
-            is_none,
-            vec![HirStmt::Return(Some(rhs))],
-            vec![HirStmt::Return(Some(present))],
-        )]);
+        // an early return, then the value: the shape codegen compiles in place (`iife_body_plan`)
+        let result = HirExpr::Block(vec![
+            HirStmt::If(is_none, vec![HirStmt::Return(Some(rhs))], Vec::new()),
+            HirStmt::Return(Some(present)),
+        ]);
         self.wrap_call_argument_bindings(result, &[(name, lhs_type, lhs)])
     }
 
