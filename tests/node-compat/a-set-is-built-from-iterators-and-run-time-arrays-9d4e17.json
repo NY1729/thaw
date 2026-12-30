@@ -1,0 +1,6 @@
+{
+  "name": "a Set built from map iterators and run-time arrays",
+  "expect": "matched",
+  "javascript": true,
+  "source": "function main() {\n  const m = new Map([[\"a\", 1], [\"b\", 2]]);\n  console.log(new Set(m.keys()), new Set(m.values()));\n  console.log(new Set(JSON.parse('[\"x\",\"y\",\"x\"]')));\n}\nmain();\n"
+}

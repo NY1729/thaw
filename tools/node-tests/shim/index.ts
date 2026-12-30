@@ -211,4 +211,4 @@ const common: any = {
 export default common;
 export { expectsError, getArrayBufferViews, getBufferSources, hasIntl, hasCrypto, invalidArgTypeHelper, isDebug,
   isLinux, isMacOS, isWindows, mustCall, mustCallAtLeast, mustNotCall, mustSucceed, PIPE, platformTimeout,
-  printSkipMessage, skip };
+  printSkipMessage, skip, skipIf32Bits, platformTimeout, allowGlobals, expectWarning };

@@ -1,0 +1,6 @@
+{
+  "name": "builtins and stored function values passed as array callbacks",
+  "expect": "matched",
+  "javascript": true,
+  "source": "function main() {\n  console.log([1, 2].map(JSON.stringify).join(\",\"));\n  console.log([\"3\", \"4\"].map(parseFloat), [\"10\", \"10\", \"10\"].map(parseInt), [1.5, 1].filter(Number.isInteger));\n  console.log([[1]].map(Array.isArray), [\"a b\"].map(encodeURIComponent), [-1, 2].map(Math.abs));\n  for (const f of [(x) => x + 1]) console.log([1, 2].map(f));\n}\nmain();\n"
+}

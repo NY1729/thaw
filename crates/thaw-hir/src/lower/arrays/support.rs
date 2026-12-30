@@ -1160,17 +1160,51 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `arr.filter(Boolean)` / `arr.map(Number)`: the callback `(x) => Boolean(x)`.
+    /// A callback that is not a function value of its own (a builtin such as `Number` or `JSON.stringify`,
+    /// or an `any`-typed local) is forwarded through a synthesized arrow.
     fn builtin_conversion_callback(&self, expr: &Expr) -> Option<Expr> {
-        match expr {
-            Expr::Ident(ident)
-                if matches!(ident.sym.as_ref(), "Boolean" | "Number" | "String" | "parseFloat" | "parseInt")
-                    && !self.scope.contains_key(ident.sym.as_ref())
-                    && !self.signatures.contains_key(ident.sym.as_ref()) =>
-            {
-                let span = ident.span;
+        let unbound = |name: &str| {
+            !self.scope.contains_key(name) && !self.signatures.contains_key(name) && !self.interfaces.contains_key(name)
+        };
+        if let Expr::Ident(ident) = expr {
+            // ponytail: forwards two arguments (value/index, or accumulator/value), not the array.
+            let name = self.resolve_binding(ident.sym.as_ref());
+            // A generic function's placeholder is also `any` in scope: it specializes on its own path.
+            let generic = self.generic_arrows.contains_key(&name) || self.generic_named_templates.contains_key(&name);
+            if !generic && matches!(self.scope.get(&name), Some(HirType::Json | HirType::JsValue | HirType::Dynamic)) {
+                return Some(Expr::Arrow(call_forwarder(expr.clone(), 2)));
+            }
+        }
+        let builtin = match expr {
+            Expr::Ident(ident) if unbound(ident.sym.as_ref()) => match ident.sym.as_ref() {
+                name @ ("Boolean" | "Number" | "String" | "parseFloat" | "parseInt" | "isNaN" | "isFinite"
+                | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI") => {
+                    Some((ident.span, name == "parseInt"))
+                }
+                _ => None,
+            },
+            Expr::Member(member) => match (member.obj.as_ref(), &member.prop) {
+                (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(property)) if unbound(object.sym.as_ref()) => {
+                    match (object.sym.as_ref(), property.sym.as_ref()) {
+                        ("Number", "parseInt") => Some((member.span, true)),
+                        ("JSON", "stringify" | "parse")
+                        | ("Array", "isArray")
+                        | ("Object", "keys" | "values" | "entries")
+                        | ("Number", "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" | "parseFloat") => {
+                            Some((member.span, false))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match builtin {
+            Some((span, takes_radix)) => {
                 let param = swc_ecma_ast::Ident::new_no_ctxt("x".into(), span);
                 // `map(parseInt)` passes the index as the radix.
-                let radix = (ident.sym.as_ref() == "parseInt")
+                let radix = takes_radix
                     .then(|| swc_ecma_ast::Ident::new_no_ctxt("i".into(), span));
                 let binding = |id: swc_ecma_ast::Ident| Pat::Ident(swc_ecma_ast::BindingIdent { id, type_ann: None });
                 Some(Expr::Arrow(swc_ecma_ast::ArrowExpr {
@@ -1200,7 +1234,7 @@ impl<'a> FnLowerer<'a> {
                     return_type: None,
                 }))
             }
-            _ => None,
+            None => None,
         }
     }
 
@@ -1311,6 +1345,8 @@ impl<'a> FnLowerer<'a> {
         element_type: &HirType,
         array_type: &HirType,
     ) -> Result<HirExpr, String> {
+        let conversion = self.builtin_conversion_callback(expr);
+        let expr = conversion.as_ref().unwrap_or(expr);
         let arity = match expr {
             Expr::Arrow(arrow) => arrow.params.len(),
             Expr::Fn(function) => function.function.params.len(),
