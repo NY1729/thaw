@@ -10585,10 +10585,8 @@ fn is_json_undefined(value: &Value) -> bool {
         || matches!(value, Value::Host(lease) if host_query(lease, 0).as_deref() == Some("function"))
 }
 
+// The graph-plain lookup is a hash probe: these ask it only once the shape matches.
 fn is_napi_undefined(value: &Value) -> bool {
-    if is_graph_plain_object(value) {
-        return false;
-    }
     matches!(
         value,
         Value::Object(object)
@@ -10596,7 +10594,7 @@ fn is_napi_undefined(value: &Value) -> bool {
                 shared_object_ref(object).get(b"$__thaw_napi_undefined$".as_slice()).map(|v| &**v),
                 Some(Value::Bool(true))
             )
-    )
+    ) && !is_graph_plain_object(value)
 }
 
 /// True for the write-only sentinel wrapper `coerce_to_declared`'s
@@ -10789,9 +10787,6 @@ pub extern "C" fn thaw_json_has_wrapper_key(value: *const Value, key: *const c_c
 /// `is_napi_undefined`'s exact pattern for the sibling `undefined`
 /// sentinel.
 fn non_finite_number(value: &Value) -> Option<f64> {
-    if is_graph_plain_object(value) {
-        return None;
-    }
     let Value::Object(object) = value else {
         return None;
     };
@@ -10799,12 +10794,13 @@ fn non_finite_number(value: &Value) -> Option<f64> {
     if fields.len() != 1 {
         return None;
     }
-    match fields.get(b"$__thaw_non_finite$".as_slice())?.as_str()? {
-        "NaN" => Some(f64::NAN),
-        "Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => None,
-    }
+    let number = match fields.get(b"$__thaw_non_finite$".as_slice())?.as_str()? {
+        "NaN" => f64::NAN,
+        "Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ => return None,
+    };
+    (!is_graph_plain_object(value)).then_some(number)
 }
 
 /// Whether `value` is a native byte view or a `{"type":"Buffer","data":[...]}` object (Node's `Buffer.toJSON` shape).
@@ -10813,9 +10809,6 @@ fn buffer_shape_legacy(value: *const Value) -> u8 {
     let Some(value) = (unsafe { value.as_ref() }) else {
         return 0;
     };
-    if is_graph_plain_object(value) {
-        return 0;
-    }
     if matches!(value, Value::Bytes(_)) {
         return 1;
     }
@@ -10825,7 +10818,8 @@ fn buffer_shape_legacy(value: *const Value) -> u8 {
     let fields = shared_object_ref(fields);
     u8::from(
         fields.get(b"type".as_slice()).and_then(|v| v.as_str()) == Some("Buffer")
-            && fields.get(b"data".as_slice()).is_some_and(|v| v.is_array()),
+            && fields.get(b"data".as_slice()).is_some_and(|v| v.is_array())
+            && !is_graph_plain_object(value),
     )
 }
 
