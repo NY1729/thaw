@@ -9168,20 +9168,27 @@ pub extern "C" fn thaw_json_stringify_keys_string_space(
 #[no_mangle]
 pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
-    let key = to_key(key);
+    // ASCII is canonical as it stands (see `canonical_key`): read it where it is
+    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    let key = if bytes.is_ascii() {
+        std::borrow::Cow::Borrowed(bytes)
+    } else {
+        std::borrow::Cow::Owned(canonical_key(bytes))
+    };
+    let key: &[u8] = &key;
     if let Value::Host(lease) = value {
-        return track_typed_decode_child(leak(host_get_property(lease, &key)));
+        return track_typed_decode_child(leak(host_get_property(lease, key)));
     }
     // `symbol.description` of a Symbol held in `any` (its wire text).
     if let Value::String(text) = value {
-        if key.as_slice() == b"description" && is_symbol_key_wire(text.as_bytes()) {
+        if key == b"description" && is_symbol_key_wire(text.as_bytes()) {
             let description =
                 symbol_description(text.as_bytes()).map_or_else(napi_undefined_value, utf8_or_wtf8);
             return track_typed_decode_child(leak(description));
         }
     }
     if let Value::Bytes(bytes) = value {
-        match key.as_slice() {
+        match key {
             b"byteLength" => {
                 return track_typed_decode_child(leak(number_value(
                     (bytes.len() * bytes.width()) as f64,
@@ -9223,12 +9230,12 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
         }
     }
     if let Some(error) = error_ref(value) {
-        return track_typed_decode_child(leak(error_prop_value(error, &key)));
+        return track_typed_decode_child(leak(error_prop_value(error, key)));
     }
-    if let Some(result) = regexp_wrapper_property(value, &wtf8_to_string(&key)) {
+    if let Some(result) = regexp_wrapper_property(value, &wtf8_to_string(key)) {
         return track_typed_decode_child(leak(result));
     }
-    if key.as_slice() == b"size" {
+    if key == b"size" {
         if let Some(result) = map_or_set_wrapper_size(value) {
             return track_typed_decode_child(leak(result));
         }
@@ -9245,7 +9252,7 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     // count (found via a real `fs.createReadStream(...).on('data', ...)`
     // callback with an untyped/`any` chunk parameter).
     // `.length` of a string value (a plain decoded `any` string) counts UTF-16 code units.
-    if key.as_slice() == b"length" {
+    if key == b"length" {
         if let Value::String(text) = value {
             let units = utf16_length(text.as_bytes()) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));
@@ -9255,22 +9262,22 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
     }
-    if let Some(unit) = array_index_key(&key).and_then(|i| string_index_value(value, i as usize)) {
+    if let Some(unit) = array_index_key(key).and_then(|i| string_index_value(value, i as usize)) {
         return track_typed_decode_child(leak(unit));
     }
     let result = match json_array_or_buffer_data(value) {
-        Some(items) if key.as_slice() == b"length" => Value::Number((items.len() as u64).into()),
+        Some(items) if key == b"length" => Value::Number((items.len() as u64).into()),
         Some(_)
-            if matches!(value, Value::Array(items) if array_index_key(&key)
+            if matches!(value, Value::Array(items) if array_index_key(key)
             .is_some_and(|index| !array_has_index(items, index as usize))) =>
         {
-            json_get_with_prototype(value, &key)
+            json_get_with_prototype(value, key)
         }
-        Some(items) if array_index_key(&key).is_some() => items
-            .get(array_index_key(&key).unwrap() as usize)
+        Some(items) if array_index_key(key).is_some() => items
+            .get(array_index_key(key).unwrap() as usize)
             .cloned()
             .unwrap_or_else(napi_undefined_value),
-        _ => json_get_with_prototype(value, &key),
+        _ => json_get_with_prototype(value, key),
     };
     track_typed_decode_child(leak(result))
 }
