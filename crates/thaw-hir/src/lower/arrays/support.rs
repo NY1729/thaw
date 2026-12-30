@@ -1168,10 +1168,10 @@ impl<'a> FnLowerer<'a> {
         };
         if let Expr::Ident(ident) = expr {
             // ponytail: forwards two arguments (value/index, or accumulator/value), not the array.
-            if matches!(
-                self.scope.get(&self.resolve_binding(ident.sym.as_ref())),
-                Some(HirType::Json | HirType::JsValue | HirType::Dynamic)
-            ) {
+            let name = self.resolve_binding(ident.sym.as_ref());
+            // A generic function's placeholder is also `any` in scope: it specializes on its own path.
+            let generic = self.generic_arrows.contains_key(&name) || self.generic_named_templates.contains_key(&name);
+            if !generic && matches!(self.scope.get(&name), Some(HirType::Json | HirType::JsValue | HirType::Dynamic)) {
                 return Some(Expr::Arrow(call_forwarder(expr.clone(), 2)));
             }
         }
