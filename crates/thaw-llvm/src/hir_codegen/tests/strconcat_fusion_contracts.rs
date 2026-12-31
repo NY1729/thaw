@@ -105,6 +105,20 @@ console.log(out);
     assert_eq!(compile_and_run(source, "any_cached_read"), "1,4,undefined,5,undefined,undefined,undefined,1,4,undefined,5,undefined,undefined,undefined,1;1;n;\n");
 }
 
+// Indexing a long `any` string, with surrogate pairs; expected output from node.
+#[test]
+fn indexing_a_long_any_string_reads_its_utf16_units() {
+    let source = r##"function main(): void {
+  const s: any = JSON.parse(JSON.stringify("ab日本😀".repeat(30)));
+  let out = "";
+  for (let i = 0; i < s.length; i += 7) out += s[i] + ",";
+  const t: any = JSON.parse('"short"'); out += t.length + t[1] + " " + s.length + " " + String(s[1000]);
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_long_string_index"), "a,b,日,本,�,�,a,b,日,本,�,�,a,b,日,本,�,�,a,b,日,本,�,�,a,b,5h 180 undefined\n");
+}
+
 // Reading a number from a string being appended to keeps its buffer, and copies taken earlier stay as they were.
 #[test]
 fn numeric_reads_between_appends_leave_copies_alone() {
