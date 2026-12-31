@@ -1327,6 +1327,23 @@ fn uncount_pending_promise_all_states_for_invocation() {
     });
 }
 
+/// The distinct inputs of a combinator, in first-seen order, each with the positions it was given at.
+#[derive(Default)]
+struct PromiseGroups {
+    groups: Vec<(*mut ThawPromise, Vec<usize>)>,
+    at: std::collections::HashMap<*mut ThawPromise, usize>,
+}
+
+impl PromiseGroups {
+    fn add(&mut self, promise: *mut ThawPromise, index: usize) {
+        let at = *self.at.entry(promise).or_insert_with(|| {
+            self.groups.push((promise, Vec::new()));
+            self.groups.len() - 1
+        });
+        self.groups[at].1.push(index);
+    }
+}
+
 struct PromiseAllState {
     output: *mut ThawPromise,
     _output: OutputRef,
@@ -1481,23 +1498,17 @@ pub unsafe extern "C" fn thaw_promise_all_typed(
         reject_native_text(output, PROMISE_ALL_INVALID_ERROR.as_ptr());
         return output;
     }
-    let mut grouped = Vec::<(*mut ThawPromise, Vec<usize>)>::new();
+    let mut grouped = PromiseGroups::default();
     let mut invalid = false;
     for index in 0..len {
         let promise = unsafe { *promises.add(index) };
         if promise.is_null() {
             invalid = true;
         } else {
-            if let Some((_, indices)) = grouped
-                .iter_mut()
-                .find(|(existing, _)| *existing == promise)
-            {
-                indices.push(index);
-            } else {
-                grouped.push((promise, vec![index]));
-            }
+            grouped.add(promise, index);
         }
     }
+    let grouped = grouped.groups;
     let state = Box::into_raw(Box::new(PromiseAllState {
         output,
         _output: OutputRef::new(output),
@@ -1885,16 +1896,13 @@ pub unsafe extern "C" fn thaw_promise_any(
         reject_native_text(output, PROMISE_ANY_REJECTED_ERROR.as_ptr());
         return output;
     }
-    let mut grouped = Vec::<(*mut ThawPromise, Vec<usize>)>::new();
+    let mut grouped = PromiseGroups::default();
     for index in 0..len {
         let promise = unsafe { *promises.add(index) };
         if promise.is_null() { continue; }
-        if let Some((_, indices)) = grouped.iter_mut().find(|(existing, _)| *existing == promise) {
-            indices.push(index);
-        } else {
-            grouped.push((promise, vec![index]));
-        }
+        grouped.add(promise, index);
     }
+    let grouped = grouped.groups;
     if grouped.is_empty() {
         reject_native_text(output, PROMISE_ANY_REJECTED_ERROR.as_ptr());
         return output;
@@ -2002,9 +2010,10 @@ unsafe fn consume_promise_inputs(promises: *const *mut ThawPromise, len: usize) 
 // ponytail: quadratic duplicate scan; a HashSet if large joins need it.
 unsafe fn release_duplicate_promise_occurrences(promises: *const *mut ThawPromise, len: usize) {
     if promises.is_null() { return; }
-    let inputs: Vec<*mut ThawPromise> = (0..len).map(|index| unsafe { *promises.add(index) }).collect();
-    for (index, &promise) in inputs.iter().enumerate() {
-        if !promise.is_null() && inputs[..index].contains(&promise) {
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..len {
+        let promise = unsafe { *promises.add(index) };
+        if !promise.is_null() && !seen.insert(promise) {
             unsafe { thaw_promise_destroy(promise) };
         }
     }
@@ -2083,7 +2092,7 @@ pub unsafe extern "C" fn thaw_promise_all_settled(
         thaw_promise_resolve(output, result_slot.cast());
         return output;
     }
-    let mut grouped = Vec::<(*mut ThawPromise, Vec<usize>)>::new();
+    let mut grouped = PromiseGroups::default();
     for index in 0..len {
         let promise = unsafe { *promises.add(index) };
         if promise.is_null() {
@@ -2091,15 +2100,9 @@ pub unsafe extern "C" fn thaw_promise_all_settled(
             unsafe { consume_promise_inputs(promises, len) };
             return output;
         }
-        if let Some((_, indices)) = grouped
-            .iter_mut()
-            .find(|(existing, _)| *existing == promise)
-        {
-            indices.push(index);
-        } else {
-            grouped.push((promise, vec![index]));
-        }
+        grouped.add(promise, index);
     }
+    let grouped = grouped.groups;
     let result_slot_root = thaw_arena::ArenaRoot::new(result_slot as usize);
     let objects_root = thaw_arena::ArenaRoot::new(objects as usize);
     let state = Box::into_raw(Box::new(PromiseAllSettledState {
