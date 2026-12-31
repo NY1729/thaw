@@ -43,7 +43,10 @@ pub(crate) fn chunk_buffer<'s>(
 /// Calls `with` on the live slot of `id`: its index and counts.
 fn live<T>(id: u64, with: impl FnOnce(usize, &[Cell<u32>; 2]) -> T) -> Option<T> {
     let index = (id as u32).checked_sub(1)? as usize;
-    let chunk = CHUNKS.with(|chunks| chunks.borrow().get(index / SLOTS).copied())?;
+    // `try_with`: thread-local destructors may release handles after this table is gone.
+    let chunk = CHUNKS
+        .try_with(|chunks| chunks.borrow().get(index / SLOTS).copied())
+        .ok()??;
     let slot = &chunk[index % SLOTS];
     (slot[0].get() == (id >> 32) as u32 && slot[1].get() > 0).then(|| with(index, slot))
 }
