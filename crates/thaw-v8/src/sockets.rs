@@ -1,6 +1,6 @@
 //! The `__thaw_net_*` natives over thaw-js's `net.rs` (shared: it holds no engine types), and the fd watches the
 //! event loop polls.
-//! ponytail: TCP and unix sockets only; no TLS, UDP or DNS lookup yet.
+//! ponytail: TCP and unix sockets only; no TLS, UDP or DNS queries yet.
 
 use std::cell::RefCell;
 
@@ -21,9 +21,36 @@ fn text(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
 }
 
+/// `dns.lookup` through the OS resolver, answered as thaw-js's `dns.rs` does (its bindings are engine-typed).
+fn dns_lookup_json(hostname: &str) -> String {
+    use std::net::ToSocketAddrs;
+    match (hostname, 0u16).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut addresses: Vec<serde_json::Value> = addrs
+                .map(|addr| {
+                    let ip = addr.ip();
+                    serde_json::json!({ "address": ip.to_string(), "family": if ip.is_ipv4() { 4 } else { 6 } })
+                })
+                .collect();
+            addresses.dedup();
+            serde_json::json!({ "ok": true, "addresses": addresses }).to_string()
+        }
+        Err(error) => serde_json::json!({ "ok": false, "error": error.to_string() }).to_string(),
+    }
+}
+
 pub(crate) fn install(scope: Scope) {
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
+        "__thaw_dns_lookup" => |s, a, r| { let out = dns_lookup_json(&text(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_dns_lookup_start" => |s, a, r| {
+            let hostname = text(s, &a, 0);
+            let op = async_op_start(move || {
+                let json = dns_lookup_json(&hostname);
+                Box::new(move || json)
+            });
+            r.set_double(f64::from(op));
+        }
         "__thaw_net_listen" => |s, a, r| {
             let (host, port) = (text(s, &a, 0), num(s, &a, 1));
             let out = checked_port(port).map_or_else(|e| e, |port| net_listen(&host, port));

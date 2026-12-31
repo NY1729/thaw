@@ -156,6 +156,23 @@ function main(): void {
     assert_eq!(compile_and_run(source, "any_byte_view_reads"), "5|250|0|7|4|250|undefined|undefined|undefined|4|2|1.5|-2|undefined|2|0|0|undefined|2\n");
 }
 
+// spread, Array.from and Array.fromAsync append each yielded value; expected output from node.
+#[test]
+fn collecting_generators_into_arrays_matches_node() {
+    let source = r##"
+function* g(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
+async function* ag(n: number): AsyncGenerator<string> { for (let i = 0; i < n; i++) yield "v" + i; }
+async function run(): Promise<void> {
+  const a = [...g(5), ...g(0), 9, ...g(3)]; console.log(a.join(","), a.length);
+  console.log(Array.from(g(4)).join(","), [...g(20000)].length);
+  console.log((await Array.fromAsync(ag(4))).join(","));
+  console.log((await Array.fromAsync([Promise.resolve(1), Promise.resolve(2)])).join(","));
+}
+function main(): void { run(); }
+"##;
+    assert_eq!(compile_and_run(source, "generator_collect"), "0,1,2,3,4,9,0,1,2 9\n0,1,2,3 20000\nv0,v1,v2,v3\n1,2\n");
+}
+
 // pop/shift/splice shorten the buffer in place: callbacks that shrink the array they walk, aliases, and a queue
 // that lives through many arena resets. Expected output from node.
 #[test]

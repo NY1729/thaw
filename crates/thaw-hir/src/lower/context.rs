@@ -133,6 +133,8 @@ struct FnLowerer<'a> {
     class_method_view_made: bool,
     /// Nesting of dynamic accessor projections (guards against recursive class types).
     accessor_projection_depth: usize,
+    /// Set for the next accessor view only: leave `write`/`end` to the caller.
+    omit_view_writers: bool,
     member_receiver_bindings: HashSet<Symbol>,
     /// Names used as a call callee (`h("x")`) somewhere in the statement list.
     called_bindings: HashSet<Symbol>,
