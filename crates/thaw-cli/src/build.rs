@@ -681,13 +681,71 @@ fn build_with_thaw_js_routing(
     )
 }
 
-/// `--engine=v8` / `THAW_ENGINE=v8` (experimental): link `thaw-v8` instead of thaw-js.
-fn v8_engine() -> Result<bool, String> {
+/// `--engine=` / `THAW_ENGINE`: `Some(true)` V8, `Some(false)` thaw-js, `None` unset (V8 where this build can have it).
+fn forced_engine() -> Result<Option<bool>, String> {
     match std::env::var("THAW_ENGINE").as_deref() {
-        Ok("v8") => Ok(true),
-        Ok("thaw-js" | "") | Err(_) => Ok(false),
+        Ok("v8") => Ok(Some(true)),
+        Ok("thaw-js") => Ok(Some(false)),
+        // thaw-cli's own tests are of thaw-js builds, also on a machine that has the V8 archive
+        Ok("") | Err(_) => Ok(cfg!(test).then_some(false)),
         Ok(other) => Err(format!("--engine={other}: unknown engine (thaw-js or v8)")),
     }
+}
+
+/// Set by `thaw build` (not `-q`): `thaw run` and friends keep the program's stderr to itself.
+pub(crate) static ENGINE_NOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This thaw can build the V8 runtime without a download: `RUSTY_V8_ARCHIVE` names the archive (now, or when thaw
+/// itself was built, see `main`).
+fn v8_runtime_available() -> bool {
+    std::env::var_os("RUSTY_V8_ARCHIVE").is_some_and(|path| Path::new(&path).is_file())
+}
+
+/// The first `thaw_tjs_*` function the program's IR calls that thaw-v8 only aborts in.
+fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
+    const ABI: &str = include_str!("../../thaw-v8/src/abi.rs");
+    let list = ABI.split_once("\nunimplemented_symbols! {")?.1.split_once('}')?.0;
+    list.split(',').map(str::trim).filter(|name| !name.is_empty()).find(|name| {
+        let call = format!("@{name}(");
+        ir.lines().any(|line| !line.starts_with("declare ") && line.contains(&call))
+    })
+}
+
+/// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
+fn v8_fallback_reason(available: bool, napi: bool, static_link: bool, missing: &[&str], ir: impl FnOnce() -> String) -> Option<String> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("V8 is only supported on Linux x86-64".into())
+    } else if !available {
+        Some("this thaw has no V8 runtime; set RUSTY_V8_ARCHIVE".into())
+    } else if napi {
+        Some("native addons are not supported on V8".into())
+    } else if static_link {
+        // V8's allocator defines `malloc`, which clashes with the static libc's
+        Some("--static is not supported on V8".into())
+    } else if !missing.is_empty() {
+        Some(format!("not supported on V8: {}", missing.join(", ")))
+    } else {
+        v8_missing_symbol(&ir()).map(|name| format!("`{name}` is not implemented on V8"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn default_engine_falls_back_with_a_reason() {
+    let plain = || "  call void @thaw_tjs_run_cli()\ndeclare void @thaw_tjs_declare(ptr)".to_string();
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(v8_fallback_reason(true, false, false, &[], plain), None);
+    }
+    for reason in [
+        v8_fallback_reason(false, false, false, &[], plain),
+        v8_fallback_reason(true, true, false, &[], plain),
+        v8_fallback_reason(true, false, true, &[], plain),
+        v8_fallback_reason(true, false, false, &["tls"], plain),
+        v8_fallback_reason(true, false, false, &[], || "  call void @thaw_tjs_declare(ptr %0)".into()),
+    ] {
+        assert!(reason.is_some());
+    }
+    assert_eq!(v8_missing_symbol("  call void @thaw_tjs_declare(ptr %0)"), Some("thaw_tjs_declare"));
 }
 
 /// Marker error: a program that lowered timers to the native queue also needs a JS engine (or another
@@ -945,8 +1003,9 @@ fn build_with_native_mode_routed(
             false,
         ),
     };
-    // `--engine=v8`: self-contained callbacks of npm packages run as JavaScript (`v8_callbacks`).
-    if !moved && lib_mode.is_none() && v8_engine()? && std::env::var("THAW_V8_JS_CALLBACKS").as_deref() != Ok("0") {
+    // V8: self-contained callbacks of npm packages run as JavaScript (`v8_callbacks`).
+    let may_use_v8 = forced_engine()?.unwrap_or_else(v8_runtime_available);
+    if !moved && lib_mode.is_none() && may_use_v8 && std::env::var("THAW_V8_JS_CALLBACKS").as_deref() != Ok("0") {
         if let Some((source, _package)) = crate::v8_callbacks::prepare(&user_source, registry_dir) {
             V8_CALLBACK_SOURCE.set(Some(source));
             let built = build_with_native_mode_routed(
@@ -1463,20 +1522,46 @@ fn build_with_native_mode_routed(
     // runtime features fall back to the static archives, with a notice.
     let needs_intl = runtime_features.contains("intl") || compiler.uses_intl();
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
-    // V8 is ~50 MB: a V8 program links it as a shared library unless `--static` asks otherwise.
-    let v8 = v8_engine()?;
-    // V8 builds have none of thaw-js's optional groups (TLS, brotli, ...) yet; a program that only carries the
+    let forced = forced_engine()?;
+    // What of the program thaw-v8 cannot run. It always has zlib, brotli and zstd.
+    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd"].contains(f)).collect();
+    let v8 = match forced {
+        Some(v8) => v8,
+        None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
+        None => {
+            if gated_needed.contains("needs-thaw-js") {
+                v8_lacks.push("a Node module only thaw-js has (child_process, crypto, dgram, dns, http2, vm, worker_threads, ...)");
+            }
+            // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
+            if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {
+                v8_lacks.push("a package that is a plain script");
+            }
+            let reason = v8_fallback_reason(v8_runtime_available(), uses_napi, static_link, &v8_lacks, || compiler.print_to_string());
+            match reason {
+                // the callbacks were moved into JavaScript for V8: compile the program as written instead
+                Some(reason) if moved => return Err(reason),
+                Some(reason) => {
+                    if ENGINE_NOTE.load(std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("note: using thaw-js, not V8: {reason}");
+                    }
+                    false
+                }
+                None => true,
+            }
+        }
+    };
+    // Asked for by name: V8 has none of thaw-js's optional groups (TLS, ...) yet; a program that only carries the
     // code, as most servers do, still runs, and one that calls it fails there.
     if v8 && compiler.uses_thaw_js() {
-        // thaw-v8 always has zlib, brotli and zstd
-        let missing: Vec<&str> = runtime_features.iter().copied().filter(|f| *f != "intl" && !["zlib", "brotli", "zstd"].contains(f)).collect();
-        if !missing.is_empty() {
-            eprintln!("thaw: --engine=v8: not available yet, calls into them will fail: {}", missing.join(", "));
+        if !v8_lacks.is_empty() {
+            eprintln!("thaw: --engine=v8: not available yet, calls into them will fail: {}", v8_lacks.join(", "));
         }
         runtime_features.retain(|f| *f == "intl");
     }
     let other_features = runtime_features.iter().any(|f| *f != "intl");
-    let shared_rt = shared_rt || (v8 && compiler.uses_thaw_js() && !static_link);
+    // V8 is ~50 MB: `--engine=v8` links it as a shared library (unless `--static`); a default build stays one
+    // self-contained file.
+    let shared_rt = shared_rt || (forced == Some(true) && compiler.uses_thaw_js() && !static_link);
     let rt_variant = if shared_rt && !static_link && !uses_napi && lib_mode.is_none() {
         shared_rt_variant(needs_intl, other_features, forced_variant)?
     } else {

@@ -518,8 +518,16 @@ fn reaches_unseen_code(source: &str) -> bool {
 /// group's markers include every way a module of it is named or implied (HTTP, fetch and sockets pull in zlib for
 /// content decoding and tls for `https`). A group is left out only when no marker occurs in any source text.
 pub fn gated_natives(source: &str) -> Vec<&'static str> {
+    // natives only thaw-js registers: V8 is not the default for code that names them
+    let thaw_js_only = [
+        "__thaw_child_process_", "__thaw_crypto_", "__thaw_dns_", "__thaw_hpack_", "__thaw_test_mock_timers_",
+        "__thaw_udp_", "__thaw_vm_", "__thaw_worker_",
+    ]
+    .iter()
+    .any(|m| source.contains(m));
+    let thaw_js_only = thaw_js_only.then_some("needs-thaw-js");
     if reaches_unseen_code(source) {
-        return vec!["needs-zlib", "needs-tls", "needs-crypto", "needs-temporal"];
+        return ["needs-zlib", "needs-tls", "needs-crypto", "needs-temporal"].into_iter().chain(thaw_js_only).collect();
     }
     // the `Temporal` global is the only way in: a program that never names it needs no Temporal prelude
     let temporal = has_word(source, "Temporal");
@@ -539,6 +547,7 @@ pub fn gated_natives(source: &str) -> Vec<&'static str> {
     [(zlib, "needs-zlib"), (tls, "needs-tls"), (crypto, "needs-crypto"), (temporal, "needs-temporal")]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
+        .chain(thaw_js_only)
         .collect()
 }
 
