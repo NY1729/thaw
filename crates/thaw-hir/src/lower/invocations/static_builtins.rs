@@ -1026,6 +1026,13 @@ impl<'a> FnLowerer<'a> {
             Ok(inner) if inner != value_type && bytes_layout_eq(&inner, &value_type) => inner,
             _ => value_type,
         };
+        // a number is boxed by one call, not through a temporary object and its three handles
+        if value_type == HirType::F64 {
+            return Ok(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_box_number".into())),
+                vec![value],
+            ));
+        }
         let value_name = format!("__thaw_json_wrap_value_{}", self.next_binding);
         self.next_binding += 1;
         self.scope.insert(value_name.clone(), value_type.clone());

@@ -13253,6 +13253,12 @@ pub extern "C" fn thaw_json_receiver_bool(value: u8) -> *mut Value {
     leak(Value::Bool(value != 0))
 }
 
+/// A number widened to `any`: an arena-owned box, as reading it back out of a temporary object gave.
+#[no_mangle]
+pub extern "C" fn thaw_json_box_number(value: f64) -> *mut Value {
+    thaw_json_track_arena_owned_root(leak(number_value(value)))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_receiver_number(value: f64) -> *mut Value {
     leak(number_value(value))

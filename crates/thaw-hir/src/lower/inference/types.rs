@@ -2877,7 +2877,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         return Ok(HirType::Json);
                     }
-                    "__thaw_json_receiver_number" => {
+                    "__thaw_json_receiver_number" | "__thaw_json_box_number" => {
                         let [value] = args.as_slice() else {
                             return Err("JSON number expects one operand".into());
                         };
