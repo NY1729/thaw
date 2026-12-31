@@ -138,6 +138,7 @@ fn process(scope: Scope) {
 
 pub(crate) fn install(scope: Scope) {
     process(scope);
+    crate::child_natives::install(scope);
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
         // `[rss, heapTotal, heapUsed, external]` of `process.memoryUsage`

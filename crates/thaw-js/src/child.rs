@@ -1,4 +1,4 @@
-//! `node:child_process` host: the `__thaw_child_process_*` functions the registry shim calls, plus a thread-local
+//! `node:child_process` host, shared with thaw-v8 (no engine types): what backs the `__thaw_child_process_*` natives, a thread-local
 //! process table the event loop polls (`__thaw_poll_platform_events` -> `__thaw_child_process_poll`).
 //! Plain std/libc; the JSON event shapes match the retired-engine host so the one JavaScript shim serves both.
 
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use crate::builtins::json_quote;
 use crate::host::Native;
 use crate::json::parse_native;
-use crate::*;
 
 /// Chunks a reader may queue ahead of the event loop; past this the reader blocks and the child's pipe applies backpressure.
 const OUT_QUEUE: usize = 64;
@@ -90,7 +89,7 @@ fn opt_num(o: &Native, key: &str) -> Option<f64> {
     }
 }
 
-fn error_code(e: &std::io::Error) -> &'static str {
+pub(crate) fn error_code(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
     match (e.raw_os_error(), e.kind()) {
         (Some(libc::EPERM), _) => "EPERM",
@@ -314,27 +313,6 @@ fn error_events(handle: u32, msg: &str, code: &str) -> Vec<String> {
     ]
 }
 
-/// The error Node throws when a start fails synchronously: `code`, libuv's negative `errno`, `syscall` 'spawn',
-/// `path` and the message 'spawn CODE'.
-fn start_error(it: &mut Interp, cmd: &str, e: &std::io::Error) -> Ctl {
-    let code = error_code(e);
-    let err = match it.make_error("Error", &format!("spawn {code}")) {
-        Ok(v) => v,
-        Err(ctl) => return ctl,
-    };
-    if let Value::Object(o) = &err {
-        put(o, "code", Value::str(code));
-        put(
-            o,
-            "errno",
-            Value::Number(f64::from(-e.raw_os_error().unwrap_or(0))),
-        );
-        put(o, "syscall", Value::str("spawn"));
-        put(o, "path", Value::str(cmd));
-    }
-    Ctl::Throw(err)
-}
-
 pub(crate) fn spawn(cmd: &str, args: &str, options: &str) -> Result<u32, std::io::Error> {
     let (args, o) = (
         parse_native(args).unwrap_or(Native::Undefined),
@@ -438,7 +416,7 @@ pub(crate) fn poll() -> String {
 }
 
 /// `typed`: output events carry a `chunk` index (bytes via `take_chunk`) instead of hex `value` text.
-fn poll_mode(typed: bool) -> String {
+pub(crate) fn poll_mode(typed: bool) -> String {
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
         let t = &mut *t;
@@ -709,64 +687,21 @@ pub(crate) fn sync(cmd: &str, args: &str, options: &str) -> String {
     )
 }
 
-impl Interp {
-    pub(crate) fn install_child_process(&mut self) {
-        let g = self.global.clone();
-        let s = |a: &[Value], i: usize, it: &mut Interp| it.to_str(&arg(a, i)).to_string();
-        let f = self.native(move |it, _, a| {
-            // Flush parent output first so an inheriting child's lines land after it.
-            it.flush_partial();
-            let cmd = s(a, 0, it);
-            match spawn(&cmd, &s(a, 1, it), &s(a, 2, it)) {
-                Ok(handle) => Ok(Value::Number(f64::from(handle))),
-                Err(e) => Err(start_error(it, &cmd, &e)),
-            }
-        });
-        g.declare("__thaw_child_process_spawn", f, true);
-        let f = self.native(move |it, _, a| {
-            Ok(Value::str(&sync(&s(a, 0, it), &s(a, 1, it), &s(a, 2, it))))
-        });
-        g.declare("__thaw_child_process_sync", f, true);
-        let f = self.native(|it, _, a| {
-            let (h, sig) = (it.num(&arg(a, 0)) as u32, it.num(&arg(a, 1)) as i32);
-            Ok(Value::Bool(kill(h, sig)))
-        });
-        g.declare("__thaw_child_process_kill", f, true);
-        let f = self.native(|it, _, a| {
-            set_ref(it.num(&arg(a, 0)) as u32, arg(a, 1).truthy());
-            Ok(Value::Undefined)
-        });
-        g.declare("__thaw_child_process_ref", f, true);
-        let f = self.native(move |it, _, a| {
-            let (h, end) = (it.num(&arg(a, 0)) as u32, arg(a, 2).truthy());
-            // a typed array crosses as bytes; the legacy hex string still works
-            match Interp::typed_of(&arg(a, 1)) {
-                Some(buf) => send_stdin_bytes(h, buf.window(), end),
-                None => send_stdin(h, &s(a, 1, it), end),
-            }
-            Ok(Value::Bool(true))
-        });
-        g.declare("__thaw_child_process_stdin", f, true);
-        let f = self.native(|_, _, a| Ok(Value::str(&poll_mode(arg(a, 0).truthy()))));
-        g.declare("__thaw_child_process_poll", f, true);
-        let f = self.native(|it, _, a| {
-            let i = it.num(&arg(a, 0)) as usize;
-            let bytes = TABLE.with(|t| t.borrow_mut().chunks.get_mut(i).map(std::mem::take));
-            Ok(it.array_buffer_from_vec(bytes.unwrap_or_default()))
-        });
-        g.declare("__thaw_child_process_chunk", f, true);
-        let f = self.native(|it, _, a| {
-            let h = it.num(&arg(a, 0)) as u32;
-            let n = TABLE.with(|t| {
-                t.borrow()
-                    .kids
-                    .get(&h)
-                    .map_or(0, |k| k.queued.load(Ordering::SeqCst))
-            });
-            Ok(Value::Number(n as f64))
-        });
-        g.declare("__thaw_child_process_stdin_queued", f, true);
-    }
+/// The bytes of the last typed poll's chunk `i`.
+pub(crate) fn take_chunk(i: usize) -> Vec<u8> {
+    TABLE
+        .with(|t| t.borrow_mut().chunks.get_mut(i).map(std::mem::take))
+        .unwrap_or_default()
+}
+
+/// Bytes queued for the child's stdin and not yet written.
+pub(crate) fn stdin_queued(handle: u32) -> usize {
+    TABLE.with(|t| {
+        t.borrow()
+            .kids
+            .get(&handle)
+            .map_or(0, |k| k.queued.load(Ordering::SeqCst))
+    })
 }
 
 #[cfg(test)]

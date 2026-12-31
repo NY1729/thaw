@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+// what `child.rs` imports from here
+pub(crate) use crate::child_natives::Native;
 use crate::os_native as os;
 use crate::sockets::WATCHES;
 
@@ -43,7 +45,7 @@ pub(crate) fn ret(scope: Scope, rv: &mut v8::ReturnValue, text: &str) {
 
 /// The bytes of a typed array. A TypeError (thrown here, `None`) for anything else, such as an object that only
 /// inherits from `Buffer.prototype`.
-fn bytes_of(scope: Scope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of(scope: Scope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
     let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
         let message = v8::String::new(scope, "argument must be a typed array").unwrap();
         let error = v8::Exception::type_error(scope, message);
@@ -64,7 +66,7 @@ fn window(scope: Scope, args: &v8::FunctionCallbackArguments) -> Option<Vec<u8>>
     Some(bytes.split_off(start))
 }
 
-fn ret_bytes(scope: Scope, rv: &mut v8::ReturnValue, bytes: Vec<u8>) {
+pub(crate) fn ret_bytes(scope: Scope, rv: &mut v8::ReturnValue, bytes: Vec<u8>) {
     let len = bytes.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
@@ -362,6 +364,7 @@ pub(crate) fn pending() -> bool {
         || WATCHES.with(|w| w.borrow().1.iter().any(|w| w.refed))
         || crate::bridge::pending_native()
         || crate::zlib::active_for(crate::node::REALM)
+        || crate::child::active()
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.
@@ -638,8 +641,8 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
             w.min(Duration::from_millis(1))
         }));
     }
-    // a zlib job's thread wakes no fd: the shim's poll collects it
-    let jobs = crate::zlib::active_for(crate::node::REALM);
+    // a zlib job's thread and a child process wake no fd here: the shims' poll collects them
+    let jobs = crate::zlib::active_for(crate::node::REALM) || crate::child::active();
     if jobs {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));

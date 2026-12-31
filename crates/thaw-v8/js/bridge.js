@@ -92,7 +92,10 @@
       const code = typeof e.code === 'string' ? U3 + e.code : '';
       const notes = {};
       for (const key of ['\0id', '\0node']) if (Object.hasOwn(e, key)) notes[key] = e[key];
-      const bag = objectKeys(notes).length ? '\u0005' + JSON.stringify(notes) : '';
+      // its other properties (`error.code = 9`, `status`), as thaw-js's frame_error sends them
+      const own = __thaw_error_properties_json(e);
+      const fields = { ...(own && JSON.parse(own)), ...notes };
+      const bag = objectKeys(fields).length ? '\u0005' + JSON.stringify(fields) : '';
       return U1 + (typeof e.name === 'string' ? e.name : 'Error') + U1 + e.message + code + bag;
     }
     return String(e);

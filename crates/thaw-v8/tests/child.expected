@@ -1,0 +1,18 @@
+spawnSync 3 out err true
+input hello
+execSync sync
+execFileSync a-b
+timeout SIGTERM true
+enoent ENOENT
+execSync status 7
+exec true from-exec oops
+execFile code 4
+cat exit 0
+cat close 0 piped data
+spawned true
+kill true true
+killed close true SIGTERM
+spawn error ENOENT spawn /no/such/bin ENOENT
+bad closed
+inherited
+inherit close 0
