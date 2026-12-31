@@ -272,6 +272,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         // Boxing a native scalar yields a Json value; `===` against
                         // it must go through the Json comparison, not pointer equality.
                         | "__thaw_json_receiver_number"
+                        | "__thaw_json_box_number"
                         | "__thaw_json_receiver_bool"
                         | "__thaw_json_receiver_string"
                         | "__thaw_json_receiver_bigint"

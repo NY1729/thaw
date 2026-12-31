@@ -61,6 +61,19 @@ fn a_repeated_field_read_sees_the_write_between() {
     assert_eq!(compile_and_run(source, "any_repeated_read"), "348\n");
 }
 
+// A number widened to `any` keeps its value; expected output from node.
+#[test]
+fn a_number_boxed_into_any_keeps_its_value() {
+    let source = r##"function main(): void {
+  const values: number[] = [0, -0, 1.5, NaN, Infinity, -Infinity, 9007199254740993, 1e300];
+  let out = "";
+  for (let i = 0; i < values.length; i++) { const n: number = values[i]; const v: any = n; out += String(v) + " " + typeof v + " " + Object.is(v, -0) + " " + JSON.stringify([v]) + ";"; }
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_boxed_number"), "0 number false [0];0 number true [0];1.5 number false [1.5];NaN number false [null];Infinity number false [null];-Infinity number false [null];9007199254740992 number false [9007199254740992];1e+300 number false [1e+300];\n");
+}
+
 // `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
 #[test]
 fn exec_sees_a_subject_that_grew() {

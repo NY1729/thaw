@@ -2428,8 +2428,8 @@ fn bare_call_of_this_function_coerces_default_any_parameter_to_json() {
         .find(|function| function.name == "main")
         .expect("expected lowered main function");
     let body = format!("{:?}", main.body);
-    // A number passed to the closure's physical Json parameter must be boxed and read back as Json.
-    assert!(body.contains("JsonGet"), "bare-call argument was not coerced to Json: {body}");
+    // A number passed to the closure's physical Json parameter must be boxed as Json.
+    assert!(body.contains("__thaw_json_box_number"), "bare-call argument was not coerced to Json: {body}");
 }
 
 #[test]
