@@ -8,7 +8,12 @@
   const U1 = '\u0001', U2 = '\u0002', U3 = '\u0003';
 
   // ----- handles: id = generation * 2^32 + slot + 1; one live id per object; 0 is undefined -----
-  const slots = [], free = [], ids = new Map(), deferred = [];
+  const slots = [], free = [], deferred = [];
+  // A `WeakMap`, not a `Map`: a deleted `Map` entry stays in its hash chain until the whole table is rehashed, so
+  // storing and releasing one object over and over in a large table walks thousands of dead entries each time.
+  // Symbols (registered ones are no `WeakMap` keys) are few.
+  const objectIds = new WeakMap(), symbolIds = new Map();
+  const idsOf = (v) => (typeof v === 'symbol' ? symbolIds : objectIds);
   // [generation, references] per slot, in memory Rust also counts in (handles.rs): most retains and releases never
   // enter V8.
   const chunks = [];
@@ -23,7 +28,7 @@
   const addRef = (index, by) => counts(index)[(index & 0xffff) * 2 + 1] += by;
   const store = (value) => {
     if (isRef(value)) {
-      const id = ids.get(value);
+      const id = idsOf(value).get(value);
       if (id !== undefined) { slotOf(id); addRef((id % 0x100000000) - 1, 1); return id; }
     }
     let index = free.pop();
@@ -32,14 +37,14 @@
     const c = counts(index), at = (index & 0xffff) * 2;
     c[at + 1] = 1;
     const id = c[at] * 0x100000000 + index + 1;
-    if (isRef(value)) ids.set(value, id);
+    if (isRef(value)) idsOf(value).set(value, id);
     return id;
   };
   const value = (id) => (id === 0 ? undefined : slotOf(id)?.value);
   // the last reference is gone (handles.rs counted it down, or `release` below)
   const reclaim = (index) => {
     const slot = slots[index];
-    ids.delete(slot.value);
+    idsOf(slot.value).delete(slot.value);
     slot.value = undefined;
     counts(index)[(index & 0xffff) * 2]++;
     free.push(index);
@@ -308,7 +313,7 @@
       // (a class instance keeps its identity and methods even when it defines `toJSON`, as in thaw-js)
       const proto = Object.getPrototypeOf(v);
       if (!live && (proto === Object.prototype || proto === null) && !isPlain(v) && typeof v.toJSON === 'function') return token(v.toJSON(''), top);
-      if (typeof v === 'function' || ids.has(v) || !isPlain(v)) return note(lease(v));
+      if (typeof v === 'function' || objectIds.has(v) || !isPlain(v)) return note(lease(v));
       const index = push(null);
       seen.set(v, index);
       if (Array.isArray(v)) {
@@ -542,7 +547,7 @@
       if (fastWant === 2) return 0;
       const live = typeof result === 'object' && result !== null && !Array.isArray(result) && !(result instanceof Error) && !isPlain(result) && !(result instanceof Uint8Array) && !(result instanceof ArrayBuffer);
       const liveMembers = liveAny && typeof result === 'object' && result !== null && (result instanceof Uint8Array || Object.values(result).some((x) => typeof x === 'function'));
-      if (((live || liveMembers || typeof result === 'function') && !(date && result instanceof Date)) || ids.has(result) || (bytes && result instanceof Uint8Array)) {
+      if (((live || liveMembers || typeof result === 'function') && !(date && result instanceof Date)) || idsOf(result).has(result) || (bytes && result instanceof Uint8Array)) {
         return JSON.stringify({ __thaw_tjs_handle__: store(result) });
       }
       return JSON.stringify(toJson(result));

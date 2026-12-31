@@ -87,4 +87,19 @@ mod tests {
         assert_eq!(number("release", &[Arg::Num(next as f64)]), Ok(1.0));
         assert!(!super::retain(next));
     }
+
+    /// A dynamic `buffer[i]` loop: one object stored and released over and over while many others are live.
+    #[test]
+    fn restoring_one_object_in_a_large_table_stays_fast() {
+        for _ in 0..20_000 {
+            number("newFunction", &[Arg::Text("[]")]).unwrap();
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..200_000 {
+            let id = number("global", &[Arg::Text("Math")]).unwrap() as u64;
+            assert!(super::release(id));
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+    }
 }
