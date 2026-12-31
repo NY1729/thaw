@@ -567,7 +567,11 @@ impl StorageGraph {
     }
 
     /// `JSON.parse(..)` with the global `JSON`.
+    /// `JSON.parse(..)`, or a literal holding only data, which is the same value written out: both stay native.
     fn is_json_parse_call(&self, value: &Expr) -> bool {
+        if matches!(value, Expr::Array(_) | Expr::Object(_)) {
+            return is_data_literal(value);
+        }
         let Expr::Call(call) = value else { return false };
         let Callee::Expr(callee) = &call.callee else { return false };
         let Expr::Member(member) = callee.as_ref() else { return false };
@@ -3819,4 +3823,27 @@ fn clone_readonly_formals(module: &Module) -> HashSet<(u32, u32)> {
         }
     }
     formals
+}
+
+/// Arrays and plain objects of literals, without holes, spreads, methods or computed keys.
+fn is_data_literal(value: &Expr) -> bool {
+    match value {
+        Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Bool(_) | Lit::Null(_)) => true,
+        Expr::Array(array) => array.elems.iter().all(|element| {
+            element
+                .as_ref()
+                .is_some_and(|element| element.spread.is_none() && is_data_literal(&element.expr))
+        }),
+        Expr::Object(object) => object.props.iter().all(|property| {
+            let PropOrSpread::Prop(property) = property else {
+                return false;
+            };
+            let Prop::KeyValue(property) = property.as_ref() else {
+                return false;
+            };
+            matches!(&property.key, PropName::Ident(name) if name.sym != *"__proto__")
+                && is_data_literal(&property.value)
+        }),
+        _ => false,
+    }
 }

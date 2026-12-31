@@ -501,7 +501,7 @@ fn storage_tracks_inferred_dynamic_field_writes() {
 
 #[test]
 fn storage_preserves_contextual_empty_array_and_any_assignments() {
-    let module = thaw_parser::parse_typescript(r#"function main(): void { const xs: {x: number}[] = []; const exposed: any = xs; const unknown: any = {}; const map: Map<string, number> = unknown; }"#).unwrap();
+    let module = thaw_parser::parse_typescript(r#"function main(): void { const xs: {x: number}[] = []; const exposed: any = xs; const unknown: any = new Object(); const map: Map<string, number> = unknown; }"#).unwrap();
     assert!(lower_module(&module).is_ok());
 }
 
@@ -1501,7 +1501,7 @@ fn storage_resolves_mutually_recursive_interfaces_lazily() {
         })
         .collect();
     let source = format!(
-        "{interfaces} function main(): void {{ const node: T0 = JSON.parse('{{}}'); const all: any = []; all.push(node.f1.f2.list); }}"
+        "{interfaces} function main(): void {{ const node: T0 = JSON.parse('{{}}'); const first = 0; const all: any = [first]; all.push(node.f1.f2.list); }}"
     );
     assert_eq!(storage_allocations(&source), vec![true]);
 }

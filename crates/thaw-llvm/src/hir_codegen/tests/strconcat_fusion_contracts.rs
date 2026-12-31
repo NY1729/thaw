@@ -181,3 +181,19 @@ function churn(): void {
 "##;
     assert_eq!(compile_and_run(source, "array_remove_in_place"), "churn 221148\nforEach-shift s0,s3,s6 | s6,s7 2\nforEach-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nmap-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nfilter-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nforof-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nforof-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nsome-queue s0,s2,s4,s6,ns0,ns4,nns0,nnns0 | ns0,ns2,ns4,ns6,nns0,nns4,nnns0,nnnns0 8\ns0s1s2s3 4\nsort true\ns1,s2,s3,s4,s5,s6,z true\nyzw xyz\nforEach-splice s0,s3,s6 | s6,s7 2\nforof-splice s0,s1,s2,s3 | s0,s1,s2,s3 4\ns2,s3,s4 0 s6,s7 s0,q,r,t,s1,p,s5\n13 2\n");
 }
+
+// data literals typed `any` stay native, and still work as typed values; expected output from node.
+#[test]
+fn a_data_literal_held_in_any_behaves_like_node() {
+    let source = r##"
+function sizeOf(m: Map<string, number>): number { return m.size; }
+function total(xs: number[]): number { let s = 0; for (const x of xs) s += x; return s; }
+function name(p: { name: string }): string { return p.name; }
+function main(): void {
+  const n: any = [1, 2]; console.log(total(n));
+  const p: any = { name: "a" }; console.log(name(p)); const typed: { name: string } = p; typed.name = "b"; console.log(p.name);
+  const xs: number[] = n; xs.push(3); console.log(n.length, JSON.stringify(n));
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_data_literal"), "3\na\nb\n3 [1,2,3]\n");
+}
