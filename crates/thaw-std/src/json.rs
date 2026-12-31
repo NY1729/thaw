@@ -13288,6 +13288,62 @@ pub extern "C" fn thaw_json_array_pop(array: *mut Value) -> *mut Value {
     track_typed_decode_child(leak(popped.unwrap_or_else(napi_undefined_value)))
 }
 
+/// `ToIntegerOrInfinity(relative)` counted from the end when negative, not clamped to the array.
+fn relative_index(relative: f64, length: usize) -> f64 {
+    let index = if relative.is_nan() {
+        0.0
+    } else {
+        relative.trunc()
+    };
+    if index < 0.0 {
+        index + length as f64
+    } else {
+        index
+    }
+}
+
+/// `array.at(index)` of a plain array, without copying it.
+#[no_mangle]
+pub extern "C" fn thaw_json_array_at(array: *mut Value, index: f64) -> *mut Value {
+    let found = match unsafe { array.as_ref() } {
+        Some(Value::Array(items)) => {
+            let at = relative_index(index, shared_array_ref(items).len());
+            (at >= 0.0 && array_has_index(items, at as usize))
+                .then(|| share_element(&shared_array_ref(items)[at as usize]))
+        }
+        _ => None,
+    };
+    track_typed_decode_child(found.unwrap_or_else(|| leak(napi_undefined_value())))
+}
+
+/// `array.slice(start, end)` of a plain array: copies only the range, holes staying holes.
+#[no_mangle]
+pub extern "C" fn thaw_json_array_slice_range(
+    array: *mut Value,
+    start: f64,
+    end: f64,
+) -> *mut Value {
+    let Some(Value::Array(items)) = (unsafe { array.as_ref() }) else {
+        return track_typed_decode_child(leak(Value::shared_array(Vec::new())));
+    };
+    let length = shared_array_ref(items).len();
+    let bound = |relative| relative_index(relative, length).clamp(0.0, length as f64) as usize;
+    let (start, end) = (bound(start), bound(end));
+    let values = (start..end.max(start))
+        // the value, not the slot: a slot's cell is copied on write, which would detach a shared object
+        .map(|index| Slot::from(Value::clone(&shared_array_ref(items)[index])))
+        .collect::<Vec<Slot>>();
+    let holes = (start..end.max(start))
+        .filter(|&index| !array_has_index(items, index))
+        .map(|index| index - start)
+        .collect::<Vec<_>>();
+    let result = Value::shared_array(values);
+    if let (Value::Array(copy), false) = (&result, holes.is_empty()) {
+        mark_array_holes(copy, holes);
+    }
+    track_typed_decode_child(leak(result))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_json(array: *mut Value, value: *mut Value) {
     let Some(value) = (unsafe { value.as_ref() }).cloned() else {

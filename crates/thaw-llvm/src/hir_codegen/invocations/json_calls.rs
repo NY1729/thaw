@@ -1149,6 +1149,20 @@ impl<'ctx> HirCompiler<'ctx> {
                     .basic()
                     .ok_or_else(|| format!("{symbol} returned no value"));
             }
+            "__thaw_json_array_at" | "__thaw_json_array_slice_range" => {
+                let symbol = &name[2..];
+                let mut operands = Vec::with_capacity(args.len());
+                for argument in args {
+                    operands.push(self.compile_expr(argument)?.into());
+                }
+                return self
+                    .builder
+                    .build_call(self.module.get_function(symbol).unwrap(), &operands, "json_array_read")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("{symbol} returned no value"));
+            }
             "__thaw_json_array_push" => {
                 // `array.push(value)` on a plain Json array, in place: no decode of the array to a native copy and
                 // no write-back; the result is the new length

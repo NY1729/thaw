@@ -3532,6 +3532,17 @@ impl<'ctx> HirCompiler<'ctx> {
                 Some(Linkage::External),
             );
         }
+        let f64_type = self.context.f64_type();
+        self.module.add_function(
+            "thaw_json_array_at",
+            i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_json_array_slice_range",
+            i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_json_array_slice",
             i8_ptr.fn_type(&[i8_ptr.into(), self.context.i64_type().into()], false),
