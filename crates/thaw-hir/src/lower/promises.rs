@@ -418,8 +418,14 @@ impl<'a> FnLowerer<'a> {
         });
         let expr = conversion.as_ref().unwrap_or(expr);
         let callback = match expr {
-            Expr::Arrow(arrow) => {
-                let lowered = self.lower_contextual_arrow(arrow, parameter_types, expected_return)?;
+            Expr::Arrow(_) | Expr::Fn(_) => {
+                let lowered = match expr {
+                    Expr::Fn(function) => {
+                        self.lower_function_expression(function, Some((parameter_types, expected_return)))?
+                    }
+                    Expr::Arrow(arrow) => self.lower_contextual_arrow(arrow, parameter_types, expected_return)?,
+                    _ => unreachable!(),
+                };
                 // Storage promotion can hand the callback a `Json` payload while
                 // the arrow annotates a native type (`(v: number) => ..` next
                 // to an `(v: any) => ..` on the same promise): unbox it.
@@ -428,7 +434,8 @@ impl<'a> FnLowerer<'a> {
                     HirType::Function(fixed, _) if fixed.len() == parameter_types.len()
                         && fixed.iter().zip(parameter_types).any(|(physical, supplied)| {
                             supplied == &HirType::Json
-                                && matches!(physical, HirType::F64 | HirType::I64 | HirType::BigInt | HirType::Bool | HirType::Str)
+                                // `JsValue`: an `any` parameter the body writes to is an engine value
+                                && matches!(physical, HirType::F64 | HirType::I64 | HirType::BigInt | HirType::Bool | HirType::Str | HirType::JsValue)
                         })
                 );
                 return if mismatched {
@@ -436,9 +443,6 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     Ok(lowered)
                 };
-            }
-            Expr::Fn(function) => {
-                return self.lower_function_expression(function, Some((parameter_types, expected_return)));
             }
             Expr::Member(member) if self.console_method_value(member).is_some() => {
                 let method = self.console_method_value(member).unwrap_or_default();
