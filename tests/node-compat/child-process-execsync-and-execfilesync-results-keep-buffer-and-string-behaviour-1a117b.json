@@ -1,0 +1,5 @@
+{
+  "name": "child_process execSync and execFileSync results keep Buffer and string behaviour",
+  "expect": "matched",
+  "source": "import { execSync, execFileSync, spawnSync } from 'node:child_process';\nfunction len(text: string): number { return text.length; }\nfunction main(): void {\n  console.log(execSync('printf hi').toString('hex'), execFileSync('printf', ['hi'], {}).toString('hex'), execFileSync('printf', ['hi']).toString('hex'));\n  const text: string = execSync('printf hello', { encoding: 'utf8' });\n  console.log(text, text.length, len(execSync('printf ab', { encoding: 'utf8' })), execSync('printf \" x \"').toString().trim());\n  const r = spawnSync('sh', ['-c', 'exit 3']);\n  console.log(r.status, r.signal, r.status === 3, Object.keys(r));\n  const out: string = spawnSync('printf', ['q'], { encoding: 'utf8' }).stdout;\n  console.log(out + '!', execSync('printf shown', { stdio: 'inherit' }));\n}\n"
+}

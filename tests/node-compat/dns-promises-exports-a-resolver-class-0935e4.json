@@ -1,0 +1,5 @@
+{
+  "name": "dns/promises exports a Resolver class",
+  "expect": "matched",
+  "source": "import { Resolver } from 'node:dns/promises';\nfunction main(): void {\n  const resolver = new Resolver();\n  resolver.setServers(['127.0.0.1:5353']);\n  console.log(resolver.getServers());\n}\n"
+}

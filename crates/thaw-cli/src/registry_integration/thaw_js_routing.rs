@@ -479,11 +479,13 @@ fn thaw_js_keeps_js_value(package: &str) -> bool {
 
 /// Builtin functions whose `JsValue` result stays a live handle although the package is a `node:` builtin:
 /// `readdir*` with `withFileTypes` returns `Dirent` objects whose methods a plain-data copy would lose,
-/// and `duplexPair()` returns two live streams.
+/// `duplexPair()` returns two live streams, and `spawnSync`'s `stdout`/`stderr` are Buffers.
 fn thaw_js_live_result(package: &str, function: &str) -> bool {
     matches!(
         (package, function),
-        ("node:fs" | "node:fs/promises", "readdirSync" | "readdir") | ("node:stream", "duplexPair")
+        ("node:fs" | "node:fs/promises", "readdirSync" | "readdir")
+            | ("node:stream", "duplexPair")
+            | ("node:child_process", "spawnSync")
     )
 }
 
