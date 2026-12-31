@@ -2315,6 +2315,16 @@ pub extern "C" fn thaw_tjs_defer_drain(mark: i64) {
 /// Drop a reference on a handle (the value is released with the last one); returns 1 when it was live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
+    // Native values are also dropped by thread-local destructors at thread exit, possibly after these tables
+    // are gone; `with` would panic there and abort the process.
+    if HANDLES.try_with(|_| ()).is_err()
+        || HANDLE_REFS.try_with(|_| ()).is_err()
+        || HANDLE_GEN.try_with(|_| ()).is_err()
+        || HANDLE_FREE.try_with(|_| ()).is_err()
+        || LIVE_BY_OBJECT.try_with(|_| ()).is_err()
+    {
+        return 0;
+    }
     let index = handle_index(handle);
     let last = HANDLE_REFS.with(|r| match r.borrow_mut().get_mut(index) {
         Some(refs) if *refs > 0 => {
