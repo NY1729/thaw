@@ -711,6 +711,74 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
     })
 }
 
+/// A global or `process` member `text` names that thaw-js has and thaw-v8 lacks (or that cannot work there:
+/// `fetch`/`WebSocket` have no TLS, `WebAssembly`'s async compile never settles).
+// ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
+// thaw-v8 gains them.
+fn v8_gap_name(text: &str) -> Option<&'static str> {
+    const WORDS: [&str; 17] = [
+        "crypto", "Crypto", "SubtleCrypto", "CryptoKey", "atob", "btoa", "performance", "Performance", "PerformanceObserver",
+        "navigator", "Navigator", "ShadowRealm", "WebAssembly", "fetch", "WebSocket", "compileStreaming", "instantiateStreaming",
+    ];
+    const PROCESS: [&str; 30] = [
+        "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
+        "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "hrtime", "initgroups", "kill",
+        "loadEnvFile", "mainModule", "moduleLoadList", "reallyExit", "setUncaughtExceptionCaptureCallback", "setegid",
+        "seteuid", "setgid", "setgroups", "setuid", "stdin", "title", "umask",
+    ];
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let words: std::collections::HashSet<&str> = text.split(|c| !ident(c)).collect();
+    WORDS.into_iter().find(|word| words.contains(word)).or_else(|| {
+        text.match_indices("process.").find_map(|(at, found)| {
+            let member = text[at + found.len()..].split(|c| !ident(c)).next()?;
+            PROCESS.into_iter().find(|name| *name == member)
+        })
+    })
+}
+
+/// Whether the program's own code can hand the engine text the build does not see: `eval`, `Function(..)`, or a
+/// `loadScript` of anything but one string literal. Such text cannot be checked, so it runs on thaw-js.
+fn v8_unseen_script(source: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let function = |(at, _): (usize, &str)| !source[..at].ends_with(ident);
+    if source.split(|c| !ident(c)).any(|word| word == "eval") || source.match_indices("Function(").any(function) {
+        return true;
+    }
+    source.match_indices("loadScript").any(|(at, found)| {
+        let Some(argument) = source[at + found.len()..].trim_start().strip_prefix('(') else {
+            return false; // the import or a mention, not a call
+        };
+        let argument = argument.trim_start();
+        let Some(quote) = argument.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else {
+            return true;
+        };
+        let mut chars = argument[1..].char_indices();
+        while let Some((end, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if quote == '`' && argument[1 + end..].starts_with("${") {
+                return true;
+            } else if c == quote {
+                return !argument[2 + end..].trim_start().trim_start_matches(',').trim_start().starts_with(')');
+            }
+        }
+        true
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn default_engine_needs_to_see_every_script() {
+    assert!(!v8_unseen_script("loadScript(`globalThis.f = (a) => a + 1;`);\nloadScript('x = \\'y\\'',);"));
+    assert!(!v8_unseen_script("isFunction(x)"));
+    for unseen in ["loadScript(code)", "loadScript(`a ${b}`)", "loadScript('a' + b)", "callDynamic('eval', x)", "new Function(s)"] {
+        assert!(v8_unseen_script(unseen), "{unseen}");
+    }
+    assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), Some("crypto"));
+    assert_eq!(v8_gap_name("process.hrtime.bigint()"), Some("hrtime"));
+    assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
+}
+
 /// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
 fn v8_fallback_reason(available: bool, napi: bool, static_link: bool, missing: &[&str], ir: impl FnOnce() -> String) -> Option<String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -1536,6 +1604,15 @@ fn build_with_native_mode_routed(
             if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {
                 v8_lacks.push("a package that is a plain script");
             }
+            let own = module_graph::module_sources(input, &user_source)?;
+            if own.iter().any(|source| v8_unseen_script(source)) {
+                v8_lacks.push("a script that is only known at run time (eval, Function, loadScript of a non-literal)");
+            }
+            // the node:* bundles are covered by `needs-thaw-js`: their other mentions are guarded or rare paths
+            let packages = compiler.thaw_js_bundles().iter().filter(|(name, _)| !name.starts_with("node:")).map(|(_, bundle)| bundle);
+            if let Some(name) = own.iter().chain(packages).find_map(|text| v8_gap_name(text)) {
+                v8_lacks.push(name);
+            }
             let reason = v8_fallback_reason(v8_runtime_available(), uses_napi, static_link, &v8_lacks, || compiler.print_to_string());
             match reason {
                 // the callbacks were moved into JavaScript for V8: compile the program as written instead
@@ -1559,9 +1636,8 @@ fn build_with_native_mode_routed(
         runtime_features.retain(|f| *f == "intl");
     }
     let other_features = runtime_features.iter().any(|f| *f != "intl");
-    // V8 is ~50 MB: `--engine=v8` links it as a shared library (unless `--static`); a default build stays one
-    // self-contained file.
-    let shared_rt = shared_rt || (forced == Some(true) && compiler.uses_thaw_js() && !static_link);
+    // V8 is ~50 MB: a V8 program links it as a shared library unless `--static` asks otherwise.
+    let shared_rt = shared_rt || (v8 && compiler.uses_thaw_js() && !static_link);
     let rt_variant = if shared_rt && !static_link && !uses_napi && lib_mode.is_none() {
         shared_rt_variant(needs_intl, other_features, forced_variant)?
     } else {

@@ -246,10 +246,10 @@ jobs:
           (cd "$RUNNER_TEMP/package" && $thaw_bin build probe.ts -o probe --engine=v8 2> build.log)
           grep -F '1 callback(s) run as JavaScript' "$RUNNER_TEMP/package/build.log"
           test "$(timeout 30 "$RUNNER_TEMP/package/probe")" = "$(printf '42\n21')"
-          # no --engine: V8 where it serves the program, as one self-contained file
+          # no --engine: V8 where it serves the program, linked like --engine=v8
           (cd "$RUNNER_TEMP/package" && $thaw_bin build probe.ts -o default)
           grep -aqF '"engine":"v8"' "$RUNNER_TEMP/package/default"
-          ! ldd "$RUNNER_TEMP/package/default" | grep -F thaw
+          ldd "$RUNNER_TEMP/package/default" | grep -F libthaw_rt_v8
           test "$(timeout 30 "$RUNNER_TEMP/package/default")" = "$(printf '42\n21')"
           # the deployed form: the runtime library beside the program, the build cache out of reach
           mkdir "$RUNNER_TEMP/bundle"

@@ -2588,6 +2588,16 @@ pub fn runtime_features(
     entry: &Path,
     source: &str,
 ) -> Result<std::collections::BTreeSet<&'static str>, String> {
+    Ok(module_sources(entry, source)?
+        .iter()
+        .flat_map(|source| thaw_bridge::required_runtime_features(source))
+        .collect())
+}
+
+/// The text of every user module of the program. Type-only modules are included: they retain their declarations and
+/// function bodies for type resolution, so code generation may still need their runtime symbols even though their
+/// initializers are not executed.
+pub fn module_sources(entry: &Path, source: &str) -> Result<Vec<String>, String> {
     let mut modules = Vec::new();
     load_module(
         entry.canonicalize().map_err(|error| error.to_string())?,
@@ -2597,13 +2607,7 @@ pub fn runtime_features(
         &mut HashMap::new(),
         &mut HashSet::new(),
     )?;
-    Ok(modules
-        .iter()
-        // Type-only modules retain their declarations and function bodies
-        // for type resolution, so code generation may still need their
-        // runtime symbols even though their initializers are not executed.
-        .flat_map(|module| thaw_bridge::required_runtime_features(&module.source))
-        .collect())
+    Ok(modules.into_iter().map(|module| module.source).collect())
 }
 
 /// The same resolved user-module paths consumed by the build, for `dev`'s
