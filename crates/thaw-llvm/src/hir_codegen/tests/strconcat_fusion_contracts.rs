@@ -137,3 +137,21 @@ fn numeric_reads_between_appends_leave_copies_alone() {
 "##;
     assert_eq!(compile_and_run(source, "append_numeric_reads"), "10122 2,16,35,56,77,98 a0a1a2a3a4a5a6a7a8a9a10a11a12a13a14\n");
 }
+
+// length and element reads of a byte view held in `any`; expected output from node.
+#[test]
+fn reading_a_byte_view_through_any_matches_node() {
+    let source = r##"
+function main(): void {
+  const b: any = Buffer.from([5, 250, 0, 7]);
+  let out: string[] = [];
+  for (let i = 0; i < b.length; i++) out.push(String(b[i]));
+  out.push(String(b.length), String(b["1"]), String(b[9]), String(b[-1]), String(b.nothing), String(b.byteLength));
+  const f: any = new Float64Array([1.5, -2]); out.push(String(f.length), String(f[0]), String(f["1"]), String(f[2]));
+  const g: any = new BigInt64Array(2); out.push(String(g.length), String(g[1]));
+  const e: any = Buffer.alloc(0); out.push(String(e.length), String(e[0]), String(b.subarray(1, 3).length));
+  console.log(out.join("|"));
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_byte_view_reads"), "5|250|0|7|4|250|undefined|undefined|undefined|4|2|1.5|-2|undefined|2|0|0|undefined|2\n");
+}

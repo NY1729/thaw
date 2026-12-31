@@ -9537,6 +9537,27 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Some(unit) = array_index_key(key).and_then(|i| string_index_value(value, i as usize)) {
         return track_typed_decode_child(leak(unit));
     }
+    // a byte view answers without copying itself into an array first
+    if let Value::Bytes(bytes) = value {
+        let result = if key == b"length" {
+            Value::Number((bytes.len() as u64).into())
+        } else if let Some(index) = array_index_key(key) {
+            let index = index as usize;
+            let elem = match bytes.typed {
+                0 => bytes.bytes().get(index).map(|&byte| Ok(f64::from(byte))),
+                _ if index < bytes.len() => bytes.typed_elem(index),
+                _ => None,
+            };
+            match elem {
+                Some(Ok(number)) => number_value(number),
+                Some(Err(digits)) => Value::BigInt(digits),
+                None => napi_undefined_value(),
+            }
+        } else {
+            json_get_with_prototype(value, key)
+        };
+        return track_typed_decode_child(leak(result));
+    }
     let result = match json_array_or_buffer_data(value) {
         Some(items) if key == b"length" => Value::Number((items.len() as u64).into()),
         Some(_)
@@ -14432,6 +14453,9 @@ pub extern "C" fn thaw_json_array_length(value: *mut Value) -> i64 {
             return 0;
         }
         return length as i64;
+    }
+    if let Value::Bytes(bytes) = value {
+        return bytes.len() as i64;
     }
     if let Value::Bytes(bytes) = value {
         return bytes.len() as i64;
