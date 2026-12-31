@@ -77,3 +77,17 @@ fn exec_sees_a_subject_that_grew() {
 "##;
     assert_eq!(compile_and_run(source, "exec_grown_subject"), "40 1:117:120;41 0:120:125;42 1:125:130;\n");
 }
+
+// One read site sees objects of several layouts, one with its own table, and non-objects; expected output from node.
+#[test]
+fn a_cached_field_read_follows_the_layout_it_is_given() {
+    let source = r##"function main(): void {
+const items: any = JSON.parse('[{"a":1,"b":2},{"b":3,"a":4},{"c":0},{"a":5,"a2":1,"a3":1,"a4":1,"a5":1,"a6":1,"a7":1,"a8":1,"a9":1},"str",[1],7]');
+let out = "";
+for (let round = 0; round < 2; round++) for (let i = 0; i < items.length; i++) { const v = items[i]; const a: any = v.a; out += String(a) + ","; }
+const o: any = JSON.parse('{"x":0,"a":1}'); for (let i = 0; i < 3; i++) { const a: any = o.a; out += String(a) + ";"; if (i === 0) delete o.x; else o.a = "n"; }
+console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_cached_read"), "1,4,undefined,5,undefined,undefined,undefined,1,4,undefined,5,undefined,undefined,undefined,1;1;n;\n");
+}
