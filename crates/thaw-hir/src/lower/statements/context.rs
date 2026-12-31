@@ -133,6 +133,7 @@ impl<'a> FnLowerer<'a> {
             class_method_view_made: false,
             accessor_projection_depth: 0,
             omit_view_writers: false,
+            any_predicate_source: None,
             member_receiver_bindings: HashSet::new(),
             called_bindings: HashSet::new(),
             assigned_later: HashSet::new(),
