@@ -8035,7 +8035,8 @@ impl<'a> FnLowerer<'a> {
         };
         let walked = self.lower_native_instance_builtin_unchecked(&walked_member, property, &walked_call)?;
         let walked = self.coerce_to_declared(&HirType::Json, walked)?;
-        let live_type = self.infer_expr_type(&live)?;
+        // the result stays `Json` whatever `live` was typed: the walk's boolean is no engine value, so it cannot
+        // be turned into the `JsValue` a live call in argument position has
         let live = self.coerce_to_declared(&HirType::Json, live)?;
         let json = HirExpr::Var(json_name.to_string());
         let is_array = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_array".into())), vec![json.clone()]);
@@ -8045,8 +8046,7 @@ impl<'a> FnLowerer<'a> {
             Self::strict_if(has_handle, HirExpr::Lit(HirLit::Bool(false)), HirExpr::Lit(HirLit::Bool(true))),
             HirExpr::Lit(HirLit::Bool(false)),
         );
-        let result = HirExpr::Conditional(Box::new(plain), Box::new(walked), Box::new(live), HirType::Json);
-        self.coerce_to_declared(&live_type, result)
+        Ok(HirExpr::Conditional(Box::new(plain), Box::new(walked), Box::new(live), HirType::Json))
     }
 
     fn lower_json_includes_method_call(
