@@ -545,10 +545,9 @@ pub unsafe extern "C" fn thaw_regex_split(value: *const c_char, source: *const c
         let mut search = 0;
         while search < text.len() {
             let Some(matched) = compiled_match(regex, &text, &flags, search) else { break };
-            if matched.start != search {
-                search = advance_string_index(&text, search, &flags);
-                continue;
-            }
+            // nothing matches before `matched.start`, so trying each position up to it would only repeat this search
+            if matched.start >= text.len() { break; }
+            search = matched.start;
             if matched.end == previous {
                 search = advance_string_index(&text, search, &flags);
                 continue;
