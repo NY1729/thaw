@@ -153,6 +153,23 @@ function main(): void {
     assert_eq!(compile_and_run(source, "regex_split_positions"), "[\"a\",\"b\",\"c\\n\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"c\\n\",\"3\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\",\"333d\\r\",\"\",\"x😀y é\"]\n[\"a1b22c\",\"333d\",\"\",\"x😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"3\",\"3\",\"3\",\"d\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"\",\"1\",\"22\",\"\\n333\",\"\\r\\n\\n\",\"😀\",\" é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"😀\",\"y\",\" \",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a\",\"b\",\"\",\"c\\n\",\"\",\"\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"b\",\"\"]\n[]\n[\"\"]\n[\"\",\"\",\"\",\"\"]\n[\"abc\"]\n[\"a1b22c\\n333d\\r\\n\\nx\",\"😀\",\"y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx\\ud83d\",\"y é\"]\n");
 }
 
+// spread, Array.from and Array.fromAsync append each yielded value; expected output from node.
+#[test]
+fn collecting_generators_into_arrays_matches_node() {
+    let source = r##"
+function* g(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
+async function* ag(n: number): AsyncGenerator<string> { for (let i = 0; i < n; i++) yield "v" + i; }
+async function run(): Promise<void> {
+  const a = [...g(5), ...g(0), 9, ...g(3)]; console.log(a.join(","), a.length);
+  console.log(Array.from(g(4)).join(","), [...g(20000)].length);
+  console.log((await Array.fromAsync(ag(4))).join(","));
+  console.log((await Array.fromAsync([Promise.resolve(1), Promise.resolve(2)])).join(","));
+}
+function main(): void { run(); }
+"##;
+    assert_eq!(compile_and_run(source, "generator_collect"), "0,1,2,3,4,9,0,1,2 9\n0,1,2,3 20000\nv0,v1,v2,v3\n1,2\n");
+}
+
 // pop/shift/splice shorten the buffer in place: callbacks that shrink the array they walk, aliases, and a queue
 // that lives through many arena resets. Expected output from node.
 #[test]

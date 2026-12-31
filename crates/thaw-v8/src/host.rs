@@ -197,6 +197,19 @@ pub(crate) fn install(scope: Scope) {
             let order = match x[ss.min(x.len())..][..n].cmp(&y[ts.min(y.len())..][..n]) { std::cmp::Ordering::Equal => sl.cmp(&tl), o => o };
             r.set_double(order as i8 as f64);
         }
+        "__thaw_is_proxy" => |s, a, r| { r.set_bool(a.get(0).is_proxy()); }
+        "__thaw_random_fill" => |s, a, r| {
+            let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(a.get(0)) else { return };
+            let len = view.byte_length();
+            let data = view.data().cast::<u8>();
+            // SAFETY: the view's `len` bytes are live while the call runs; getrandom writes at most `len - at`.
+            let mut at = 0;
+            while at < len {
+                let n = unsafe { libc::getrandom(data.add(at).cast(), len - at, 0) };
+                if n <= 0 { break; }
+                at += n as usize;
+            }
+        }
         "__timer_add" => |s, a, r| {
             let Ok(f) = v8::Local::<v8::Function>::try_from(a.get(0)) else { return };
             let run = v8::Global::new(s, f);

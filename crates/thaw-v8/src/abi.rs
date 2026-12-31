@@ -174,9 +174,11 @@ pub extern "C" fn thaw_tjs_release_all_handles() -> u64 {
     bridge::number("releaseAll", &[]).unwrap_or(0.0) as u64
 }
 
-/// ponytail: released when the async callback bridge exists; only it calls this.
+/// The reference rides in the wire an async callback is about to return: dropped once the script decoded it.
 #[no_mangle]
-pub extern "C" fn thaw_tjs_release_after_decode(_handle: i64) {}
+pub extern "C" fn thaw_tjs_release_after_decode(handle: i64) {
+    bridge::release_after_decode(handle as u64);
+}
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_defer_mark() -> i64 {
@@ -327,9 +329,8 @@ pub unsafe extern "C" fn thaw_tjs_intern_native_object(
     candidate: u64,
 ) -> HandleResult {
     texts!(handle, layout);
-    // ponytail: the object stays rooted for the process, so its address is never reused under a live wrapper;
-    // release it from a V8 weak finalizer if servers show the growth.
-    std::mem::forget(thaw_arena::ArenaRoot::new(pointer as usize));
+    // rooted while a wrapper lives, so its address is never reused under one
+    bridge::root_native(pointer as usize);
     handle(bridge::number(
         "internNative",
         &[

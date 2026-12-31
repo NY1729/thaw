@@ -102,3 +102,112 @@ res 7 200 OK "done" undefined undefined undefined
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// `write`/`end` through an `any` response take callbacks, byte chunks and bad chunk types like a typed one.
+// Expected output from node 22.
+#[test]
+fn http_any_response_write_and_end_match_node() {
+    for (name, source, expected) in [
+        (
+            "w_repro",
+            r###"
+import http from 'node:http';
+function wrap(f: any): any { return f; }
+function main(): void {
+  const server = http.createServer(wrap((req: any, res: any) => {
+    res.end('testing', () => console.log('cb1'));
+    res.end((err: any) => console.log('cb2', err.code));
+    res.on('error', (e: any) => console.log('error', e.code));
+    res.end('end', (e: any) => console.log('cb3', e.code));
+    res.on('finish', () => { console.log('finish'); res.end((e: any) => { console.log('cb4', e.code); server.close(); }); });
+  }));
+  server.listen(0, () => {
+    const a: any = server.address();
+    http.get({ port: a.port }, (r: any) => { r.on('data', (c: any) => console.log(String(c))); });
+  });
+}
+"###,
+            r###"cb2 ERR_STREAM_ALREADY_FINISHED
+cb1
+finish
+cb4 ERR_STREAM_ALREADY_FINISHED
+cb3 ERR_STREAM_WRITE_AFTER_END
+error ERR_STREAM_WRITE_AFTER_END
+testing
+"###,
+        ),
+        (
+            "w_types",
+            r###"
+import http from 'node:http';
+function wrap(f: any): any { return f; }
+function main(): void {
+  const server = http.createServer(wrap((req: any, res: any) => {
+    try { res.write(5); console.log('no throw'); } catch (e: any) { console.log(e.code); }
+    try { res.end({}); console.log('no throw'); } catch (e: any) { console.log(e.code); }
+    try { res.write(null); console.log('no throw'); } catch (e: any) { console.log(e.code); }
+    res.end();
+    server.close();
+  }));
+  server.listen(0, () => {
+    const a: any = server.address();
+    http.get({ port: a.port }, (r: any) => { r.on('data', (c: any) => console.log(String(c))); });
+  });
+}
+"###,
+            r###"ERR_INVALID_ARG_TYPE
+ERR_INVALID_ARG_TYPE
+ERR_STREAM_NULL_VALUES
+"###,
+        ),
+        (
+            "w_more",
+            r###"
+import http from 'node:http';
+function wrap(f: any): any { return f; }
+function main(): void {
+  const server = http.createServer(wrap((req: any, res: any) => {
+    res.write('a');
+    res.write('b', () => console.log('w1'));
+    res.write(Buffer.from('c'));
+    res.write(Buffer.from('d'), () => console.log('w2'));
+    res.write('e', 'utf8');
+    res.write('f', 'utf8', () => console.log('w3'));
+    res.end(Buffer.from('g'), () => { console.log('end'); server.close(); });
+  }));
+  server.listen(0, () => {
+    const a: any = server.address();
+    http.get({ port: a.port }, (r: any) => { let body = ''; r.on('data', (c: any) => { body += String(c); }); r.on('end', () => console.log(body)); });
+  });
+}
+"###,
+            r###"w1
+w2
+w3
+end
+abcdefg
+"###,
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!("thaw-cli-http_any_{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.ts");
+        std::fs::write(&entry, source).unwrap();
+        let output = dir.join("app");
+        build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
+        // `finish` against the write-after-end reports depends on when the socket flushes: compare the lines
+        let sorted = |text: &str| {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(
+            sorted(&String::from_utf8_lossy(&result.stdout)),
+            sorted(expected),
+            "{name}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
