@@ -62,7 +62,10 @@
   const describe = (e) => {
     if (typeof e === 'object' && e !== null && typeof e.message === 'string') {
       const code = typeof e.code === 'string' ? U3 + e.code : '';
-      return U1 + (typeof e.name === 'string' ? e.name : 'Error') + U1 + e.message + code;
+      const notes = {};
+      for (const key of ['\0id', '\0node']) if (Object.hasOwn(e, key)) notes[key] = e[key];
+      const bag = Object.keys(notes).length ? '\u0005' + JSON.stringify(notes) : '';
+      return U1 + (typeof e.name === 'string' ? e.name : 'Error') + U1 + e.message + code + bag;
     }
     return String(e);
   };
@@ -99,7 +102,12 @@
     if (error.name !== name) Object.defineProperty(error, 'name', { value: name, writable: true, configurable: true });
     if (code !== undefined) error.code = code;
     for (const [k, v] of Object.entries(fields)) if (k[0] !== '\0') error[k] = v;
-    if (id >= 1) natives.set(id, new WeakRef(error));
+    if (fields['\0node']) __thaw_node_code(error, error.code);
+    if (id >= 1) {
+      natives.set(id, new WeakRef(error));
+      // hidden, as thaw-js's: compiled code compares the object with its own Error by this
+      Object.defineProperty(error, '\0id', { value: id, configurable: true });
+    }
     return error;
   };
 
@@ -246,7 +254,9 @@
         if (v instanceof Uint8Array) return note({ r: push(Buffer.isBuffer(v) ? { b: Array.from(v) } : { b: Array.from(v), k: 'Uint8Array' }) });
         return note(lease(v));
       }
-      if (!live && typeof v !== 'function' && !isPlain(v) && typeof v.toJSON === 'function' && !(v instanceof Date)) return token(v.toJSON(''), top);
+      // (a class instance keeps its identity and methods even when it defines `toJSON`, as in thaw-js)
+      const proto = Object.getPrototypeOf(v);
+      if (!live && (proto === Object.prototype || proto === null) && !isPlain(v) && typeof v.toJSON === 'function') return token(v.toJSON(''), top);
       if (typeof v === 'function' || ids.has(v) || !isPlain(v)) return note(lease(v));
       const index = push(null);
       seen.set(v, index);
@@ -553,7 +563,7 @@
   // ----- host queries -----
   const flag = (b) => (b ? '1' : '0');
   const numberText = (v) => (typeof v === 'bigint' ? String(v) : Object.is(v, -0) ? '-0' : String(Number(v)));
-  const mustStayLive = (v) => v instanceof ArrayBuffer || v instanceof Map || v instanceof Set || v instanceof RegExp || (ArrayBuffer.isView(v) && !Buffer.isBuffer(v));
+  const mustStayLive = (v) => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || v instanceof Map || v instanceof Set || v instanceof RegExp || (ArrayBuffer.isView(v) && !Buffer.isBuffer(v));
   const query = (handle, op) => {
     const v = value(handle);
     switch (op) {
@@ -593,7 +603,7 @@
       case 28: return '{}';
       case 29: return flag(mustStayLive(v));
       case 30: return flag(typeof v === 'object' && v !== null && isPlain(v));
-      case 31: return v instanceof ArrayBuffer ? JSON.stringify(Array.from(new Uint8Array(v))) : 'null';
+      case 31: return v instanceof ArrayBuffer || v instanceof SharedArrayBuffer ? JSON.stringify(Array.from(new Uint8Array(v))) : 'null';
       case 32: return Object.prototype.toString.call(v).slice(8, -1);
       case 33: return JSON.stringify(Array.isArray(v) ? [...v.keys()].filter((i) => !(i in v)) : []);
       case 34: return JSON.stringify(v) ?? 'null';

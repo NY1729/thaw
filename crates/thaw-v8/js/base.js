@@ -259,7 +259,25 @@ globalThis.__thaw_ta_nsub = function (start, end) {
   return Object.setPrototypeOf(new Uint8Array(this.buffer, this.byteOffset + s, Math.max(e - s, 0)), Object.getPrototypeOf(this));
 };
 globalThis.__thaw_brand = (v) => Object.prototype.toString.call(v).slice(8, -1);
-globalThis.__thaw_node_code = (error, code) => { error.code = code; return error; };
+// as thaw-js: the hidden flag of a runtime-made Node error makes `String(error)` print `Name [CODE]: message`
+globalThis.__thaw_node_code = (error, code) => {
+  error.code = code;
+  Object.defineProperty(error, '\0node', { value: '1', configurable: true });
+  return code;
+};
+{
+  const toString = Error.prototype.toString;
+  Object.defineProperty(Error.prototype, 'toString', {
+    value: {
+      toString() {
+        const text = toString.call(this), code = Object.hasOwn(this, '\0node') ? this.code : undefined;
+        if (typeof code !== 'string' || !code.startsWith('ERR_')) return text;
+        const name = String(this.name);
+        return `${name} [${code}]${text.slice(name.length)}`;
+      },
+    }.toString,
+  });
+}
 
 // the header-text natives of thaw-js's web/http_native.rs, in script; a null parse takes node:http's own path
 globalThis.__thaw_http_parse_head = () => null;
