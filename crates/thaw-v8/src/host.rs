@@ -415,6 +415,14 @@ type Rejection = (v8::Global<v8::Promise>, v8::Global<v8::Value>);
 thread_local! {
     /// Script promises rejected with no handler, oldest first.
     static REJECTED: RefCell<Vec<Rejection>> = const { RefCell::new(Vec::new()) };
+    /// Reported promises that got a handler since, for `rejectionHandled`.
+    static HANDLED: RefCell<Vec<v8::Global<v8::Promise>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks a promise reported as unhandled.
+fn reported<'s>(scope: &v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, "thaw:reported-rejection");
+    v8::Private::for_api(scope, name)
 }
 
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
@@ -432,8 +440,14 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
             REJECTED.with(|r| r.borrow_mut().push(entry));
         }
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            let key = reported(scope);
+            let was_reported = promise.has_private(scope, key) == Some(true);
             let promise = v8::Global::new(scope, promise);
-            REJECTED.with(|r| r.borrow_mut().retain(|(p, _)| *p != promise));
+            if was_reported {
+                HANDLED.with(|h| h.borrow_mut().push(promise));
+            } else {
+                REJECTED.with(|r| r.borrow_mut().retain(|(p, _)| *p != promise));
+            }
         }
         _ => {}
     }
@@ -451,6 +465,20 @@ fn report_rejections(scope: Scope) -> bool {
         return false;
     }
     let mut any = false;
+    for promise in HANDLED.take() {
+        any = true;
+        let Some(report) = global_function(scope, "__thaw_rejection_handled") else {
+            break;
+        };
+        v8::scope!(let inner, scope);
+        v8::tc_scope!(let tc, inner);
+        let report = v8::Local::new(tc, &report);
+        let this = v8::undefined(tc).into();
+        let promise = v8::Local::new(tc, &promise).into();
+        if report.call(tc, this, &[promise]).is_none() {
+            thrown_in_loop(tc);
+        }
+    }
     // one at a time: a listener may handle a later one
     while EXIT.get().is_none() {
         let Some((promise, reason)) = REJECTED.with(|r| {
@@ -470,10 +498,11 @@ fn report_rejections(scope: Scope) -> bool {
         else {
             break;
         };
-        let args = [
-            v8::Local::new(tc, &reason),
-            v8::Local::new(tc, &promise).into(),
-        ];
+        let promise = v8::Local::new(tc, &promise);
+        let key = reported(tc);
+        let yes = v8::Boolean::new(tc, true).into();
+        promise.set_private(tc, key, yes);
+        let args = [v8::Local::new(tc, &reason), promise.into()];
         match report.call(tc, global.into(), &args) {
             // the error nothing took
             Some(left) if !left.is_undefined() => {
