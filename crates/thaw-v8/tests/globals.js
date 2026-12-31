@@ -16,6 +16,12 @@ ac.signal.addEventListener('abort', () => say('aborted'));
 ac.abort();
 say(new TextDecoder().decode(new TextEncoder().encode('é€')), structuredCloneOk());
 function structuredCloneOk() { return typeof Blob === 'function' && typeof ReadableStream === 'function' && typeof DOMException === 'function'; }
+say(typeof process.stdout.on, typeof process.stdout.once, typeof process.stdout.emit, typeof WebSocket, structuredClone(new Map([[1, new Date(5)]])).get(1).getTime());
+try { structuredClone(new Proxy({}, {})); } catch (e) { say(e.name); }
+let ported;
+const channel = new MessageChannel();
+channel.port1.onmessage = (e) => { ported = e.data.a; channel.port1.close(); };
+channel.port2.postMessage({ a: 'port' });
 const res = new Response(JSON.stringify({ n: 1 }), { status: 201, headers: { 'content-type': 'application/json' } });
 const req = new Request('http://x.test/p', { method: 'POST', body: 'body' });
 res.json().then((j) => say('json', j.n, res.status, res.ok));
@@ -37,5 +43,12 @@ const idle = setInterval(() => { idles++; idle._idleTimeout = -1; }, 1);
 setTimeout(() => huge++, 2 ** 31);
 try { new TextDecoder('utf-8\u00a0'); } catch (e) { say(e.name, e.code); }
 try { Buffer.prototype.toString.call(Object.create(Buffer.prototype)); } catch (e) { say(e.name); }
-setTimeout(() => say(order.join(), ticks, repeats, idles, huge), 30);
+setTimeout(() => say(order.join(), ticks, repeats, idles, huge, ported), 30);
+// an unhandled rejection is reported after the drain, unless it got a handler in the same tick
+process.on('unhandledRejection', (r, p) => say('unhandled', r, p instanceof Promise));
+setTimeout(() => {
+  const late = Promise.reject('late');
+  queueMicrotask(() => late.catch(() => {}));
+  Promise.reject('lost');
+}, 40);
 globalThis.report = () => out.join('\n');

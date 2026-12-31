@@ -292,7 +292,7 @@ impl<'a> FnLowerer<'a> {
                     // just read it) before calling again, exactly like
                     // `for...of`'s `resume_generator`/`.next()`'s own
                     // dispatch already do via `__thaw_array_shift`. Reading
-                    // via `ArrayConcat` alone (the original, buggy version
+                    // appending alone (the original, buggy version
                     // of this fix) never drained it, leaving `values`
                     // permanently non-empty after the first yield and
                     // hanging forever, re-yielding the same first value on
@@ -306,15 +306,9 @@ impl<'a> FnLowerer<'a> {
                             vec![HirExpr::Var(chunk.clone())],
                         ),
                     ),
-                    HirStmt::Expr(HirExpr::Assign(
-                        output.clone(),
-                        Box::new(HirExpr::ArrayConcat(
-                            vec![
-                                HirExpr::Var(output.clone()),
-                                HirExpr::ArrayLit(vec![HirExpr::Var(value.clone())]),
-                            ],
-                            element.clone(),
-                        )),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_array_push".into())),
+                        vec![HirExpr::Var(output.clone()), HirExpr::Var(value.clone())],
                     )),
                 ],
             ),
@@ -436,15 +430,9 @@ impl<'a> FnLowerer<'a> {
                             vec![HirExpr::Var(chunk.clone())],
                         ),
                     ),
-                    HirStmt::Expr(HirExpr::Assign(
-                        output.clone(),
-                        Box::new(HirExpr::ArrayConcat(
-                            vec![
-                                HirExpr::Var(output.clone()),
-                                HirExpr::ArrayLit(vec![HirExpr::Var(value.clone())]),
-                            ],
-                            element.clone(),
-                        )),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_array_push".into())),
+                        vec![HirExpr::Var(output.clone()), HirExpr::Var(value.clone())],
                     )),
                 ],
             ),
@@ -604,15 +592,9 @@ impl<'a> FnLowerer<'a> {
                             resolved.clone(),
                         ),
                     ),
-                    HirStmt::Expr(HirExpr::Assign(
-                        output.clone(),
-                        Box::new(HirExpr::ArrayConcat(
-                            vec![
-                                HirExpr::Var(output.clone()),
-                                HirExpr::ArrayLit(vec![HirExpr::Var(value.clone())]),
-                            ],
-                            resolved.clone(),
-                        )),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_array_push".into())),
+                        vec![HirExpr::Var(output.clone()), HirExpr::Var(value.clone())],
                     )),
                     HirStmt::Expr(HirExpr::Assign(
                         index.clone(),
@@ -722,15 +704,9 @@ impl<'a> FnLowerer<'a> {
                             element_type.clone(),
                         ))),
                     ),
-                    HirStmt::Expr(HirExpr::Assign(
-                        output.clone(),
-                        Box::new(HirExpr::ArrayConcat(
-                            vec![
-                                HirExpr::Var(output.clone()),
-                                HirExpr::ArrayLit(vec![HirExpr::Var(value.clone())]),
-                            ],
-                            resolved.clone(),
-                        )),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_array_push".into())),
+                        vec![HirExpr::Var(output.clone()), HirExpr::Var(value.clone())],
                     )),
                     HirStmt::Expr(HirExpr::Assign(
                         index.clone(),

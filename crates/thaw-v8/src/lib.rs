@@ -90,6 +90,7 @@ impl Runtime {
             params.snapshot_blob(SNAPSHOT.into())
         });
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_promise_reject_callback(host::promise_rejected);
         let (context, bridge) = {
             v8::scope!(let handles, &mut isolate);
             let context = v8::Context::new(handles, Default::default());
@@ -225,6 +226,23 @@ mod tests {
         let expected = include_str!("../tests/globals.expected").trim_end();
         let got: serde_free::Text = serde_free::root_string(&out);
         assert_eq!(got.0, expected);
+    }
+
+    #[test]
+    fn websocket_handshake_hash_is_sha1() {
+        super::load(
+            "const out = new Uint8Array(20); __thaw_hash('sha1', new TextEncoder().encode('a'.repeat(64) + 'bc'), out);
+             if (Buffer.from(out).toString('hex') !== '28a94efdbe5a95150dc21e0856cb31546dd87433') throw new Error(Buffer.from(out).toString('hex'));",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dns_lookup_answers_and_fails_as_thaw_js_does() {
+        super::load(
+            "if (!JSON.parse(__thaw_dns_lookup('localhost')).ok || JSON.parse(__thaw_dns_lookup('*'.repeat(64))).ok) throw new Error('dns');",
+        )
+        .unwrap();
     }
 
     /// The one string a wire result holds, without a JSON crate.

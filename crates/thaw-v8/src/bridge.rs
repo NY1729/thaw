@@ -2,7 +2,10 @@
 //! compiled callbacks from it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::host::{natives, ret};
 
@@ -49,7 +52,15 @@ struct HostSymbol {
 }
 
 thread_local! {
-    static CALLBACKS: RefCell<Vec<Callback>> = RefCell::default();
+    /// Each with the pin on its closure environment; `None` is a free slot (`FREE`).
+    static CALLBACKS: RefCell<Vec<Option<(Callback, thaw_arena::ArenaRoot)>>> = RefCell::default();
+    static FREE: RefCell<Vec<usize>> = RefCell::default();
+    /// Pins on native objects that have a script wrapper, by address.
+    static NATIVES: RefCell<HashMap<usize, thaw_arena::ArenaRoot>> = RefCell::default();
+    /// Byte-store pins (`unpin`, id) whose `ArrayBuffer` memory V8 has freed, possibly on another thread.
+    static FREED: Arc<Mutex<Vec<(usize, u64)>>> = Arc::default();
+    /// Async results' handle references, dropped once the script has decoded them.
+    static AFTER_DECODE: RefCell<Vec<u64>> = RefCell::default();
     static WATCHES: RefCell<Vec<Option<(*mut c_void, Settle)>>> = RefCell::default();
     static PENDING: RefCell<Vec<Option<Pending>>> = RefCell::default();
     static HOOKS: Cell<RuntimeHooks> = const { Cell::new(RuntimeHooks { server_poll: None, unhandled_failure: None }) };
@@ -263,6 +274,7 @@ fn complete(index: usize) {
         (pending.finish)(pending.promise, std::ptr::null())
     });
     let text = take_result(result).unwrap_or_default();
+    let releases = AFTER_DECODE.with(|r| std::mem::take(&mut *r.borrow_mut()));
     crate::enter(|scope, _| {
         let settle = v8::Local::new(scope, &pending.settle);
         let args = [
@@ -272,6 +284,9 @@ fn complete(index: usize) {
         let this = v8::undefined(scope).into();
         v8::tc_scope!(let tc, scope);
         let _ = settle.call(tc, this, &args);
+        for &handle in &releases {
+            crate::handles::release(handle);
+        }
         if DEPTH.get() == 0 {
             crate::host::drain(tc);
         }
@@ -300,6 +315,58 @@ pub(crate) fn set_identity(identity: *const c_void) {
     IDENTITY.set(identity as usize);
 }
 
+/// Keeps the native object at `pointer` alive while a script wrapper of it is.
+pub(crate) fn root_native(pointer: usize) {
+    NATIVES.with(|n| {
+        n.borrow_mut()
+            .entry(pointer)
+            .or_insert_with(|| thaw_arena::ArenaRoot::new(pointer));
+    });
+}
+
+pub(crate) fn release_after_decode(handle: u64) {
+    AFTER_DECODE.with(|r| r.borrow_mut().push(handle));
+}
+
+fn drop_callback(index: usize) {
+    let slot = CALLBACKS.with(|c| c.borrow_mut().get_mut(index).and_then(Option::take));
+    if slot.is_some() {
+        FREE.with(|f| f.borrow_mut().push(index));
+    }
+}
+
+fn unpin_bytes(unpin: usize, pin: u64) {
+    if unpin != 0 {
+        // SAFETY: the wire's `u` is the address of the program's `thaw_bytes_unpin`.
+        let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+        unpin(pin);
+    }
+}
+
+/// What a byte store's deleter needs to hand its pin back to the pinning thread.
+struct Pin {
+    freed: Arc<Mutex<Vec<(usize, u64)>>>,
+    unpin: usize,
+    pin: u64,
+}
+
+/// V8 freed the block: no `ArrayBuffer` can reach the native memory any more. Runs on any thread.
+unsafe extern "C" fn freed_store(_: *mut c_void, _: usize, data: *mut c_void) {
+    // SAFETY: `data` is the box `__native_store` made for this block.
+    let pin = unsafe { Box::from_raw(data.cast::<Pin>()) };
+    pin.freed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((pin.unpin, pin.pin));
+}
+
+fn drain_freed_stores() {
+    let freed = FREED.with(|f| std::mem::take(&mut *f.lock().unwrap_or_else(|e| e.into_inner())));
+    for (unpin, pin) in freed {
+        unpin_bytes(unpin, pin);
+    }
+}
+
 /// The handle of a script function that calls `adapter`.
 ///
 /// # Safety
@@ -317,9 +384,8 @@ pub(crate) unsafe fn callback(
     // SAFETY: per the caller; null for a synchronous callback.
     let finish = (!finish.is_null())
         .then(|| unsafe { std::mem::transmute::<*const c_void, Adapter>(finish) });
-    // ponytail: the context stays rooted for the process; release it from a V8 weak finalizer if servers that
-    // register callbacks per request show the growth.
-    std::mem::forget(thaw_arena::ArenaRoot::new(context as usize));
+    // pinned until the script function is collected (bridge.js's sweep)
+    let root = thaw_arena::ArenaRoot::new(context as usize);
     let identity = IDENTITY.take();
     let key = if identity != 0 {
         format!("{identity:x}")
@@ -328,12 +394,24 @@ pub(crate) unsafe fn callback(
     };
     let index = CALLBACKS.with(|c| {
         let mut c = c.borrow_mut();
-        c.push(Callback {
-            adapter,
-            context,
-            finish,
-        });
-        c.len() - 1
+        let slot = Some((
+            Callback {
+                adapter,
+                context,
+                finish,
+            },
+            root,
+        ));
+        match FREE.with(|f| f.borrow_mut().pop()) {
+            Some(index) => {
+                c[index] = slot;
+                index
+            }
+            None => {
+                c.push(slot);
+                c.len() - 1
+            }
+        }
     });
     let label = host_symbol(c"thaw_function_label_for")
         .and_then(|symbol| {
@@ -446,7 +524,7 @@ fn run_callback(
     settle: Option<v8::Global<v8::Function>>,
 ) -> Result<Option<String>, String> {
     let callback = CALLBACKS
-        .with(|c| c.borrow().get(index).copied())
+        .with(|c| c.borrow().get(index)?.as_ref().map(|slot| slot.0))
         .ok_or("unknown compiled callback")?;
     // the callback's frame holds values no arena root covers
     let _hold = thaw_arena::ResetHold::new();
@@ -572,7 +650,9 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
         "__loop_turn" => |s, a, r| { r.set_bool(crate::host::loop_turn(s)); }
         "__is_async" => |s, a, r| {
             let index = a.get(0).number_value(s).unwrap_or(0.0) as usize;
-            r.set_bool(CALLBACKS.with(|c| c.borrow().get(index).is_some_and(|c| c.finish.is_some())));
+            r.set_bool(CALLBACKS.with(|c| {
+                matches!(c.borrow().get(index), Some(Some((c, _))) if c.finish.is_some())
+            }));
         }
         "__invoke" => |s, a, r| {
             let index = a.get(0).number_value(s).unwrap_or(0.0) as usize;
@@ -592,14 +672,15 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
                 }
             }
         }
-        // a compiled byte store as an ArrayBuffer over the same memory
-        // ponytail: the pin is never released, so the store lives as long as the process; release it from the
-        // backing store's deleter (on this thread) if long-running programs show the growth.
+        // a compiled byte store as an ArrayBuffer over the same memory, unpinned when V8 frees the block
         "__native_store" => |s, a, r| {
-            unsafe extern "C" fn keep(_: *mut c_void, _: usize, _: *mut c_void) {}
+            drain_freed_stores();
+            let unpin = a.get(2).number_value(s).unwrap_or(0.0) as usize;
+            let pin = a.get(3).number_value(s).unwrap_or(0.0) as u64;
             let address = a.get(0).number_value(s).unwrap_or(0.0) as usize;
             let length = a.get(1).number_value(s).unwrap_or(0.0) as usize;
             let buffer = if address == 0 || length == 0 {
+                unpin_bytes(unpin, pin); // nothing aliases it
                 v8::ArrayBuffer::new(s, 0)
             } else {
                 // SAFETY: compiled code's store is valid for `length` bytes while pinned.
@@ -607,8 +688,13 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
                     v8::ArrayBuffer::new_backing_store_from_ptr(
                         address as *mut c_void,
                         length,
-                        keep,
-                        std::ptr::null_mut(),
+                        freed_store,
+                        Box::into_raw(Box::new(Pin {
+                            freed: FREED.with(Arc::clone),
+                            unpin,
+                            pin,
+                        }))
+                        .cast(),
                     )
                 };
                 v8::ArrayBuffer::with_backing_store(s, &store.make_shared())
@@ -619,10 +705,28 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
         "__unpin" => |s, a, r| {
             let unpin = a.get(0).number_value(s).unwrap_or(0.0) as usize;
             let pin = a.get(1).number_value(s).unwrap_or(0.0) as u64;
-            if unpin != 0 {
-                // SAFETY: the wire's `u` is the address of the program's `thaw_bytes_unpin`.
-                let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
-                unpin(pin);
+            unpin_bytes(unpin, pin);
+        }
+        "__drop_callback" => |s, a, _r| {
+            drop_callback(a.get(0).number_value(s).unwrap_or(-1.0) as usize);
+        }
+        "__unroot_native" => |s, a, _r| {
+            let pointer = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            let root = NATIVES.with(|n| n.borrow_mut().remove(&pointer));
+            drop(root);
+        }
+        // only between calls from compiled code, never below a script frame that holds a `deref`
+        "__collect" => |s, _a, _r| {
+            // ponytail: a full GC paced to about 2% of run time; a V8 external-memory hint would be finer
+            thread_local!(static NEXT: Cell<Option<Instant>> = const { Cell::new(None) });
+            if DEPTH.get() <= 1 {
+                // or a `WeakRef` keeps its target until the next microtask checkpoint
+                s.clear_kept_objects();
+                let start = Instant::now();
+                if NEXT.get().is_none_or(|next| start >= next) {
+                    s.low_memory_notification();
+                    NEXT.set(Some(Instant::now() + start.elapsed() * 50));
+                }
             }
         }
         "__layout_contains" => |s, a, r| {
@@ -657,4 +761,82 @@ pub(crate) unsafe fn handle_list<'a>(handles: *const u8) -> Option<&'a [u64]> {
         let count = handles.cast::<u64>().read_unaligned() as usize;
         std::slice::from_raw_parts(handles.cast::<u64>().add(1), count)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn collect() {
+        crate::enter(|scope, _| {
+            // or WeakRefs made since the last clear keep their targets through this collection
+            scope.clear_kept_objects();
+            scope.low_memory_notification();
+        });
+    }
+
+    #[test]
+    fn collected_callbacks_give_their_slots_back() {
+        unsafe extern "C" fn adapter(_: *const c_void, _: *const c_char) -> *mut c_char {
+            std::ptr::null_mut()
+        }
+        let register = |from: usize| {
+            for i in from..from + 2000 {
+                let context = ((i + 1) * 8) as *const c_void;
+                // SAFETY: never invoked, and arena tracing is off, so the context is not read.
+                let handle =
+                    unsafe { callback(adapter as _, context, 0, 0, std::ptr::null(), false) };
+                crate::handles::release(handle.unwrap() as u64);
+            }
+        };
+        register(0);
+        collect();
+        register(2000);
+        let live = CALLBACKS.with(|c| c.borrow().iter().flatten().count());
+        assert!(live < 3000, "{live} of 4000 callbacks still pinned");
+    }
+
+    #[test]
+    fn dead_callbacks_are_collected_without_heap_pressure() {
+        unsafe extern "C" fn adapter(_: *const c_void, _: *const c_char) -> *mut c_char {
+            std::ptr::null_mut()
+        }
+        for i in 0..200 {
+            let context = ((i + 1) * 8) as *const c_void;
+            // SAFETY: never invoked, and arena tracing is off, so the context is not read.
+            let handle = unsafe { callback(adapter as _, context, 0, 0, std::ptr::null(), false) };
+            crate::handles::release(handle.unwrap() as u64);
+        }
+        let live = CALLBACKS.with(|c| c.borrow().iter().flatten().count());
+        assert!(live < 200, "{live} of 200 callbacks still pinned");
+    }
+
+    #[test]
+    fn a_collected_byte_store_is_unpinned() {
+        static UNPINNED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn unpin(pin: u64) {
+            UNPINNED.fetch_add(pin, Ordering::Relaxed);
+        }
+        static BYTES: [u8; 16] = [0; 16];
+        let store = |length: usize, pin: u64| {
+            let script = format!(
+                "__native_store({}, {length}, {}, {pin})",
+                BYTES.as_ptr() as usize,
+                unpin as extern "C" fn(u64) as usize
+            );
+            crate::enter(|scope, _| crate::run(scope, &script).is_some())
+        };
+        assert!(store(16, 7));
+        // the block is freed by V8's array buffer sweeper, which may run behind the collection
+        for _ in 0..100 {
+            collect();
+            assert!(store(0, 0));
+            if UNPINNED.load(Ordering::Relaxed) == 7 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the pin was never dropped");
+    }
 }

@@ -197,6 +197,19 @@ pub(crate) fn install(scope: Scope) {
             let order = match x[ss.min(x.len())..][..n].cmp(&y[ts.min(y.len())..][..n]) { std::cmp::Ordering::Equal => sl.cmp(&tl), o => o };
             r.set_double(order as i8 as f64);
         }
+        "__thaw_is_proxy" => |s, a, r| { r.set_bool(a.get(0).is_proxy()); }
+        "__thaw_random_fill" => |s, a, r| {
+            let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(a.get(0)) else { return };
+            let len = view.byte_length();
+            let data = view.data().cast::<u8>();
+            // SAFETY: the view's `len` bytes are live while the call runs; getrandom writes at most `len - at`.
+            let mut at = 0;
+            while at < len {
+                let n = unsafe { libc::getrandom(data.add(at).cast(), len - at, 0) };
+                if n <= 0 { break; }
+                at += n as usize;
+            }
+        }
         "__timer_add" => |s, a, r| {
             let Ok(f) = v8::Local::<v8::Function>::try_from(a.get(0)) else { return };
             let run = v8::Global::new(s, f);
@@ -397,11 +410,95 @@ fn thrown_in_loop(tc: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>) {
     }
 }
 
-/// Runs microtasks and the ticks they queue until both are empty.
+type Rejection = (v8::Global<v8::Promise>, v8::Global<v8::Value>);
+
+thread_local! {
+    /// Script promises rejected with no handler, oldest first.
+    static REJECTED: RefCell<Vec<Rejection>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
+    v8::callback_scope!(unsafe scope, &message);
+    let promise = message.get_promise();
+    match message.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let reason = message
+                .get_value()
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let entry = (
+                v8::Global::new(scope, promise),
+                v8::Global::new(scope, reason),
+            );
+            REJECTED.with(|r| r.borrow_mut().push(entry));
+        }
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            let promise = v8::Global::new(scope, promise);
+            REJECTED.with(|r| r.borrow_mut().retain(|(p, _)| *p != promise));
+        }
+        _ => {}
+    }
+}
+
+/// Reports what is still unhandled, as Node's default does: `unhandledRejection` listeners, else an uncaught
+/// exception (base.js). Whether there was anything, as listeners may queue more work.
+fn report_rejections(scope: Scope) -> bool {
+    // below a running microtask the jobs that would attach a handler have not run yet
+    let context = scope.get_current_context();
+    if context
+        .get_microtask_queue()
+        .is_some_and(|q| q.is_running_microtasks())
+    {
+        return false;
+    }
+    let mut any = false;
+    // one at a time: a listener may handle a later one
+    while EXIT.get().is_none() {
+        let Some((promise, reason)) = REJECTED.with(|r| {
+            let mut r = r.borrow_mut();
+            (!r.is_empty()).then(|| r.remove(0))
+        }) else {
+            break;
+        };
+        any = true;
+        v8::scope!(let inner, scope);
+        v8::tc_scope!(let tc, inner);
+        let global = tc.get_current_context().global(tc);
+        let key = v8::String::new(tc, "__thaw_unhandled").unwrap();
+        let Some(report) = global
+            .get(tc, key.into())
+            .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+        else {
+            break;
+        };
+        let args = [
+            v8::Local::new(tc, &reason),
+            v8::Local::new(tc, &promise).into(),
+        ];
+        match report.call(tc, global.into(), &args) {
+            // the error nothing took
+            Some(left) if !left.is_undefined() => {
+                let key = v8::String::new(tc, "stack").unwrap();
+                let stack = v8::Local::<v8::Object>::try_from(left)
+                    .ok()
+                    .and_then(|o| o.get(tc, key.into()))
+                    .filter(|s| s.is_string())
+                    .unwrap_or(left);
+                let text = stack.to_rust_string_lossy(tc);
+                uncaught(&text);
+            }
+            Some(_) => {}
+            // a listener threw
+            None => thrown_in_loop(tc),
+        }
+    }
+    any
+}
+
+/// Runs microtasks and the ticks they queue until both are empty, then reports unhandled rejections.
 pub(crate) fn drain(scope: Scope) {
     loop {
         scope.perform_microtask_checkpoint();
-        if !run_ticks(scope) {
+        if !run_ticks(scope) && !report_rejections(scope) {
             break;
         }
     }

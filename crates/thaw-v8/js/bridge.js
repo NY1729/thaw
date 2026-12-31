@@ -8,7 +8,12 @@
   const U1 = '\u0001', U2 = '\u0002', U3 = '\u0003';
 
   // ----- handles: id = generation * 2^32 + slot + 1; one live id per object; 0 is undefined -----
-  const slots = [], free = [], ids = new Map(), deferred = [];
+  const slots = [], free = [], deferred = [];
+  // A `WeakMap`, not a `Map`: a deleted `Map` entry stays in its hash chain until the whole table is rehashed, so
+  // storing and releasing one object over and over in a large table walks thousands of dead entries each time.
+  // Symbols (registered ones are no `WeakMap` keys) are few.
+  const objectIds = new WeakMap(), symbolIds = new Map();
+  const idsOf = (v) => (typeof v === 'symbol' ? symbolIds : objectIds);
   // [generation, references] per slot, in memory Rust also counts in (handles.rs): most retains and releases never
   // enter V8.
   const chunks = [];
@@ -23,7 +28,7 @@
   const addRef = (index, by) => counts(index)[(index & 0xffff) * 2 + 1] += by;
   const store = (value) => {
     if (isRef(value)) {
-      const id = ids.get(value);
+      const id = idsOf(value).get(value);
       if (id !== undefined) { slotOf(id); addRef((id % 0x100000000) - 1, 1); return id; }
     }
     let index = free.pop();
@@ -32,14 +37,14 @@
     const c = counts(index), at = (index & 0xffff) * 2;
     c[at + 1] = 1;
     const id = c[at] * 0x100000000 + index + 1;
-    if (isRef(value)) ids.set(value, id);
+    if (isRef(value)) idsOf(value).set(value, id);
     return id;
   };
   const value = (id) => (id === 0 ? undefined : slotOf(id)?.value);
   // the last reference is gone (handles.rs counted it down, or `release` below)
   const reclaim = (index) => {
     const slot = slots[index];
-    ids.delete(slot.value);
+    idsOf(slot.value).delete(slot.value);
     slot.value = undefined;
     counts(index)[(index & 0xffff) * 2]++;
     free.push(index);
@@ -58,6 +63,27 @@
       if (c[at + 1] > 0) { count++; c[at + 1] = 0; reclaim(index); }
     });
     return count;
+  };
+
+  // ----- what compiled code pins for script objects, released once V8 has collected them -----
+  // A pin can hold a whole arena generation, and a small V8 heap never collects by itself: sweep often and ask for
+  // the collection (`__collect`). Swept as the tables grow, not by a FinalizationRegistry: its tasks need a pumped platform, which user
+  // registries would see too. The maps hold WeakRefs; a dead entry gives its native pin back.
+  let grown = 0, bound = 32;
+  const sweeps = [];
+  const grew = (cost = 1) => {
+    if ((grown += cost) < bound) return;
+    grown = 0;
+    __collect(); // first, so the sweeps below see the dead refs
+    let live = 0;
+    for (const sweep of sweeps) live += sweep();
+    bound = Math.max(32, live >> 2); // entries newer than the last major GC count as live
+  };
+  const prune = (map, gone) => {
+    for (const [key, ref] of map) {
+      if (!ref.deref()) { map.delete(key); gone?.(key); }
+    }
+    return map.size;
   };
 
   // ----- errors: the framed text compiled code reads -----
@@ -120,10 +146,15 @@
   // ----- compiled byte stores (`{"x":{p,sl,o,l,k,pin,u}}`), aliased -----
   const stores = new Map(), views = new Map();
   const viewTypes = [, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, globalThis.Float16Array];
+  sweeps.push(() => prune(stores), () => prune(views));
   const external = ({ p, sl, o, l, k, pin, u }) => {
-    let store = stores.get(p);
+    let store = stores.get(p)?.deref();
     if (store && store.byteLength === sl) __unpin(u, pin);
-    else stores.set(p, (store = __native_store(p, sl)));
+    else {
+      // the pin is dropped when V8 frees this store's memory block
+      stores.set(p, new WeakRef(store = __native_store(p, sl, u, pin)));
+      grew(1 + (sl >>> 16));
+    }
     if (k === 1) return store;
     if (k === 2) return new DataView(store, o, l);
     const key = `${p}:${o}:${l}:${k}`;
@@ -283,7 +314,7 @@
       // (a class instance keeps its identity and methods even when it defines `toJSON`, as in thaw-js)
       const proto = Object.getPrototypeOf(v);
       if (!live && (proto === Object.prototype || proto === null) && !isPlain(v) && typeof v.toJSON === 'function') return token(v.toJSON(''), top);
-      if (typeof v === 'function' || ids.has(v) || !isPlain(v)) return note(lease(v));
+      if (typeof v === 'function' || objectIds.has(v) || !isPlain(v)) return note(lease(v));
       const index = push(null);
       seen.set(v, index);
       if (Array.isArray(v)) {
@@ -517,7 +548,7 @@
       if (fastWant === 2) return 0;
       const live = typeof result === 'object' && result !== null && !Array.isArray(result) && !(result instanceof Error) && !isPlain(result) && !(result instanceof Uint8Array) && !(result instanceof ArrayBuffer);
       const liveMembers = liveAny && typeof result === 'object' && result !== null && (result instanceof Uint8Array || Object.values(result).some((x) => typeof x === 'function'));
-      if (((live || liveMembers || typeof result === 'function') && !(date && result instanceof Date)) || ids.has(result) || (bytes && result instanceof Uint8Array)) {
+      if (((live || liveMembers || typeof result === 'function') && !(date && result instanceof Date)) || idsOf(result).has(result) || (bytes && result instanceof Uint8Array)) {
         return JSON.stringify({ __thaw_tjs_handle__: store(result) });
       }
       return JSON.stringify(toJson(result));
@@ -683,11 +714,12 @@
   };
 
   // ----- compiled callbacks -----
-  const identities = new Map();
+  const identities = new Map(), slotsOf = new Map();
+  sweeps.push(() => prune(identities, (key) => { __drop_callback(slotsOf.get(key)); slotsOf.delete(key); }));
   const callback = (key, params, hasRest, jsvalueMask, errorMask, make, label) => {
     'use strict'; // a callback called with no receiver sees `this` as undefined, as a module's function does
-    const cached = identities.get(key);
-    if (cached) return store(cached);
+    const cached = identities.get(key)?.deref();
+    if (cached) { __drop_callback(make); return store(cached); }
     const f = function (...args) {
       const fixed = hasRest ? params - 1 : params;
       const items = [this];
@@ -720,6 +752,7 @@
       if (__is_async(make)) {
         return new Promise((resolve, reject) => {
           __invoke(make, wire, (rejected, out) => {
+            void f; // the closure's environment stays pinned until its Promise settles
             if (failed(out || null)) reject(fromThrown(out));
             else if (rejected) reject(new Error('native Promise rejected'));
             else resolve(out ? decode(out) : undefined);
@@ -736,13 +769,24 @@
       Object.defineProperty(f, 'name', { value: label.slice(1), configurable: true });
       Object.defineProperty(f, '__thaw_label__', { value: label, writable: true, configurable: true });
     }
-    identities.set(key, f);
-    return store(f);
+    const stale = slotsOf.get(key);
+    if (stale !== undefined) __drop_callback(stale);
+    identities.set(key, new WeakRef(f));
+    slotsOf.set(key, make);
+    const id = store(f);
+    grew();
+    return id;
   };
 
   // ----- native wrapper identity: one live script wrapper per native object and layout -----
   const wrappers = new Map(), owners = new WeakMap();
   const liveWrapper = (pointer, layout) => wrappers.get(pointer)?.get(layout)?.deref();
+  sweeps.push(() => {
+    for (const [pointer, layouts] of wrappers) {
+      if (!prune(layouts)) { wrappers.delete(pointer); __unroot_native(pointer); }
+    }
+    return wrappers.size;
+  });
 
   // ----- AOT classes extending a script class (thaw-js's aot_derived.rs) -----
   // ponytail: a pair lives as long as the process, like every interned native object; collect with a V8 weak
@@ -999,6 +1043,7 @@
         wrappers.get(pointer).set(layout, new WeakRef(wrapper));
         if (!owners.has(wrapper)) owners.set(wrapper, []);
         owners.get(wrapper).push([pointer, layout]);
+        grew();
       }
       const id = store(canonical);
       release(candidate);

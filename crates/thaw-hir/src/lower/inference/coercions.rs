@@ -791,6 +791,8 @@ impl<'a> FnLowerer<'a> {
                 let ty = HirType::Object(fields.to_vec());
                 self.scope.insert(record.clone(), ty.clone());
                 let outer = std::mem::replace(&mut self.alias_native_arrays, true);
+                // a response's writers are added below; through these accessors they would overwrite the record's
+                self.omit_view_writers = fields.iter().any(|(name, _)| name == "__thaw_writeWithCallback");
                 let view = self.lower_fixed_object_as_dynamic_accessor_object(
                     HirExpr::Var(record.clone()), fields, false, true, false,
                 );
@@ -815,6 +817,15 @@ impl<'a> FnLowerer<'a> {
                         false,
                     )));
                 }
+                for (method, value) in self.shim_response_writers(&record, fields)? {
+                    body.push(HirStmt::Expr(HirExpr::JsonSet(
+                        Box::new(HirExpr::Var(view_name.clone())),
+                        Box::new(HirExpr::Lit(HirLit::Str(method.into()))),
+                        Box::new(value),
+                        HirType::Json,
+                        false,
+                    )));
+                }
                 body.push(HirStmt::Return(Some(HirExpr::Var(view_name))));
                 let function = HirFunction {
                     name: symbol.clone(),
@@ -828,6 +839,48 @@ impl<'a> FnLowerer<'a> {
             }
         };
         Ok(HirExpr::Call(Box::new(HirExpr::Var(symbol)), vec![value]))
+    }
+
+    /// A response view's `write`/`end`: the declared members take only a string, so `any` callers get a
+    /// dispatcher over the string, byte and callback entry points, as static receivers do in `lower_call`.
+    fn shim_response_writers(&mut self, record: &str, fields: &[(Symbol, HirType)]) -> Result<Vec<(&'static str, HirExpr)>, String> {
+        if !fields.iter().any(|(name, _)| name == "__thaw_writeWithCallback") {
+            return Ok(Vec::new());
+        }
+        let mut writers = Vec::new();
+        for method in ["write", "end"] {
+            let snippet = format!(
+                "const __thaw_writer = (a: any, b: any, c: any): any => {{ \
+                   const cb: any = typeof a === 'function' ? a : typeof b === 'function' ? b : typeof c === 'function' ? c : undefined; \
+                   const chunk: any = typeof a === 'function' ? undefined : a; \
+                   if (cb === undefined) {{ \
+                     if (typeof chunk === 'string' && typeof b === 'string') {{ const text: string = String(chunk); const encoding: string = String(b); return __thaw_r.{encoded}; }} \
+                     return __thaw_r.{method}(chunk); \
+                   }} \
+                   const done = (error: any) => {{ cb(error); }}; \
+                   if (typeof chunk === 'string') return __thaw_r.__thaw_{method}WithCallback(String(chunk), done); \
+                   if (chunk !== null && typeof chunk === 'object') __thaw_r.__thaw_writeBytes(chunk); \
+                   else if (chunk !== undefined && chunk !== null) return __thaw_r.{method}(chunk); \
+                   return __thaw_r.__thaw_{method}WithCallback('', done); \
+                 }};",
+                encoded = if method == "end" { "end(text, encoding)" } else { "write(text)" },
+            );
+            let module = thaw_parser::parse_typescript(&snippet).map_err(|error| format!("{error:?}"))?;
+            let Some(swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Decl(swc_ecma_ast::Decl::Var(declaration)))) =
+                module.body.first()
+            else {
+                return Err("response writer snippet is not a declaration".to_string());
+            };
+            let mut arrow = declaration.decls[0].init.clone().ok_or("response writer snippet has no value")?;
+            rename_snippet_receiver(&mut arrow, record);
+            let writer = self.lower_expr(&arrow)?;
+            let ty = self.infer_expr_type(&writer)?;
+            let name = format!("{record}_{method}");
+            self.scope.insert(name.clone(), ty.clone());
+            let value = self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?;
+            writers.push((method, self.wrap_call_argument_bindings(value, &[(name, ty, writer)])?));
+        }
+        Ok(writers)
     }
 
     /// A server view's `__thaw_onRequest(event, listener)`: the dynamic `on('request' | 'checkContinue' |
@@ -3492,4 +3545,22 @@ pub(in crate::lower) fn is_native_shim_record(fields: &[(Symbol, HirType)]) -> b
 fn takes_native_shim_record(ty: &HirType) -> bool {
     matches!(ty, HirType::Function(params, _)
         if params.iter().any(|param| matches!(param, HirType::Object(fields) if is_native_shim_record(fields))))
+}
+
+/// Points a parsed snippet's `__thaw_r` at a binding in scope.
+fn rename_snippet_receiver(expr: &mut swc_ecma_ast::Expr, name: &str) {
+    use swc_ecma_visit::{VisitMut, VisitMutWith};
+    struct Receiver<'a>(&'a str);
+    impl VisitMut for Receiver<'_> {
+        fn visit_mut_ident(&mut self, ident: &mut swc_ecma_ast::Ident) {
+            if ident.sym == *"__thaw_r" {
+                ident.sym = self.0.into();
+            }
+        }
+        // the snippet's positions would collide with the module's, which analyses are keyed on
+        fn visit_mut_span(&mut self, span: &mut swc_common::Span) {
+            *span = swc_common::DUMMY_SP;
+        }
+    }
+    expr.visit_mut_with(&mut Receiver(name));
 }

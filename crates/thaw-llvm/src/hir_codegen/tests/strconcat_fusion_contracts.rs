@@ -138,6 +138,38 @@ fn numeric_reads_between_appends_leave_copies_alone() {
     assert_eq!(compile_and_run(source, "append_numeric_reads"), "10122 2,16,35,56,77,98 a0a1a2a3a4a5a6a7a8a9a10a11a12a13a14\n");
 }
 
+// split jumps to the next match instead of trying every position; expected output from node.
+#[test]
+fn regex_split_matches_node() {
+    let source = r##"
+function show(a: string[]): void { console.log(JSON.stringify(a)); }
+function main(): void {
+  const s = "a1b22c\n333d\r\n\nx😀y é";
+  for (const re of [/\d+/, /(\d)+/, /\n/, /\r?\n/, /\s*/, /x*/, /$/, /^/, /b|/, /(?=d)/, /z/, /[a-z]/]) show(s.split(re));
+  show(s.split(/(?:)/u)); show(s.split(/(?:)/)); show(s.split(/\d/y)); show(s.split(/\d/g, 3)); show("".split(/a*/)); show("".split(/a/));
+  show("aaa".split(/a/)); show("abc".split(/$/)); show(s.split(/(😀)/u)); show(s.split(/\ude00/));
+}
+"##;
+    assert_eq!(compile_and_run(source, "regex_split_positions"), "[\"a\",\"b\",\"c\\n\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"c\\n\",\"3\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\",\"333d\\r\",\"\",\"x😀y é\"]\n[\"a1b22c\",\"333d\",\"\",\"x😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"3\",\"3\",\"3\",\"d\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"\",\"1\",\"22\",\"\\n333\",\"\\r\\n\\n\",\"😀\",\" é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"😀\",\"y\",\" \",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a\",\"b\",\"\",\"c\\n\",\"\",\"\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"b\",\"\"]\n[]\n[\"\"]\n[\"\",\"\",\"\",\"\"]\n[\"abc\"]\n[\"a1b22c\\n333d\\r\\n\\nx\",\"😀\",\"y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx\\ud83d\",\"y é\"]\n");
+}
+
+// spread, Array.from and Array.fromAsync append each yielded value; expected output from node.
+#[test]
+fn collecting_generators_into_arrays_matches_node() {
+    let source = r##"
+function* g(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
+async function* ag(n: number): AsyncGenerator<string> { for (let i = 0; i < n; i++) yield "v" + i; }
+async function run(): Promise<void> {
+  const a = [...g(5), ...g(0), 9, ...g(3)]; console.log(a.join(","), a.length);
+  console.log(Array.from(g(4)).join(","), [...g(20000)].length);
+  console.log((await Array.fromAsync(ag(4))).join(","));
+  console.log((await Array.fromAsync([Promise.resolve(1), Promise.resolve(2)])).join(","));
+}
+function main(): void { run(); }
+"##;
+    assert_eq!(compile_and_run(source, "generator_collect"), "0,1,2,3,4,9,0,1,2 9\n0,1,2,3 20000\nv0,v1,v2,v3\n1,2\n");
+}
+
 // pop/shift/splice shorten the buffer in place: callbacks that shrink the array they walk, aliases, and a queue
 // that lives through many arena resets. Expected output from node.
 #[test]
@@ -217,4 +249,19 @@ function main(): void {
 }
 "##;
     assert_eq!(compile_and_run(source, "any_data_collection_slot"), "decl undefined\nTypeError\nTypeError\njson undefined\nparam undefined\nTypeError\nlate undefined\nret undefined\n2 1\n1 1\n");
+}
+
+#[test]
+fn symbol_length_and_a_very_deep_any_value_behave_like_node() {
+    let source = r####"function main(): void {
+  const y: any = JSON.parse("{}"); y.s = Symbol("abc"); console.log(y.s.length, y.s.length * 1, "\n\n".length);
+  let o: any = JSON.parse("{}"); const root = o;
+  for (let i = 0; i < 100000; i++) { o.a = JSON.parse("{}"); o = o.a; }
+  try { JSON.stringify(root); console.log("ok"); } catch (e: any) { console.log(e.constructor.name); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "symbol_length_and_a_very_deep_any_value_behave_like_node"),
+        "undefined NaN 2\nRangeError\n"
+    );
 }

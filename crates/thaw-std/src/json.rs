@@ -9524,7 +9524,8 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     // count (found via a real `fs.createReadStream(...).on('data', ...)`
     // callback with an untyped/`any` chunk parameter).
     // `.length` of a string value (a plain decoded `any` string) counts UTF-16 code units.
-    if key == b"length" {
+    // a Symbol travels as its wire text and has no `length`
+    if key == b"length" && json_symbol_wire(value).is_none() {
         if let Value::String(text) = value {
             let units = utf16_length(text.as_bytes()) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));

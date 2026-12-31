@@ -249,6 +249,15 @@ const listening = (target) => {
     emit('uncaughtExceptionMonitor', error, origin);
     return emit('uncaughtException', error, origin);
   };
+  // a script promise still unhandled after a drain (host.rs); gives back the error nothing took
+  globalThis.__thaw_unhandled = (reason, promise) => {
+    if (process.listenerCount('unhandledRejection') > 0) { emit('unhandledRejection', reason, promise); return; }
+    let error = reason;
+    if (typeof reason !== 'object' || reason === null || reason.message === undefined) {
+      error = Object.assign(new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${__thaw_inspect(reason)}".`), { name: 'UnhandledPromiseRejection', code: 'ERR_UNHANDLED_REJECTION' });
+    }
+    return __thaw_emit_uncaught(error, 'unhandledRejection') ? undefined : error;
+  };
   globalThis.__thaw_before_exit_event = () => { if (!process._exiting) emit('beforeExit', Number(process.exitCode ?? 0)); };
   // the natural end of the program: emits `exit` once and gives the status
   globalThis.__thaw_exit_event = () => {
