@@ -507,6 +507,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     "JSON map/set entries",
                 )
             }
+            "__thaw_json_for_of_values" => {
+                return self.compile_single_arg_call("thaw_json_for_of_values", args, "for...of values")
+            }
             "__thaw_json_map_or_set_keys" => {
                 let result = self
                     .compile_single_arg_call("thaw_json_map_or_set_keys", args, "Map/Set keys")?
