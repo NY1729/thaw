@@ -885,7 +885,22 @@ impl<'a> FnLowerer<'a> {
         copy_member.obj = ident(&copy_name);
         let mut copy_call = call.clone();
         copy_call.callee = Callee::Expr(Box::new(Expr::Member(copy_member.clone())));
-        let native = match self.lower_native_instance_builtin_unchecked(&copy_member, property, &copy_call) {
+        // a callback that does not take the array itself can read the `any` array in place
+        let searches_in_place = matches!(name, "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex")
+            && call.args.first().is_some_and(|argument| match argument.expr.as_ref() {
+                Expr::Arrow(arrow) => {
+                    arrow.params.len() <= 2 && !arrow.params.iter().any(|param| param.is_rest())
+                }
+                _ => false,
+            });
+        let outer_source = std::mem::replace(
+            &mut self.any_predicate_source,
+            searches_in_place.then(|| (copy_name.clone(), receiver_name.clone(), false)),
+        );
+        let lowered = self.lower_native_instance_builtin_unchecked(&copy_member, property, &copy_call);
+        let read_in_place = std::mem::replace(&mut self.any_predicate_source, outer_source)
+            .is_some_and(|(_, _, used)| used);
+        let native = match lowered {
             Ok(native) => native,
             // An annotated `forEach` callback that does not fit `Array<Json>` elements (a Map's
             // `(v: number, k: string)`) has no array branch: call the method live.
@@ -914,6 +929,9 @@ impl<'a> FnLowerer<'a> {
         {
             let result = self.wrap_call_argument_bindings(native, &bindings)?;
             return Ok(Some(self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?));
+        }
+        if read_in_place {
+            bindings.clear();
         }
         let void = native_type == HirType::Void;
         let undefined = HirExpr::Call(Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())), Vec::new());
