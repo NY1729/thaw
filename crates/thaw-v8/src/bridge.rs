@@ -769,7 +769,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn collect() {
-        crate::enter(|scope, _| scope.low_memory_notification());
+        crate::enter(|scope, _| {
+            // or WeakRefs made since the last clear keep their targets through this collection
+            scope.clear_kept_objects();
+            scope.low_memory_notification();
+        });
     }
 
     #[test]
