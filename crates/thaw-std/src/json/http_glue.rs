@@ -5,7 +5,7 @@ use super::{leak, napi_undefined_value, utf8_or_wtf8, Slot, Value};
 
 fn scalar_text(value: &Value) -> Option<String> {
     match value {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => Some(text.clone().into_string()),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(flag) => Some(flag.to_string()),
         _ => None,
@@ -318,7 +318,7 @@ pub(crate) fn coded_error_json(kind: &str, code: &str, message: &str) -> (*mut V
     let text = unsafe { std::ffi::CStr::from_ptr(super::thaw_error_json_text(frame)) }
         .to_string_lossy()
         .into_owned();
-    (leak(Value::String(text)), frame as usize)
+    (leak(Value::String(text.into())), frame as usize)
 }
 
 /// A plain object of boolean and string fields, as Json.

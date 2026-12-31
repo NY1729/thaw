@@ -1269,10 +1269,12 @@ pub unsafe extern "C" fn thaw_jit_array_set(
 
 #[no_mangle]
 /// `Array.prototype.pop`. Removes the last element of `array`, writing its
-/// `element_width` bytes into `out_value` and returning a fresh buffer with
-/// the remaining elements. If `array` is null or already empty, `out_value`
-/// is zero-filled (codegen substitutes the element type's own zero value in
-/// that case, matching `undefined`) and `array` is returned unchanged.
+/// `element_width` bytes into `out_value` and returning the buffer holding the
+/// remaining elements: `array` itself, shortened, when it has a registered
+/// capacity (only the handle that owns it can see it), a fresh one with a
+/// registered capacity otherwise. If `array` is null or already empty,
+/// `out_value` is zero-filled (codegen substitutes the element type's own zero
+/// value in that case, matching `undefined`) and `array` is returned unchanged.
 ///
 /// # Safety
 ///
@@ -1290,31 +1292,38 @@ pub unsafe extern "C" fn thaw_array_pop(
         return array as *mut u8;
     }
     let new_len = old_len - 1;
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            array.add(8 + new_len * element_width),
-            out_value,
-            element_width,
-        );
+    let last = unsafe { array.add(8 + new_len * element_width) };
+    unsafe { std::ptr::copy_nonoverlapping(last, out_value, element_width) };
+    if thaw_arena::allocation_capacity(array) != 0 {
+        unsafe {
+            // the freed slot must not keep what it pointed to alive
+            last.cast_mut().write_bytes(0, element_width);
+            array.cast_mut().cast::<u64>().write(new_len as u64);
+        }
+        return array.cast_mut();
     }
-    let output = thaw_arena::thaw_arena_alloc(8 + new_len * element_width, element_width.min(8));
-    if output.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        output.cast::<u64>().write(new_len as u64);
-        if new_len != 0 {
-            std::ptr::copy_nonoverlapping(array.add(8), output.add(8), new_len * element_width);
+    unsafe { copy_elements(array.add(8), new_len, element_width) }
+}
+
+/// A new array of `len` elements copied from `source`, with its size registered
+/// as capacity so that the next removal can work in place.
+unsafe fn copy_elements(source: *const u8, len: usize, element_width: usize) -> *mut u8 {
+    let output =
+        thaw_arena::alloc_with_capacity(8 + len * element_width, element_width.min(8));
+    if !output.is_null() {
+        unsafe {
+            output.cast::<u64>().write(len as u64);
+            std::ptr::copy_nonoverlapping(source, output.add(8), len * element_width);
         }
     }
     output
 }
 
 #[no_mangle]
-/// `Array.prototype.shift`. Removes the first element of `array`, writing
-/// its `element_width` bytes into `out_value` and returning a fresh buffer
-/// with the remaining elements, shifted down by one slot. See
-/// `thaw_array_pop`, which this mirrors.
+/// `Array.prototype.shift`, the front counterpart of `thaw_array_pop`. An
+/// array with a registered capacity is shortened in place by moving its start:
+/// the new length header is written over the removed element, and the buffer
+/// returned points into the same allocation.
 ///
 /// # Safety
 ///
@@ -1333,21 +1342,18 @@ pub unsafe extern "C" fn thaw_array_shift(
     unsafe {
         std::ptr::copy_nonoverlapping(array.add(8), out_value, element_width);
     }
-    let output = thaw_arena::thaw_arena_alloc(8 + new_len * element_width, element_width.min(8));
-    if output.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        output.cast::<u64>().write(new_len as u64);
-        if new_len != 0 {
-            std::ptr::copy_nonoverlapping(
-                array.add(8 + element_width),
-                output.add(8),
-                new_len * element_width,
-            );
+    let capacity = thaw_arena::allocation_capacity(array);
+    // the header is a u64, so the new start has to stay 8-aligned
+    if capacity != 0 && element_width.is_multiple_of(8) {
+        unsafe {
+            let start = array.cast_mut().add(element_width);
+            array.cast_mut().write_bytes(0, element_width);
+            start.cast::<u64>().write(new_len as u64);
+            thaw_arena::register_capacity(start, capacity - element_width);
+            return start;
         }
     }
-    output
+    unsafe { copy_elements(array.add(8 + element_width), new_len, element_width) }
 }
 
 #[no_mangle]
@@ -1397,8 +1403,9 @@ pub unsafe extern "C" fn thaw_jit_array_remove(
 /// `[start, start + delete_count)` (both clamped to the array's bounds, as
 /// `Array.prototype.slice` clamps its own bounds) and inserts `insert_count`
 /// elements (each `element_width` bytes, read consecutively from `values`)
-/// in their place, returning a fresh buffer with the spliced contents. The
-/// removed elements are written to a second freshly allocated array buffer,
+/// in their place, returning the buffer with the spliced contents: `array`
+/// itself when its registered capacity holds them (as for `thaw_array_push_values`),
+/// else a fresh one. The removed elements are written to a second freshly allocated array buffer,
 /// whose pointer is written to `*out_removed` (null on allocation failure,
 /// matching the overall null-on-failure return).
 ///
@@ -1443,7 +1450,40 @@ pub unsafe extern "C" fn thaw_array_splice(
     let Some(payload_bytes) = new_len.checked_mul(element_width) else {
         return std::ptr::null_mut();
     };
-    let output = thaw_arena::thaw_arena_alloc(8 + payload_bytes, element_width.min(8));
+    let tail_start = start + delete_count;
+    let tail_len = old_len - tail_start;
+    let capacity = thaw_arena::allocation_capacity(array);
+    if capacity >= 8 + payload_bytes {
+        let array = array.cast_mut();
+        unsafe {
+            std::ptr::copy(
+                array.add(8 + tail_start * element_width),
+                array.add(8 + (start + insert_count) * element_width),
+                tail_len * element_width,
+            );
+            std::ptr::copy_nonoverlapping(
+                values,
+                array.add(8 + start * element_width),
+                insert_count * element_width,
+            );
+            // freed slots must not keep what they pointed to alive
+            if new_len < old_len {
+                array
+                    .add(8 + payload_bytes)
+                    .write_bytes(0, (old_len - new_len) * element_width);
+            }
+            array.cast::<u64>().write(new_len as u64);
+        }
+        return array;
+    }
+    // amortised doubling when growing, as for push
+    let room = if new_len > old_len {
+        new_len.max(old_len.saturating_mul(2))
+    } else {
+        new_len
+    };
+    let output =
+        thaw_arena::alloc_with_capacity(8 + room * element_width, element_width.min(8));
     if output.is_null() {
         return std::ptr::null_mut();
     }
@@ -1459,8 +1499,6 @@ pub unsafe extern "C" fn thaw_array_splice(
                 insert_count * element_width,
             );
         }
-        let tail_start = start + delete_count;
-        let tail_len = old_len - tail_start;
         if tail_len != 0 {
             std::ptr::copy_nonoverlapping(
                 array.add(8 + tail_start * element_width),

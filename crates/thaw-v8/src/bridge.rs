@@ -412,6 +412,16 @@ pub(crate) unsafe fn callback(
             }
         }
     });
+    let label = host_symbol(c"thaw_function_label_for")
+        .and_then(|symbol| {
+            // SAFETY: thaw-std's `extern "C" fn(*const u8) -> *const c_char`, over a closure pointer.
+            let label_for: unsafe extern "C" fn(*const u8) -> *const c_char =
+                unsafe { std::mem::transmute(symbol) };
+            let label = (identity != 0).then(|| unsafe { label_for(identity as *const u8) })?;
+            // SAFETY: a non-null label is a NUL-terminated string owned by the program.
+            (!label.is_null()).then(|| unsafe { CStr::from_ptr(label) }.to_string_lossy())
+        })
+        .unwrap_or_default();
     number(
         "callback",
         &[
@@ -421,6 +431,7 @@ pub(crate) unsafe fn callback(
             Arg::Num((mask & 0xffff_ffff) as f64),
             Arg::Num((mask >> 32) as f64),
             Arg::Num(index as f64),
+            Arg::Text(&label),
         ],
     )
 }
