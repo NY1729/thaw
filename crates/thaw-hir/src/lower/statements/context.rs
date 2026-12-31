@@ -132,6 +132,7 @@ impl<'a> FnLowerer<'a> {
             native_class_aliases: HashMap::new(),
             class_method_view_made: false,
             accessor_projection_depth: 0,
+            omit_view_writers: false,
             member_receiver_bindings: HashSet::new(),
             called_bindings: HashSet::new(),
             assigned_later: HashSet::new(),
