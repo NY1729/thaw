@@ -625,6 +625,14 @@ impl<'a> FnLowerer<'a> {
             }
         }
         if matches!(expr, Expr::Array(_) | Expr::Object(_) | Expr::Call(_) | Expr::OptChain(_)) && has_dynamic_storage(expr.span()) { return true; }
+        // `(data.list ||= []).push(x)`: the assigned member of a dynamic value is dynamic too.
+        if let Expr::Paren(inner) = expr {
+            if let Expr::Assign(assign) = inner.expr.as_ref() {
+                if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) = &assign.left {
+                    return self.json_receiver_candidate(&member.obj);
+                }
+            }
+        }
         if let Some(ty) = self.peek_type_without_lowering(expr) {
             return ty == HirType::Json;
         }

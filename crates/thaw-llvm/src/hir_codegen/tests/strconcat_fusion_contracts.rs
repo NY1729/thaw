@@ -316,3 +316,15 @@ fn a_then_callback_writes_to_its_any_parameter_like_node() {
 "####;
     assert_eq!(compile_and_run(source, "a_then_callback_writes_to_its_any_parameter_like_node"), "2\n3\n");
 }
+
+#[test]
+fn push_on_a_logical_assignment_of_an_any_member_like_node() {
+    let source = r####"function main(): void {
+  const g: any = {};
+  (g.a ||= []).push(1);
+  (g["a"] ??= []).push(2);
+  console.log(g);
+}
+"####;
+    assert_eq!(compile_and_run(source, "push_on_a_logical_assignment_of_an_any_member_like_node"), "{ a: [ 1, 2 ] }\n");
+}
