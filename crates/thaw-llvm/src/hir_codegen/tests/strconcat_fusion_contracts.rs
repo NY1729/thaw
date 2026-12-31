@@ -197,3 +197,24 @@ function main(): void {
 "##;
     assert_eq!(compile_and_run(source, "any_data_literal"), "3\na\nb\n3 [1,2,3]\n");
 }
+
+// an `any` literal or `JSON.parse` value assigned to a `Map`/`Set` slot builds and fails only when used;
+// expected output from node.
+#[test]
+fn native_any_data_assigned_to_a_collection_slot_fails_at_use() {
+    let source = r##"
+function size(m: Map<string, number>): void { console.log("param", m.size); try { m.set("a", 1); } catch (e: any) { console.log(e.name); } }
+function give(): Set<number> { const u: any = [1]; return u; }
+function main(): void {
+  const u: any = {}; const m: Map<string, number> = u; console.log("decl", m.size); try { m.get("a"); } catch (e: any) { console.log(e.name); }
+  const v: any = [1, 2]; const s: Set<number> = v; try { s.has(1); } catch (e: any) { console.log(e.name); }
+  const j: any = JSON.parse("{}"); const jm: Map<string, number> = j; console.log("json", jm.size);
+  const p: any = {}; size(p);
+  let late: Set<number> = new Set<number>(); const w: any = []; late = w; console.log("late", late.size);
+  const r = give(); console.log("ret", r.size);
+  const real: any = new Map<string, number>(); const rm: Map<string, number> = real; rm.set("k", 2); console.log(rm.get("k"), real.size);
+  const plain: Map<string, number> = new Map(); plain.set("x", 1); const holder: any = []; holder.push(1); console.log(plain.size, holder.length);
+}
+"##;
+    assert_eq!(compile_and_run(source, "any_data_collection_slot"), "decl undefined\nTypeError\nTypeError\njson undefined\nparam undefined\nTypeError\nlate undefined\nret undefined\n2 1\n1 1\n");
+}
