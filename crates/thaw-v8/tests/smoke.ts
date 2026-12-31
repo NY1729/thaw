@@ -3,6 +3,7 @@ import querystring from "querystring";
 import { createHash, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
 import { Resolver } from "node:dns";
+import * as osNamespace from "node:os";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -181,3 +182,6 @@ console.log(String(shape(named)));
 // node:crypto from compiled code
 console.log(createHash("sha256").update("v8").digest("hex"));
 console.log(randomUUID().length);
+// a builtin's namespace used as a value
+const osValue: any = osNamespace;
+console.log(typeof osNamespace, typeof osValue.platform, typeof osValue.default, Object.keys(osValue).includes("platform"));
