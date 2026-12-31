@@ -33,8 +33,64 @@ enum TimerPhase {
     Check(u64),
 }
 
+/// The registered timers by id, with the two orders they run in: timeouts and intervals by `(due, seq)`,
+/// immediates by `seq`. Every step is logarithmic, so a program may queue any number of them.
+struct TimerQueue {
+    all: BTreeMap<u64, NativeTimer>,
+    /// `due` as bits: it is never negative, so the bits order as the numbers do.
+    due: BTreeSet<(u64, u64, u64)>,
+    immediates: BTreeSet<(u64, u64)>,
+}
+
+impl TimerQueue {
+    const fn new() -> Self {
+        Self { all: BTreeMap::new(), due: BTreeSet::new(), immediates: BTreeSet::new() }
+    }
+
+    fn index(&mut self, id: u64) {
+        let Some(timer) = self.all.get(&id) else { return };
+        if timer.kind == TIMER_IMMEDIATE {
+            self.immediates.insert((timer.seq, id));
+        } else {
+            self.due.insert((timer.due.to_bits(), timer.seq, id));
+        }
+    }
+
+    fn unindex(&mut self, id: u64) {
+        let Some(timer) = self.all.get(&id) else { return };
+        if timer.kind == TIMER_IMMEDIATE {
+            self.immediates.remove(&(timer.seq, id));
+        } else {
+            self.due.remove(&(timer.due.to_bits(), timer.seq, id));
+        }
+    }
+
+    fn insert(&mut self, timer: NativeTimer) {
+        let id = timer.id;
+        self.all.insert(id, timer);
+        self.index(id);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<NativeTimer> {
+        self.unindex(id);
+        self.all.remove(&id)
+    }
+
+    /// Changes a timer, keeping its place in the run order up to date.
+    fn update<R>(&mut self, id: u64, f: impl FnOnce(&mut NativeTimer) -> R) -> Option<R> {
+        self.unindex(id);
+        let result = self.all.get_mut(&id).map(f);
+        self.index(id);
+        result
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
 thread_local! {
-    static NATIVE_TIMERS: RefCell<Vec<NativeTimer>> = const { RefCell::new(Vec::new()) };
+    static NATIVE_TIMERS: RefCell<TimerQueue> = const { RefCell::new(TimerQueue::new()) };
     static NEXT_TIMER_ID: Cell<u64> = const { Cell::new(1) };
     static TIMER_PHASE: Cell<(TimerPhase, f64)> = const { Cell::new((TimerPhase::Timers, -1.0)) };
 }
@@ -78,7 +134,7 @@ pub extern "C" fn thaw_timer_set(
     let delay = timer_delay_ms(delay_ms);
     let seq = id;
     NATIVE_TIMERS.with(|timers| {
-        timers.borrow_mut().push(NativeTimer {
+        timers.borrow_mut().insert(NativeTimer {
             id,
             kind,
             delay,
@@ -94,12 +150,13 @@ pub extern "C" fn thaw_timer_set(
 }
 
 fn with_timer<R>(id: u64, f: impl FnOnce(&mut NativeTimer) -> R) -> Option<R> {
-    NATIVE_TIMERS.with(|timers| timers.borrow_mut().iter_mut().find(|t| t.id == id).map(f))
+    NATIVE_TIMERS.with(|timers| timers.borrow_mut().update(id, f))
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_timer_clear(id: u64) {
-    NATIVE_TIMERS.with(|timers| timers.borrow_mut().retain(|timer| timer.id != id));
+    // the removed timer drops outside the borrow
+    drop(NATIVE_TIMERS.with(|timers| timers.borrow_mut().remove(id)));
 }
 
 #[no_mangle]
@@ -137,7 +194,7 @@ pub extern "C" fn thaw_timer_refresh(id: u64) {
 pub unsafe extern "C" fn thaw_timer_active_resources(timeouts: *mut u32, immediates: *mut u32) {
     let (mut t, mut i) = (0u32, 0u32);
     NATIVE_TIMERS.with(|timers| {
-        for timer in timers.borrow().iter().filter(|timer| timer.refed) {
+        for timer in timers.borrow().all.values().filter(|timer| timer.refed) {
             if timer.kind == TIMER_IMMEDIATE {
                 i += 1;
             } else {
@@ -153,28 +210,23 @@ pub unsafe extern "C" fn thaw_timer_active_resources(timeouts: *mut u32, immedia
 
 /// A ref'd timer or immediate keeps the process alive.
 fn native_timers_keep_alive() -> bool {
-    NATIVE_TIMERS.with(|timers| timers.borrow().iter().any(|timer| timer.refed))
+    NATIVE_TIMERS.with(|timers| timers.borrow().all.values().any(|timer| timer.refed))
 }
 
 fn native_timers_pending() -> bool {
-    NATIVE_TIMERS.with(|timers| !timers.borrow().is_empty())
+    NATIVE_TIMERS.with(|timers| !timers.borrow().all.is_empty())
 }
 
 /// Time until the earliest timer is due (zero for an immediate).
 fn next_native_timer_delay() -> Option<Duration> {
     let now = timer_now_ms();
     NATIVE_TIMERS.with(|timers| {
-        timers
-            .borrow()
-            .iter()
-            .map(|timer| {
-                if timer.kind == TIMER_IMMEDIATE {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs_f64(((timer.due - now).max(0.0)) / 1000.0)
-                }
-            })
-            .min()
+        let timers = timers.borrow();
+        if !timers.immediates.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let &(due, ..) = timers.due.first()?;
+        Some(Duration::from_secs_f64((f64::from_bits(due) - now).max(0.0) / 1000.0))
     })
 }
 
@@ -193,15 +245,14 @@ fn run_one_native_timer() -> bool {
         let picked = NATIVE_TIMERS.with(|timers| {
             let timers = timers.borrow();
             match phase {
-                TimerPhase::Timers => timers
-                    .iter()
-                    .filter(|t| t.kind != TIMER_IMMEDIATE && t.due <= snapshot)
-                    .min_by(|a, b| a.due.total_cmp(&b.due).then(a.seq.cmp(&b.seq))),
-                TimerPhase::Check(limit) => timers
-                    .iter()
-                    .filter(|t| t.kind == TIMER_IMMEDIATE && t.seq < limit)
-                    .min_by_key(|t| t.seq),
+                TimerPhase::Timers => (timers.due.first())
+                    .filter(|&&(due, ..)| f64::from_bits(due) <= snapshot)
+                    .map(|&(_, _, id)| id),
+                TimerPhase::Check(limit) => (timers.immediates.first())
+                    .filter(|&&(seq, _)| seq < limit)
+                    .map(|&(_, id)| id),
             }
+            .and_then(|id| timers.all.get(&id))
             .map(|t| (t.id, t.kind, t.callback, t.context))
         });
         let Some((id, kind, callback, context)) = picked else {

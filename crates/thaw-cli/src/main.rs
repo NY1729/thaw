@@ -26,6 +26,13 @@ include!("js_infer_report.rs");
 const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [--engine=thaw-js|v8] [-q|--quiet] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
 
 fn main() {
+    // A thaw built with the V8 archive builds V8 programs with it, without the variable being set again.
+    if let Some(archive) = option_env!("RUSTY_V8_ARCHIVE").filter(|path| Path::new(path).is_file())
+    {
+        if std::env::var_os("RUSTY_V8_ARCHIVE").is_none() {
+            std::env::set_var("RUSTY_V8_ARCHIVE", archive);
+        }
+    }
     // The compiler recurses deeply on large sources; the 8 MB main-thread stack overflows, so run
     // on a thread with a 512 MB (lazily committed) stack. Falls back to the main thread if the
     // spawn is refused. A panic exits 101, as an unwinding `main` does.
@@ -902,6 +909,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
     if show_progress {
         progress::enable();
     }
+    ENGINE_NOTE.store(!quiet, std::sync::atomic::Ordering::Relaxed);
     let result = build_to_output(args);
     progress::finish(result.is_ok());
     let output = result?;
@@ -989,7 +997,7 @@ fn build_to_output(args: &[String]) -> Result<PathBuf, String> {
             // Backend without instruction-selection optimisation: faster to compile, slower code.
             "--fast-compile" => fast_compile = true,
             "--shared-rt" => shared_rt = true,
-            // Experimental: the JavaScript engine that `loadScript`/`callDynamic` programs link.
+            // The JavaScript engine that `loadScript`/`callDynamic` programs link; unset: V8 where possible.
             "--engine=v8" => std::env::set_var("THAW_ENGINE", "v8"),
             "--engine=thaw-js" => std::env::set_var("THAW_ENGINE", "thaw-js"),
             // Windows: also copy the shared runtime DLL next to the output (a self-contained program).
