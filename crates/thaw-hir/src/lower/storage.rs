@@ -129,7 +129,7 @@ impl StoragePlan {
             js_function_sources,
         } = connect(&mut graph);
         let native_bindings = std::mem::take(&mut graph.native_bindings);
-        graph.expose_collections_fed_by_native_data(&native_bindings);
+        graph.expose_identity_slots_fed_by_native_data(&native_bindings);
         let seeds = std::mem::take(&mut graph.seeds);
         let dynamic = graph.flood(seeds, &native_bindings);
         let callable_parameters = graph
@@ -344,8 +344,8 @@ struct StorageGraph {
     /// realm values. The parse result is a native `Json` (shared by reference, so aliasing is unchanged); a use that
     /// needs the realm (a package call, `Proxy`, ...) still seeds it through the usual edges.
     json_parse_bindings: HashSet<(u32, u32)>,
-    /// Slots annotated `Map`/`Set` (see `expose_collections_fed_by_native_data`).
-    collection_slots: Vec<(u32, u32)>,
+    /// Slots annotated `Map`/`Set` or with a class (see `expose_identity_slots_fed_by_native_data`).
+    identity_slots: Vec<(u32, u32)>,
     /// `any` slots left native (a `JSON.parse` result or data literal).
     kept_native: HashSet<(u32, u32)>,
     /// Bindings holding a native `Json` object (a JS entry's unannotated `{..}` literal, or a `JSON.parse` result).
@@ -964,8 +964,8 @@ impl StorageGraph {
         self.captures.insert((result_node, callable_node));
         let mut escaped = Vec::new();
         if result.is_none_or(storage_reference_type) { escaped.push(result_node); }
-        if result.is_some_and(|result| is_collection_type(&self.resolve_annotation(result))) {
-            self.collection_slots.push(result_node);
+        if result.is_some_and(|result| self.keeps_identity(&self.resolve_annotation(result))) {
+            self.identity_slots.push(result_node);
         }
         fn reference_parameter(parameter: &Pat) -> bool {
             match parameter {
@@ -1049,15 +1049,25 @@ impl StorageGraph {
         dynamic
     }
 
-    /// A native `JSON.parse` result or data literal is not a `Map`/`Set`: a slot so typed that one reaches holds
-    /// a realm value, as if the value had been created there, and fails only when used, as in JS.
-    fn expose_collections_fed_by_native_data(&mut self, native_bindings: &HashSet<(u32, u32)>) {
-        if self.collection_slots.is_empty() || self.kept_native.is_empty() {
+    /// Types a native value can only be copied into: `Map`, `Set` and classes.
+    fn keeps_identity(&self, annotation: &TsType) -> bool {
+        match annotation {
+            TsType::TsUnionOrIntersectionType(swc_ecma_ast::TsUnionOrIntersectionType::TsUnionType(union)) => {
+                union.types.iter().any(|ty| self.keeps_identity(&self.resolve_annotation(ty)))
+            }
+            _ => is_collection_type(annotation) || self.annotated_class(annotation).is_some(),
+        }
+    }
+
+    /// A native `JSON.parse` result or data literal is not a `Map`, `Set` or class instance: a slot so typed that
+    /// one reaches holds a realm value, as if the value had been created there, and behaves as in JS.
+    fn expose_identity_slots_fed_by_native_data(&mut self, native_bindings: &HashSet<(u32, u32)>) {
+        if self.identity_slots.is_empty() || self.kept_native.is_empty() {
             return;
         }
         let seeds = self.seeds.union(&self.kept_native).copied().collect();
         let dynamic = self.flood(seeds, native_bindings);
-        let fed: Vec<_> = self.collection_slots.iter().filter(|slot| dynamic.contains(slot)).copied().collect();
+        let fed: Vec<_> = self.identity_slots.iter().filter(|slot| dynamic.contains(slot)).copied().collect();
         self.seeds.extend(fed);
     }
 
@@ -1225,8 +1235,8 @@ impl StorageGraph {
                 }
             }
             self.connect_annotated_classes(span, &annotation, 0);
-            if is_collection_type(&annotation) {
-                self.collection_slots.push(storage_key(span));
+            if self.keeps_identity(&annotation) {
+                self.identity_slots.push(storage_key(span));
             }
             self.annotations.insert(storage_key(span), annotation);
         }
@@ -3888,14 +3898,11 @@ fn is_data_literal(value: &Expr) -> bool {
     }
 }
 
-/// `Map`, `Set` and their weak and readonly forms, also as a member of a union.
+/// `Map`, `Set` and their weak and readonly forms.
 fn is_collection_type(ty: &TsType) -> bool {
     match ty {
         TsType::TsTypeRef(reference) => matches!(&reference.type_name, swc_ecma_ast::TsEntityName::Ident(name)
             if matches!(written_type_name(&name.sym), "Map" | "Set" | "WeakMap" | "WeakSet" | "ReadonlyMap" | "ReadonlySet")),
-        TsType::TsUnionOrIntersectionType(swc_ecma_ast::TsUnionOrIntersectionType::TsUnionType(union)) => {
-            union.types.iter().any(|ty| is_collection_type(ty))
-        }
         _ => false,
     }
 }
