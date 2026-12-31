@@ -543,7 +543,7 @@ fn releasing_a_handle_from_a_late_thread_local_destructor_does_not_abort() {
         // Registered before the handle tables, so destroyed after them.
         LATE.with(|_| ());
         let handle = crate::host::store_handle(0, Value::Undefined);
-        LATE.with(|late| late.0.set(handle as i64));
+        LATE.with(|late| late.0.set(handle));
     })
     .join()
     .unwrap();
