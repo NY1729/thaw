@@ -90,6 +90,7 @@ impl Runtime {
             params.snapshot_blob(SNAPSHOT.into())
         });
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_promise_reject_callback(host::promise_rejected);
         let (context, bridge) = {
             v8::scope!(let handles, &mut isolate);
             let context = v8::Context::new(handles, Default::default());

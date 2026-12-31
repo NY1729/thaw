@@ -156,6 +156,21 @@ function main(): void {
     assert_eq!(compile_and_run(source, "any_byte_view_reads"), "5|250|0|7|4|250|undefined|undefined|undefined|4|2|1.5|-2|undefined|2|0|0|undefined|2\n");
 }
 
+// split jumps to the next match instead of trying every position; expected output from node.
+#[test]
+fn regex_split_matches_node() {
+    let source = r##"
+function show(a: string[]): void { console.log(JSON.stringify(a)); }
+function main(): void {
+  const s = "a1b22c\n333d\r\n\nx😀y é";
+  for (const re of [/\d+/, /(\d)+/, /\n/, /\r?\n/, /\s*/, /x*/, /$/, /^/, /b|/, /(?=d)/, /z/, /[a-z]/]) show(s.split(re));
+  show(s.split(/(?:)/u)); show(s.split(/(?:)/)); show(s.split(/\d/y)); show(s.split(/\d/g, 3)); show("".split(/a*/)); show("".split(/a/));
+  show("aaa".split(/a/)); show("abc".split(/$/)); show(s.split(/(😀)/u)); show(s.split(/\ude00/));
+}
+"##;
+    assert_eq!(compile_and_run(source, "regex_split_positions"), "[\"a\",\"b\",\"c\\n\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"c\\n\",\"3\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\",\"333d\\r\",\"\",\"x😀y é\"]\n[\"a1b22c\",\"333d\",\"\",\"x😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"3\",\"3\",\"3\",\"d\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"\",\"1\",\"22\",\"\\n333\",\"\\r\\n\\n\",\"😀\",\" é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"😀\",\"y\",\" \",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a\",\"b\",\"\",\"c\\n\",\"\",\"\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"b\",\"\"]\n[]\n[\"\"]\n[\"\",\"\",\"\",\"\"]\n[\"abc\"]\n[\"a1b22c\\n333d\\r\\n\\nx\",\"😀\",\"y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx\\ud83d\",\"y é\"]\n");
+}
+
 // spread, Array.from and Array.fromAsync append each yielded value; expected output from node.
 #[test]
 fn collecting_generators_into_arrays_matches_node() {
