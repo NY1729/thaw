@@ -8,16 +8,25 @@ globalThis.global = globalThis;
 // live timers, for `getActiveResourcesInfo`
 const timers = new Set();
 class Timeout {
+  // `_idleTimeout`, `_onTimeout` and `_repeat` are Node's: programs write them to stop or repeat a timer
   constructor(f, ms, every) {
-    this.ms = ms > 0 ? ms : 0; this.every = every; this.refed = true; this._destroyed = false;
+    // as Node: anything outside 1..2^31-1 is 1 ms
+    ms *= 1;
+    this._idleTimeout = ms >= 1 && ms <= 2147483647 ? ms : 1;
+    this._onTimeout = f; this._repeat = every ? this._idleTimeout : null;
+    this.refed = true; this._destroyed = false;
     this.run = () => {
       this.armed = false;
       if (this.constructor === Immediate) timers.delete(this);
-      try { Reflect.apply(f, this, []); } finally { if (!every && !this.armed) this.destroy(); }
+      if (this._idleTimeout === -1 || typeof this._onTimeout !== 'function') return this.destroy();
+      try { Reflect.apply(this._onTimeout, this, []); } finally {
+        if (this.armed) { /* refreshed by the callback */ } else if (this._repeat && this._idleTimeout !== -1 && !this._destroyed) this.arm(this._repeat);
+        else this.destroy();
+      }
     };
     this.arm();
   }
-  arm() { this.armed = true; this.id = __timer_add(this.run, this.ms, this.every); if (!this.refed) __timer_ref(this.id, false); timers.add(this); }
+  arm(ms = this._idleTimeout) { this.armed = true; this.id = __timer_add(this.run, ms); if (!this.refed) __timer_ref(this.id, false); timers.add(this); }
   destroy() { this._destroyed = true; __timer_remove(this.id); timers.delete(this); }
   refresh() { if (!this._destroyed) { __timer_remove(this.id); this.arm(); } return this; }
   close() { this.destroy(); return this; }

@@ -30,5 +30,12 @@ let ticks = 0;
 const every = setInterval(() => { if (++ticks === 3) clearInterval(every); }, 2);
 setTimeout(() => order.push('unref'), 5000).unref();
 queueMicrotask(() => order.push('q'));
-setTimeout(() => say(order.join(), ticks), 30);
+// Node's timer fields: they repeat and stop a timer, and an out-of-range delay is 1 ms
+let repeats = 0, idles = 0, huge = 0;
+const again = setTimeout(() => { if (++repeats === 2) clearInterval(again); else again._repeat = 1; }, 1);
+const idle = setInterval(() => { idles++; idle._idleTimeout = -1; }, 1);
+setTimeout(() => huge++, 2 ** 31);
+try { new TextDecoder('utf-8\u00a0'); } catch (e) { say(e.name, e.code); }
+try { Buffer.prototype.toString.call(Object.create(Buffer.prototype)); } catch (e) { say(e.name); }
+setTimeout(() => say(order.join(), ticks, repeats, idles, huge), 30);
 globalThis.report = () => out.join('\n');

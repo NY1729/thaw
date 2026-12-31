@@ -97,8 +97,12 @@
     const fields = bag ? JSON.parse(bag) : {}, id = fields['\0id'];
     const cached = natives.get(id)?.deref();
     if (cached && cached.name === name && cached.message === message) return cached;
+    // `\u001e<name>\u001f…\u001fError`: a native error's ancestry chain (thaw-std's atob)
+    const chain = name[0] === '\u001e' ? name.slice(1).split('\u001f') : null;
+    const dom = chain?.includes('DOMException');
+    if (dom) name = chain[0];
     const Type = typeof globalThis[name] === 'function' && globalThis[name].prototype instanceof Error ? globalThis[name] : Error;
-    const error = new Type(message);
+    const error = dom ? new DOMException(message, name) : new Type(message);
     if (error.name !== name) Object.defineProperty(error, 'name', { value: name, writable: true, configurable: true });
     if (code !== undefined) error.code = code;
     for (const [k, v] of Object.entries(fields)) if (k[0] !== '\0') error[k] = v;
@@ -146,7 +150,23 @@
   };
 
   // ----- graph wire -> values -----
-  const symbolText = (s) => (typeof s === 'string' && s.startsWith('\u001f@@') ? Symbol[s.slice(3)] ?? s : s);
+  // a compiled unique or registered symbol crosses as `\u0003[R]<id>[:description]`: one symbol per text, and it goes
+  // back as that text
+  // ponytail: never evicted; thaw-js holds these weakly
+  const symbols = new Map(), symbolTexts = new Map();
+  const symbolText = (s) => {
+    if (typeof s !== 'string') return s;
+    if (s.startsWith('\u001f@@')) return Symbol[s.slice(3)] ?? s;
+    const unique = s.charCodeAt(0) === 3 && /^\u0003(R?)\d+(?::([^]*))?$/.exec(s);
+    if (!unique) return s;
+    let made = symbols.get(s);
+    if (made === undefined) {
+      made = unique[1] ? Symbol.for(unique[2] ?? '') : Symbol(unique[2]);
+      symbols.set(s, made);
+      symbolTexts.set(made, s);
+    }
+    return made;
+  };
   // a wire string that is a framed native Error revives; anything else is itself
   const revive = (s) => (typeof s === 'string' && s[0] === U1 && s[1] !== undefined && s.indexOf(U1, 1) > 0 ? fromFramed(s) : symbolText(s));
   const wellKnown = (s) => typeof s === 'symbol' && s.description?.startsWith('Symbol.');
@@ -235,6 +255,8 @@
         case 'number': return Object.is(v, -0) ? { nf: '-0' } : Number.isFinite(v) ? { v } : { nf: String(v) };
         case 'bigint': return { bi: String(v) };
         case 'symbol': {
+          const text = symbolTexts.get(v);
+          if (text !== undefined) return { v: text };
           const at = seen.get(v);
           if (at !== undefined) return { r: at };
           const id = store(v);
@@ -254,6 +276,8 @@
         if (v instanceof Uint8Array) return note({ r: push(Buffer.isBuffer(v) ? { b: Array.from(v) } : { b: Array.from(v), k: 'Uint8Array' }) });
         return note(lease(v));
       }
+      // `Buffer.prototype` and its heirs pass instanceof but are no typed array: their `toJSON` would throw
+      if (v instanceof Uint8Array) return note(lease(v));
       // (a class instance keeps its identity and methods even when it defines `toJSON`, as in thaw-js)
       const proto = Object.getPrototypeOf(v);
       if (!live && (proto === Object.prototype || proto === null) && !isPlain(v) && typeof v.toJSON === 'function') return token(v.toJSON(''), top);
