@@ -107,6 +107,8 @@ const DYNAMIC_HELPERS: &str = r#"
     // native `await` passes the `then` it already read, so a getter runs once
     if (arguments.length < 2) try { then = value.then; } catch (error) { return Promise.reject(error); }
     if (typeof then !== 'function') return value;
+    // a real Promise is awaited as it is, not adopted in later jobs
+    if (then === Promise.prototype.then && value instanceof Promise) return value;
     return new Promise(function (resolve, reject) {
       Promise.resolve().then(function () {
         try { then.call(value, resolve, reject); } catch (error) { reject(error); }

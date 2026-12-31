@@ -258,6 +258,7 @@ const listening = (target) => {
     }
     return __thaw_emit_uncaught(error, 'unhandledRejection') ? undefined : error;
   };
+  globalThis.__thaw_rejection_handled = (promise) => { emit('rejectionHandled', promise); };
   globalThis.__thaw_before_exit_event = () => { if (!process._exiting) emit('beforeExit', Number(process.exitCode ?? 0)); };
   // the natural end of the program: emits `exit` once and gives the status
   globalThis.__thaw_exit_event = () => {

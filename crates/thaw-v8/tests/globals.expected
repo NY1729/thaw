@@ -13,3 +13,4 @@ json 1 201 true
 text body POST http://x.test/p
 q,t1,micro,t1b,t10 3 2 1 1 port
 unhandled lost true
+handled true
