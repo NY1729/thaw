@@ -227,6 +227,23 @@ mod tests {
         assert_eq!(got.0, expected);
     }
 
+    #[test]
+    fn websocket_handshake_hash_is_sha1() {
+        super::load(
+            "const out = new Uint8Array(20); __thaw_hash('sha1', new TextEncoder().encode('a'.repeat(64) + 'bc'), out);
+             if (Buffer.from(out).toString('hex') !== '28a94efdbe5a95150dc21e0856cb31546dd87433') throw new Error(Buffer.from(out).toString('hex'));",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dns_lookup_answers_and_fails_as_thaw_js_does() {
+        super::load(
+            "if (!JSON.parse(__thaw_dns_lookup('localhost')).ok || JSON.parse(__thaw_dns_lookup('*'.repeat(64))).ok) throw new Error('dns');",
+        )
+        .unwrap();
+    }
+
     /// The one string a wire result holds, without a JSON crate.
     mod serde_free {
         pub struct Text(pub String);
