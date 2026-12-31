@@ -152,3 +152,47 @@ function main(): void {
 "##;
     assert_eq!(compile_and_run(source, "regex_split_positions"), "[\"a\",\"b\",\"c\\n\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"c\\n\",\"3\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\",\"333d\\r\",\"\",\"x😀y é\"]\n[\"a1b22c\",\"333d\",\"\",\"x😀y é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"3\",\"3\",\"3\",\"d\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"a\",\"1\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a1b22c\\n333\",\"d\\r\\n\\nx😀y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx😀y é\"]\n[\"\",\"1\",\"22\",\"\\n333\",\"\\r\\n\\n\",\"😀\",\" é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"😀\",\"y\",\" \",\"é\"]\n[\"a\",\"1\",\"b\",\"2\",\"2\",\"c\",\"\\n\",\"3\",\"3\",\"3\",\"d\",\"\\r\",\"\\n\",\"\\n\",\"x\",\"\\ud83d\",\"\\ude00\",\"y\",\" \",\"é\"]\n[\"a\",\"b\",\"\",\"c\\n\",\"\",\"\",\"d\\r\\n\\nx😀y é\"]\n[\"a\",\"b\",\"\"]\n[]\n[\"\"]\n[\"\",\"\",\"\",\"\"]\n[\"abc\"]\n[\"a1b22c\\n333d\\r\\n\\nx\",\"😀\",\"y é\"]\n[\"a1b22c\\n333d\\r\\n\\nx\\ud83d\",\"y é\"]\n");
 }
+
+// pop/shift/splice shorten the buffer in place: callbacks that shrink the array they walk, aliases, and a queue
+// that lives through many arena resets. Expected output from node.
+#[test]
+fn removing_from_an_array_in_place_matches_node() {
+    let source = r##"
+function fresh(): string[] { const a: string[] = []; for (let i = 0; i < 8; i++) a.push("s" + i); return a; }
+function show(name: string, seen: string[], a: string[]): void { console.log(name, seen.join(","), "|", a.join(","), a.length); }
+function main(): void {
+  churn();
+  let a = fresh(); let seen: string[] = [];
+  a.forEach((x) => { seen.push(x); a.shift(); a.shift(); }); show("forEach-shift", seen, a);
+  a = fresh(); seen = []; a.forEach((x) => { seen.push(x); a.pop(); }); show("forEach-pop", seen, a);
+  a = fresh(); seen = []; a.map((x) => { seen.push(x); a.shift(); return x; }); show("map-shift", seen, a);
+  a = fresh(); seen = []; a.filter((x) => { seen.push(x); a.pop(); return true; }); show("filter-pop", seen, a);
+  a = fresh(); seen = []; for (const x of a) { seen.push(x); a.shift(); } show("forof-shift", seen, a);
+  a = fresh(); seen = []; for (const x of a) { seen.push(x); a.pop(); } show("forof-pop", seen, a);
+  a = fresh(); seen = []; a.some((x) => { seen.push(x); a.shift(); a.push("n" + x); return seen.length > 10; }); show("some-queue", seen, a);
+  a = fresh(); console.log(a.reduce((s, x) => { a.pop(); return s + x; }, ""), a.length);
+  a = fresh(); a.sort((p, q) => { if (a.length > 3) a.pop(); return p < q ? 1 : -1; }); console.log("sort", a.length > 0);
+  a = fresh(); const b = a; a.shift(); a.pop(); a.push("z"); console.log(b.join(","), a === b);
+  const c = ["x", "y", "z"]; const d = c.slice(); c.shift(); c.push("w"); console.log(c.join(""), d.join(""));
+  a = fresh(); seen = []; a.forEach((x) => { seen.push(x); a.splice(0, 2); }); show("forEach-splice", seen, a);
+  a = fresh(); seen = []; for (const x of a) { seen.push(x); a.splice(a.length - 1, 1); } show("forof-splice", seen, a);
+  a = fresh(); const e = a; console.log(a.splice(2, 3, "p").join(), a.splice(1, 0, "q", "r", "t").length, a.splice(-2).join(), e.join());
+  const n: number[] = [1, 2, 3, 4]; let t = 0; for (const v of n) { t = t * 10 + v; n.shift(); } console.log(t, n.length);
+}
+class Node2 { constructor(name: string, depth: number) { this.name = name; this.depth = depth; } name: string; depth: number; }
+function churn(): void {
+  const q: Node2[] = [new Node2("root", 0)]; const stack: string[] = []; let sum = 0; let junk = "";
+  while (q.length > 0) {
+    const n = q.shift()!;
+    sum += n.depth + n.name.length;
+    for (let i = 0; i < 40; i++) junk = "junk" + i + n.name;
+    if (n.depth < 12) { q.push(new Node2(n.name.slice(0, 6) + "a", n.depth + 1)); q.push(new Node2(n.name.slice(0, 6) + "b", n.depth + 1)); }
+    stack.push(n.name + junk.length);
+    if (stack.length > 100) { for (let i = 0; i < 50; i++) sum += stack.pop()!.length; }
+  }
+  while (stack.length > 0) sum += stack.shift()!.length;
+  console.log("churn", sum);
+}
+"##;
+    assert_eq!(compile_and_run(source, "array_remove_in_place"), "churn 221148\nforEach-shift s0,s3,s6 | s6,s7 2\nforEach-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nmap-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nfilter-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nforof-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nforof-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nsome-queue s0,s2,s4,s6,ns0,ns4,nns0,nnns0 | ns0,ns2,ns4,ns6,nns0,nns4,nnns0,nnnns0 8\ns0s1s2s3 4\nsort true\ns1,s2,s3,s4,s5,s6,z true\nyzw xyz\nforEach-splice s0,s3,s6 | s6,s7 2\nforof-splice s0,s1,s2,s3 | s0,s1,s2,s3 4\ns2,s3,s4 0 s6,s7 s0,q,r,t,s1,p,s5\n13 2\n");
+}

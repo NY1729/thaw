@@ -273,9 +273,15 @@ pub fn allocation_capacity(pointer: *const u8) -> usize {
 pub fn alloc_with_capacity(size: usize, align: usize) -> *mut u8 {
     let pointer = thaw_arena_alloc(size, align);
     if !pointer.is_null() {
-        CAPACITIES.with(|c| c.borrow_mut().insert(pointer as usize, size));
+        register_capacity(pointer, size);
     }
     pointer
+}
+
+/// Records `size` growable bytes at `pointer`, which may point into an
+/// allocation (an array whose front was removed).
+pub fn register_capacity(pointer: *const u8, size: usize) {
+    CAPACITIES.with(|c| c.borrow_mut().insert(pointer as usize, size));
 }
 
 /// Smallest allocation volume between two automatic resets. Each reset marks
