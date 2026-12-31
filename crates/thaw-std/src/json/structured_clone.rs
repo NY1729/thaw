@@ -258,16 +258,15 @@ impl GraphCloner {
                 if host_operation_failed() {
                     return Err(());
                 }
-                let mut present: Vec<usize> = keys
-                    .iter()
-                    .filter_map(|key| match &**key {
-                        Value::String(text) => text
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|index| *index < length && index.to_string() == *text),
-                        _ => None,
-                    })
-                    .collect();
+                let mut present: Vec<usize> =
+                    keys.iter()
+                        .filter_map(|key| match &**key {
+                            Value::String(text) => text.parse::<usize>().ok().filter(|index| {
+                                *index < length && index.to_string() == text.as_str()
+                            }),
+                            _ => None,
+                        })
+                        .collect();
                 present.sort_unstable();
                 present.dedup();
                 let mut present = present.into_iter().peekable();
@@ -503,8 +502,8 @@ mod tests {
             (Value::Null, Value::Null) => true,
             (Value::Bool(left), Value::Bool(right)) => left == right,
             (Value::Number(left), Value::Number(right)) => left == right,
-            (Value::BigInt(left), Value::BigInt(right))
-            | (Value::String(left), Value::String(right)) => left == right,
+            (Value::BigInt(left), Value::BigInt(right)) => left == right,
+            (Value::String(left), Value::String(right)) => left == right,
             (Value::Wtf8(left), Value::Wtf8(right)) => left == right,
             _ => false,
         }

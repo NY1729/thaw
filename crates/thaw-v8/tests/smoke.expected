@@ -26,6 +26,7 @@ n=2,node,true,SIGUSR2,string
 true InvalidCharacterError
 TypeError
 object
+named,false,WritableStream,true,function
 tick
 received 4194304 bytes, then eof
 server connect a:1
