@@ -15,6 +15,7 @@ mod host;
 #[path = "../../thaw-js/src/layout.rs"]
 mod layout;
 mod preludes;
+mod vm;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod vmem;
 // shared with thaw-js: neither file names an engine type
@@ -116,11 +117,17 @@ impl Runtime {
         isolate.set_promise_reject_callback(host::promise_rejected);
         let (context, bridge) = {
             v8::scope!(let handles, &mut isolate);
-            let context = v8::Context::new(handles, Default::default());
+            // the snapshot's default context is bare (what a `vm` context starts from); the preludes' is its context 0
+            let context = if SNAPSHOT.is_empty() {
+                v8::Context::new(handles, Default::default())
+            } else {
+                v8::Context::from_snapshot(handles, 0, Default::default()).expect("prelude context")
+            };
             let scope = &mut v8::ContextScope::new(handles, context);
             host::install(scope);
             crypto::install(scope);
             bridge::install(scope);
+            vm::install(scope);
             if SNAPSHOT.is_empty() {
                 preludes::run(scope);
             }

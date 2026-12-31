@@ -45,7 +45,9 @@ fn create() -> Vec<u8> {
                 .expect("stub");
         }
         preludes::run(scope);
-        scope.set_default_context(context);
+        let bare = v8::Context::new(scope, Default::default());
+        scope.set_default_context(bare);
+        assert_eq!(scope.add_context(context), 0);
     }
     creator
         .create_blob(v8::FunctionCodeHandling::Keep)
