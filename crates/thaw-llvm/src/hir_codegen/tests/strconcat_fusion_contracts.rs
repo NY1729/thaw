@@ -305,3 +305,14 @@ function main(): void {
         "true\nfalse\ntrue\nfalse\n[ true ] { ok: true }\n"
     );
 }
+
+#[test]
+fn a_then_callback_writes_to_its_any_parameter_like_node() {
+    let source = r####"function main(): void {
+  const o: any = { n: 1 };
+  Promise.resolve(o).then((v: any) => { v.n = 2; console.log(o.n); });
+  Promise.resolve(o).then(function (v: any) { v["m"] = 3; console.log(o.m); });
+}
+"####;
+    assert_eq!(compile_and_run(source, "a_then_callback_writes_to_its_any_parameter_like_node"), "2\n3\n");
+}
