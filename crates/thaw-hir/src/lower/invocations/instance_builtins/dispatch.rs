@@ -629,7 +629,10 @@ impl<'a> FnLowerer<'a> {
         if let Expr::Paren(inner) = expr {
             if let Expr::Assign(assign) = inner.expr.as_ref() {
                 if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) = &assign.left {
-                    return self.json_receiver_candidate(&member.obj);
+                    // only adds to the rules below: a typed dictionary's `(m[k] ??= []).push(x)` is decided there
+                    if self.peek_type_without_lowering(&member.obj) == Some(HirType::Json) {
+                        return true;
+                    }
                 }
             }
         }
