@@ -35,6 +35,8 @@ struct Slot {
     /// `None` until checked.
     ascii: Option<bool>,
     utf16: Option<Rc<[u16]>>,
+    /// A shared copy of the bytes, made once for callers that keep them.
+    bytes: Option<Rc<[u8]>>,
 }
 
 thread_local! {
@@ -125,9 +127,55 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
             length,
             ascii: None,
             utf16: None,
+            bytes: None,
         };
         KEYS.with(|keys| keys[at].set(pointer as usize));
     });
+}
+
+/// The UTF-16 units of `pointer`, decoded once and kept while the string is in the cache (`None` when it is not).
+/// For callers that need the units of an ASCII string too, such as a regular expression run over it repeatedly.
+///
+/// # Safety
+/// As for `lookup`.
+pub unsafe fn units(pointer: *const c_char) -> Option<Rc<[u16]>> {
+    let at = index(pointer as usize);
+    if pointer.is_null() || key_at(at) != pointer as usize {
+        return None;
+    }
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let slot = table.get_mut(at)?;
+        if slot.pointer != pointer as usize {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), slot.length) };
+        Some(
+            slot.utf16
+                .get_or_insert_with(|| crate::wtf8_decode_utf16(bytes).into())
+                .clone(),
+        )
+    })
+}
+
+/// A shared copy of the bytes of `pointer`, made once while the string is in the cache (`None` when it is not).
+///
+/// # Safety
+/// As for `lookup`.
+pub unsafe fn shared_bytes(pointer: *const c_char) -> Option<Rc<[u8]>> {
+    let at = index(pointer as usize);
+    if pointer.is_null() || key_at(at) != pointer as usize {
+        return None;
+    }
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let slot = table.get_mut(at)?;
+        if slot.pointer != pointer as usize {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), slot.length) };
+        Some(slot.bytes.get_or_insert_with(|| bytes.into()).clone())
+    })
 }
 
 /// The cached view of `pointer`, when it is a string built by one of the noting producers in this generation.

@@ -60,3 +60,20 @@ fn a_repeated_field_read_sees_the_write_between() {
 "##;
     assert_eq!(compile_and_run(source, "any_repeated_read"), "348\n");
 }
+
+// `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
+#[test]
+fn exec_sees_a_subject_that_grew() {
+    let source = r##"function main(): void {
+  let s = "a1 ".repeat(40); let out = "";
+  for (let round = 0; round < 3; round++) {
+    const re = /[a-z](\d)/g; let n = 0; let m = re.exec(s); let last = "";
+    while (m !== null) { n++; last = m[1] + ":" + m.index + ":" + m.input.length; m = re.exec(s); }
+    out += n + " " + last + ";";
+    s += "b" + round + " é ";
+  }
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "exec_grown_subject"), "40 1:117:120;41 0:120:125;42 1:125:130;\n");
+}
