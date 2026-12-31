@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::host::{natives, ret};
 
@@ -715,9 +716,17 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
             drop(root);
         }
         // only between calls from compiled code, never below a script frame that holds a `deref`
-        "__clear_kept" => |s, _a, _r| {
+        "__collect" => |s, _a, _r| {
+            // ponytail: a full GC paced to about 2% of run time; a V8 external-memory hint would be finer
+            thread_local!(static NEXT: Cell<Option<Instant>> = const { Cell::new(None) });
             if DEPTH.get() <= 1 {
+                // or a `WeakRef` keeps its target until the next microtask checkpoint
                 s.clear_kept_objects();
+                let start = Instant::now();
+                if NEXT.get().is_none_or(|next| start >= next) {
+                    s.low_memory_notification();
+                    NEXT.set(Some(Instant::now() + start.elapsed() * 50));
+                }
             }
         }
         "__layout_contains" => |s, a, r| {
@@ -760,7 +769,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn collect() {
-        crate::enter(|scope, _| scope.low_memory_notification());
+        crate::enter(|scope, _| {
+            // or WeakRefs made since the last clear keep their targets through this collection
+            scope.clear_kept_objects();
+            scope.low_memory_notification();
+        });
     }
 
     #[test]
@@ -782,6 +795,21 @@ mod tests {
         register(2000);
         let live = CALLBACKS.with(|c| c.borrow().iter().flatten().count());
         assert!(live < 3000, "{live} of 4000 callbacks still pinned");
+    }
+
+    #[test]
+    fn dead_callbacks_are_collected_without_heap_pressure() {
+        unsafe extern "C" fn adapter(_: *const c_void, _: *const c_char) -> *mut c_char {
+            std::ptr::null_mut()
+        }
+        for i in 0..200 {
+            let context = ((i + 1) * 8) as *const c_void;
+            // SAFETY: never invoked, and arena tracing is off, so the context is not read.
+            let handle = unsafe { callback(adapter as _, context, 0, 0, std::ptr::null(), false) };
+            crate::handles::release(handle.unwrap() as u64);
+        }
+        let live = CALLBACKS.with(|c| c.borrow().iter().flatten().count());
+        assert!(live < 200, "{live} of 200 callbacks still pinned");
     }
 
     #[test]

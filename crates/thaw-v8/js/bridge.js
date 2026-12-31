@@ -66,17 +66,18 @@
   };
 
   // ----- what compiled code pins for script objects, released once V8 has collected them -----
-  // Swept as the tables grow, not by a FinalizationRegistry: its tasks need a pumped platform, which user
+  // A pin can hold a whole arena generation, and a small V8 heap never collects by itself: sweep often and ask for
+  // the collection (`__collect`). Swept as the tables grow, not by a FinalizationRegistry: its tasks need a pumped platform, which user
   // registries would see too. The maps hold WeakRefs; a dead entry gives its native pin back.
-  let grown = 0, bound = 1024;
+  let grown = 0, bound = 32;
   const sweeps = [];
   const grew = (cost = 1) => {
     if ((grown += cost) < bound) return;
     grown = 0;
+    __collect(); // first, so the sweeps below see the dead refs
     let live = 0;
     for (const sweep of sweeps) live += sweep();
-    bound = Math.max(1024, live >> 2); // entries newer than the last major GC count as live
-    __clear_kept(); // or a `WeakRef` keeps its target until the next microtask checkpoint
+    bound = Math.max(32, live >> 2); // entries newer than the last major GC count as live
   };
   const prune = (map, gone) => {
     for (const [key, ref] of map) {
