@@ -15,7 +15,7 @@ fn main() {
     std::fs::write(out, blob.unwrap_or_default()).unwrap();
 }
 
-/// Natives a prelude stores in a variable while loading (buffer.js, text_codec.js). Each gets a stand-in that calls whatever the
+/// Natives a prelude stores in a variable while loading (buffer.js, text_codec.js, crypto.js). Each gets a stand-in that calls whatever the
 /// global is then, which after the restore is the native itself.
 const CAPTURED: &[&str] = &[
     "__thaw_b64_decode",
@@ -23,6 +23,7 @@ const CAPTURED: &[&str] = &[
     "__thaw_hex_decode",
     "__thaw_hex_encode",
     "__thaw_latin1_decode",
+    "__thaw_random_fill",
     "__thaw_utf8_decode",
     "__thaw_utf8_encode",
     "__thaw_utf8_tail",

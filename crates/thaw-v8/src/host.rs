@@ -79,6 +79,17 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+pub(crate) fn fill_os_random(mut out: &mut [u8]) {
+    while !out.is_empty() {
+        // SAFETY: getrandom writes at most `out.len()` bytes.
+        let n = unsafe { libc::getrandom(out.as_mut_ptr().cast(), out.len(), 0) };
+        if n <= 0 {
+            panic!("OS random source unavailable");
+        }
+        out = &mut out[n as usize..];
+    }
+}
+
 macro_rules! natives {
     ($scope:ident, $global:ident, $($name:literal => |$s:ident, $a:ident, $r:ident| $body:block)*) => {$({
         let f = v8::Function::new($scope, |$s: &mut v8::PinScope, $a: v8::FunctionCallbackArguments, mut $r: v8::ReturnValue| {
@@ -201,13 +212,9 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_random_fill" => |s, a, r| {
             let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(a.get(0)) else { return };
             let len = view.byte_length();
-            let data = view.data().cast::<u8>();
-            // SAFETY: the view's `len` bytes are live while the call runs; getrandom writes at most `len - at`.
-            let mut at = 0;
-            while at < len {
-                let n = unsafe { libc::getrandom(data.add(at).cast(), len - at, 0) };
-                if n <= 0 { break; }
-                at += n as usize;
+            if len > 0 {
+                // SAFETY: the view's `len` bytes are live while the call runs.
+                fill_os_random(unsafe { std::slice::from_raw_parts_mut(view.data().cast::<u8>(), len) });
             }
         }
         "__timer_add" => |s, a, r| {

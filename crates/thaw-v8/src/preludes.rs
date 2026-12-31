@@ -106,6 +106,9 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             "url.js",
             embedded(thaw_js!("url.rs"), "const URL_PRELUDE").to_string(),
         ),
+        // as thaw-js installs them: the web `crypto` global, then `node:crypto` over it
+        ("crypto.js", wrapped(thaw_js!("web/crypto.js"))),
+        ("node_crypto.js", wrapped(thaw_js!("web/node_crypto.js"))),
         // the helpers compiled dynamic-value code calls by name
         (
             "dynamic.js",
