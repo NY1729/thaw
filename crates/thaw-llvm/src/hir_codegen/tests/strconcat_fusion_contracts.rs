@@ -291,3 +291,17 @@ fn predicate_methods_on_an_any_array_read_it_like_node() {
 "####;
     assert_eq!(compile_and_run(source, "predicate_methods_on_an_any_array_read_it_like_node"), "3 undefined 3 3 -1\ntrue true false 4\nfalse 5 10\n11 11 13\n7\nown\n");
 }
+
+#[test]
+fn includes_as_an_argument_is_the_boolean_like_node() {
+    let source = r####"function show(v: any): void { console.log(v); }
+function main(): void {
+  const s: any = JSON.parse("\"a%25b\""); show(s.includes("%25")); show(!s.includes("%25"));
+  const a: any = JSON.parse("[1]"); show(a.includes(1)); show(a.includes(2)); console.log([s.includes("a")], { ok: a.includes(1) });
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "includes_as_an_argument_is_the_boolean_like_node"),
+        "true\nfalse\ntrue\nfalse\n[ true ] { ok: true }\n"
+    );
+}
