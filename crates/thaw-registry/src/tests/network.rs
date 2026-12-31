@@ -68,9 +68,21 @@ fn dns_modules_resolve_local_names_and_report_not_found() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 3);
     let result = run_js(&bundle);
+    // `lookup('localhost', { all: true })` keeps the machine's getaddrinfo order, as Node does.
+    let mut all: Vec<String> = Vec::new();
+    for address in std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0)).unwrap() {
+        let family = if address.is_ipv4() { 4 } else { 6 };
+        let entry = format!(r#"{{"address":"{}","family":{family}}}"#, address.ip());
+        if !all.contains(&entry) {
+            all.push(entry);
+        }
+    }
+    let all = all.join(",");
     assert_eq!(
         result,
-        r#"[["127.0.0.1",4],[{"address":"127.0.0.1","family":4},{"address":"::1","family":6}],["::1"],["localhost"],["ENOTFOUND","getaddrinfo","does-not-exist.invalid"],"ipv4first",["127.0.0.1"]]"#
+        format!(
+            r#"[["127.0.0.1",4],[{all}],["::1"],["localhost"],["ENOTFOUND","getaddrinfo","does-not-exist.invalid"],"ipv4first",["127.0.0.1"]]"#
+        )
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
