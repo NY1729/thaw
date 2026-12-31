@@ -1,18 +1,15 @@
 //! `node:dns` host: the `__thaw_dns_*` functions the registry shim calls. The resolver client (`dns_client` below, UDP with
 //! TCP retry, Node's record shapes) is a port of the retired engine's DNS client; queries run on
-//! worker threads through `async_op_start` and are collected by `__thaw_async_poll`.
+//! worker threads through `async_op_start` and are collected by `__thaw_async_poll`. No engine types: shared with `thaw-v8`.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::Duration;
 
 use crate::net::async_op_start;
-use crate::net_bindings::{n, s};
-use crate::Interp;
-use crate::Value;
 
 /// `dns.lookup` through the OS resolver (`getaddrinfo`); blocking, like the rest of the synchronous host calls.
-fn dns_lookup_json(hostname: String) -> String {
+pub(crate) fn dns_lookup_json(hostname: String) -> String {
     use std::net::ToSocketAddrs;
 
     match (hostname.as_str(), 0u16).to_socket_addrs() {
@@ -30,7 +27,7 @@ fn dns_lookup_json(hostname: String) -> String {
     }
 }
 
-fn dns_lookup_start(hostname: String) -> u32 {
+pub(crate) fn dns_lookup_start(hostname: String) -> u32 {
     async_op_start(move || {
         let json = dns_lookup_json(hostname);
         Box::new(move || json)
@@ -473,7 +470,7 @@ fn dns_parse_server(text: &str) -> Option<std::net::SocketAddr> {
         .map(|ip| std::net::SocketAddr::new(ip, 53))
 }
 
-fn dns_query_start(
+pub(crate) fn dns_query_start(
     name: String,
     rrtype: String,
     servers_json: String,
@@ -492,7 +489,7 @@ fn dns_query_start(
 }
 
 /// The nameservers from /etc/resolv.conf as Node prints them (`ip` or `ip:port`, IPv6 bracketed with a port).
-fn dns_default_servers() -> String {
+pub(crate) fn dns_default_servers() -> String {
     let mut servers = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in text.lines() {
@@ -512,34 +509,6 @@ fn dns_default_servers() -> String {
     }
     serde_json::Value::Array(servers.into_iter().map(serde_json::Value::String).collect())
         .to_string()
-}
-
-pub(crate) fn install(it: &mut Interp) {
-    let g = it.global.clone();
-    macro_rules! def {
-        ($name:expr, $f:expr) => {{
-            let f = it.native($f);
-            g.declare($name, f, true);
-        }};
-    }
-    def!("__thaw_dns_lookup", |it, _, a| Ok(Value::str(
-        &dns_lookup_json(s(it, a, 0))
-    )));
-    def!("__thaw_dns_lookup_start", |it, _, a| Ok(Value::Number(
-        f64::from(dns_lookup_start(s(it, a, 0)))
-    )));
-    def!("__thaw_dns_query_start", |it, _, a| Ok(Value::Number(
-        f64::from(dns_query_start(
-            s(it, a, 0),
-            s(it, a, 1),
-            s(it, a, 2),
-            n(it, a, 3),
-            n(it, a, 4),
-        ))
-    )));
-    def!("__thaw_dns_default_servers", |_, _, _| Ok(Value::str(
-        &dns_default_servers()
-    )));
 }
 
 #[cfg(test)]

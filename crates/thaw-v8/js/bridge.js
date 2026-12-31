@@ -345,7 +345,8 @@
     if (!thenable(v)) return v;
     const p = Promise.resolve(v);
     p.catch(() => {});
-    while (__promise_state(p) === 0) if (!__loop_turn()) throw new Error('promise never settled');
+    // the last turn may settle it from a tick and have nothing left to wait for
+    while (__promise_state(p) === 0) if (!__loop_turn() && __promise_state(p) === 0) throw new Error('promise never settled');
     const result = __promise_result(p);
     if (__promise_state(p) === 2) throw result;
     return result;

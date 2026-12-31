@@ -1,11 +1,13 @@
-//! The `__thaw_net_*` natives over thaw-js's `net.rs` (shared: it holds no engine types), and the fd watches the
+//! The `__thaw_net_*`, `__thaw_dns_*` and `__thaw_udp_*` natives over thaw-js's `net.rs`, `dns.rs` and `udp.rs` (shared: no engine types), and the fd watches the
 //! event loop polls.
-//! ponytail: TCP and unix sockets only; no TLS, UDP or DNS queries yet.
+//! ponytail: no TLS sockets yet.
 
 use std::cell::RefCell;
 
+use crate::dns::*;
 use crate::host::{num, ret, Scope};
 use crate::net::*;
+use crate::udp;
 use crate::zlib::hex_decode;
 
 pub(crate) struct Watch {
@@ -21,36 +23,47 @@ fn text(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
 }
 
-/// `dns.lookup` through the OS resolver, answered as thaw-js's `dns.rs` does (its bindings are engine-typed).
-fn dns_lookup_json(hostname: &str) -> String {
-    use std::net::ToSocketAddrs;
-    match (hostname, 0u16).to_socket_addrs() {
-        Ok(addrs) => {
-            let mut addresses: Vec<serde_json::Value> = addrs
-                .map(|addr| {
-                    let ip = addr.ip();
-                    serde_json::json!({ "address": ip.to_string(), "family": if ip.is_ipv4() { 4 } else { 6 } })
-                })
-                .collect();
-            addresses.dedup();
-            serde_json::json!({ "ok": true, "addresses": addresses }).to_string()
-        }
-        Err(error) => serde_json::json!({ "ok": false, "error": error.to_string() }).to_string(),
-    }
-}
-
 pub(crate) fn install(scope: Scope) {
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
-        "__thaw_dns_lookup" => |s, a, r| { let out = dns_lookup_json(&text(s, &a, 0)); ret(s, &mut r, &out); }
-        "__thaw_dns_lookup_start" => |s, a, r| {
-            let hostname = text(s, &a, 0);
-            let op = async_op_start(move || {
-                let json = dns_lookup_json(&hostname);
-                Box::new(move || json)
-            });
-            r.set_double(f64::from(op));
+        "__thaw_dns_lookup" => |s, a, r| { let out = dns_lookup_json(text(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_dns_lookup_start" => |s, a, r| { r.set_double(f64::from(dns_lookup_start(text(s, &a, 0)))); }
+        "__thaw_dns_query_start" => |s, a, r| {
+            let (name, rrtype, servers) = (text(s, &a, 0), text(s, &a, 1), text(s, &a, 2));
+            let (timeout, tries) = (num(s, &a, 3), num(s, &a, 4));
+            r.set_double(f64::from(dns_query_start(name, rrtype, servers, timeout, tries)));
         }
+        "__thaw_dns_default_servers" => |s, a, r| { let out = dns_default_servers(); ret(s, &mut r, &out); }
+        "__thaw_udp_bind" => |s, a, r| {
+            let (host, port) = (text(s, &a, 0), num(s, &a, 1));
+            let out = udp::bind(&host, port);
+            ret(s, &mut r, &out);
+        }
+        "__thaw_udp_send" => |s, a, r| {
+            let (handle, bytes) = (num(s, &a, 0), hex_decode(&text(s, &a, 1)));
+            let (host, port) = (text(s, &a, 2), num(s, &a, 3));
+            let out = udp::send(handle, &bytes, &host, port);
+            ret(s, &mut r, &out);
+        }
+        "__thaw_udp_receive" => |s, a, r| { let out = udp::receive(num(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_udp_connect" => |s, a, r| {
+            let (handle, host, port) = (num(s, &a, 0), text(s, &a, 1), num(s, &a, 2));
+            let out = udp::connect(handle, &host, port);
+            ret(s, &mut r, &out);
+        }
+        "__thaw_udp_option" => |s, a, r| {
+            let handle = num(s, &a, 0);
+            let (name, x, y, z) = (text(s, &a, 1), text(s, &a, 2), text(s, &a, 3), text(s, &a, 4));
+            let out = udp::option(handle, &name, &x, &y, &z);
+            ret(s, &mut r, &out);
+        }
+        "__thaw_udp_set_broadcast" => |s, a, r| {
+            let (handle, enabled) = (num(s, &a, 0), a.get(1).boolean_value(s));
+            let out = udp::set_broadcast(handle, enabled);
+            ret(s, &mut r, &out);
+        }
+        "__thaw_udp_disconnect" => |s, a, r| { let out = udp::disconnect(num(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_udp_close" => |s, a, r| { udp::close(num(s, &a, 0)); }
         "__thaw_net_listen" => |s, a, r| {
             let (host, port) = (text(s, &a, 0), num(s, &a, 1));
             let out = checked_port(port).map_or_else(|e| e, |port| net_listen(&host, port));
