@@ -519,8 +519,10 @@ fn reaches_unseen_code(source: &str) -> bool {
 /// content decoding and tls for `https`). A group is left out only when no marker occurs in any source text.
 pub fn gated_natives(source: &str) -> Vec<&'static str> {
     // natives only thaw-js registers: V8 is not the default for code that names them
+    // (`process.hrtime` is no native, but V8 lacks it and `node:perf_hooks` reads it while loading)
     let thaw_js_only = [
         "__thaw_hpack_", "__thaw_test_mock_timers_", "__thaw_vm_create", "__thaw_vm_run", "__thaw_worker_spawn",
+        "__thaw_async_hooks_exports", "__thaw_heap_snapshot", "__thaw_register_native_bundle", "process.hrtime",
     ]
     .iter()
     .any(|m| source.contains(m));

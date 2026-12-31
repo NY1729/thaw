@@ -52,6 +52,10 @@ pbkdf2 = { version = "0.12" }
 base64 = "0.22"
 
 # for the preludes' startup snapshot
+[dev-dependencies]
+# the fallback list the coverage test (src/node.rs) checks
+thaw-bridge = { path = "../thaw-bridge" }
+
 [build-dependencies]
 v8 = "=158.1.0"
 

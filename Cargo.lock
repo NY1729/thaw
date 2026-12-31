@@ -3762,6 +3762,7 @@ dependencies = [
  "sha2",
  "signature 2.2.0",
  "thaw-arena",
+ "thaw-bridge",
  "url",
  "v8",
  "x25519-dalek",

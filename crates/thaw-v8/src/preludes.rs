@@ -43,6 +43,16 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         "(function () {{\n{}\n{clone}\n}})();",
         include_str!("../js/clone_env.js")
     );
+    // thaw-js's `util.types`, over base.js's `__thaw_brand` (a primitive has no brand)
+    let types = &extras[extras.find("  // ----- util.types").expect("util.types")..];
+    let types = &types[..types.find("  // ----- util.promisify").expect("util.types")];
+    let types = format!(
+        "(function () {{\nconst def = (o, n, v) => Object.defineProperty(o, n, {{ value: v, writable: true, configurable: true }});\n{}\n}})();",
+        types.replace(
+            "var brand = __thaw_brand;",
+            "const of = __thaw_brand; const brand = (v) => v !== null && (typeof v === 'object' || typeof v === 'function') ? of(v) : '';",
+        )
+    );
     // thaw-js's Node surface flags: a prelude's plain assignment is enumerable, Node's builtin global is not
     let lib = thaw_js!("lib.rs");
     let flags = &lib[lib
@@ -126,6 +136,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         ("websocket.js", wrapped(thaw_js!("web/websocket.js"))),
         ("iterators.js", iterators),
         ("iterator_from.js", from.to_string()),
+        ("util_types.js", types),
         ("bridge.js", bridge),
         ("globals", hide),
     ];
