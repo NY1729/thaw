@@ -3038,6 +3038,10 @@ fn graph_node(
     nodes: &[Native],
     cx: &mut GraphCx,
 ) -> Result<Value, String> {
+    // a native value nests as deeply as the program built it
+    if it.too_deep() {
+        return Err(crate::STACK_OVERFLOW.into());
+    }
     if let Some(Some(v)) = cx.memo.get(index) {
         return Ok(v.clone());
     }
@@ -6085,7 +6089,24 @@ unsafe fn exact_call(handle: u64, args_json: *const c_char, handles: *const u8) 
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
         let direct = direct.as_ref().ok_or("null JsValue array")?;
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire_for(&args_json, handle)?;
+        let args = match decode_wire_for(&args_json, handle) {
+            Ok((_, args)) => args,
+            // arguments too deep to decode: the `RangeError` the callee would have thrown walking them
+            Err(e) if e.contains(crate::STACK_OVERFLOW) => {
+                return on_handle(handle, |p, owner, _| {
+                    Ok(
+                        match p
+                            .interp
+                            .throw_error::<()>("RangeError", crate::STACK_OVERFLOW)
+                        {
+                            Err(Ctl::Throw(t)) => Ok(Err((store_handle(owner, t), true))),
+                            _ => Err(e.clone()),
+                        },
+                    )
+                })?;
+            }
+            Err(e) => return Err(e),
+        };
         let mut values = Vec::new();
         for h in direct {
             values.push(on_handle(*h, |_, _, v| Ok(v))?);

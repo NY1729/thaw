@@ -198,3 +198,18 @@ function churn(): void {
 "##;
     assert_eq!(compile_and_run(source, "array_remove_in_place"), "churn 221148\nforEach-shift s0,s3,s6 | s6,s7 2\nforEach-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nmap-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nfilter-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nforof-shift s0,s2,s4,s6 | s4,s5,s6,s7 4\nforof-pop s0,s1,s2,s3 | s0,s1,s2,s3 4\nsome-queue s0,s2,s4,s6,ns0,ns4,nns0,nnns0 | ns0,ns2,ns4,ns6,nns0,nns4,nnns0,nnnns0 8\ns0s1s2s3 4\nsort true\ns1,s2,s3,s4,s5,s6,z true\nyzw xyz\nforEach-splice s0,s3,s6 | s6,s7 2\nforof-splice s0,s1,s2,s3 | s0,s1,s2,s3 4\ns2,s3,s4 0 s6,s7 s0,q,r,t,s1,p,s5\n13 2\n");
 }
+
+#[test]
+fn symbol_length_and_a_very_deep_any_value_behave_like_node() {
+    let source = r####"function main(): void {
+  const y: any = JSON.parse("{}"); y.s = Symbol("abc"); console.log(y.s.length, y.s.length * 1, "\n\n".length);
+  let o: any = JSON.parse("{}"); const root = o;
+  for (let i = 0; i < 100000; i++) { o.a = JSON.parse("{}"); o = o.a; }
+  try { JSON.stringify(root); console.log("ok"); } catch (e: any) { console.log(e.constructor.name); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "symbol_length_and_a_very_deep_any_value_behave_like_node"),
+        "undefined NaN 2\nRangeError\n"
+    );
+}
