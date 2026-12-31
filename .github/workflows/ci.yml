@@ -239,6 +239,9 @@ jobs:
           "$RUNNER_TEMP/smoke" | diff crates/thaw-v8/tests/smoke.expected -
           # it also starts, and serves, with 8 GiB of address space
           (ulimit -v 8388608 && timeout 60 "$RUNNER_TEMP/smoke") | diff crates/thaw-v8/tests/smoke.expected -
+          # a `catch` of an already-rejected script promise runs before a due timer
+          $thaw build crates/thaw-v8/tests/await.ts -o "$RUNNER_TEMP/await" --engine=v8
+          timeout 30 "$RUNNER_TEMP/await" | diff crates/thaw-v8/tests/await.expected -
           # an npm package through the bridge: an async compiled callback, run from a package's microtask
           cp -r crates/thaw-v8/tests/package "$RUNNER_TEMP/package"
           gzip -n -k "$RUNNER_TEMP/package/thaw_modules/probe/bundle.js"

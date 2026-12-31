@@ -227,3 +227,16 @@ console.log(process.version === 'v' + v.node);"
 |true,false|true"
     );
 }
+
+#[test]
+fn an_unhandled_rejection_reaches_uncaught_exception_listeners_like_node() {
+    assert_eq!(
+        run_loop(
+            "process.on('uncaughtException', (e, origin) => console.log([e.message.slice(0, 4), origin].join()));
+Promise.reject(new Error('boom'));
+setTimeout(() => Promise.reject(7), 1);
+setTimeout(() => console.log('alive'), 5);"
+        ),
+        "boom,unhandledRejection|This,unhandledRejection|alive"
+    );
+}

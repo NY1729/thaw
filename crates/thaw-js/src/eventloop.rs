@@ -1072,14 +1072,16 @@ impl Interp {
 
     /// Route an exception that escaped a callback to `process.on('uncaughtException')`, if any.
     fn uncaught(&mut self, e: Ctl) -> R<()> {
+        self.uncaught_from(e, "uncaughtException")
+    }
+
+    /// `uncaught`, with the `origin` the listeners are told.
+    fn uncaught_from(&mut self, e: Ctl, origin: &str) -> R<()> {
         match e {
             Ctl::Throw(v) => {
                 // Node: every `uncaughtExceptionMonitor` listener runs first, then the `uncaughtException` handler
                 if self.listener_count("uncaughtExceptionMonitor") > 0 {
-                    self.emit(
-                        "uncaughtExceptionMonitor",
-                        &[v.clone(), Value::str("uncaughtException")],
-                    )?;
+                    self.emit("uncaughtExceptionMonitor", &[v.clone(), Value::str(origin)])?;
                 }
                 // a capture callback takes the exception instead of the `uncaughtException` listeners
                 if let Some(capture) = self.rt.capture_fn.clone() {
@@ -1087,7 +1089,7 @@ impl Interp {
                     Ok(())
                 } else if self.listener_count("uncaughtException") > 0 {
                     // a listener that throws is fatal with Node's "handler failed" status 7
-                    self.emit("uncaughtException", &[v, Value::str("uncaughtException")])
+                    self.emit("uncaughtException", &[v, Value::str(origin)])
                         .inspect_err(|e| {
                             if matches!(e, Ctl::Throw(_)) {
                                 crate::host::UNCAUGHT_HANDLER_FAILED
@@ -1142,7 +1144,7 @@ impl Interp {
                     self.emit("unhandledRejection", &[reason, Value::Object(p)])?;
                 } else if matches!(&reason, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Closure{..}|Kind::Native(_)) && self.get(&reason, "message").is_ok_and(|m| !matches!(m, Value::Undefined)))
                 {
-                    return Err(Ctl::Throw(reason));
+                    self.uncaught_from(Ctl::Throw(reason), "unhandledRejection")?;
                 } else {
                     let shown = self.inspect(&reason, false);
                     let e = self.make_error(
@@ -1152,7 +1154,7 @@ impl Interp {
                     if let Value::Object(o) = &e {
                         put(o, "code", Value::str("ERR_UNHANDLED_REJECTION"));
                     }
-                    return Err(Ctl::Throw(e));
+                    self.uncaught_from(Ctl::Throw(e), "unhandledRejection")?;
                 }
             }
             if !self.has_job_work() {

@@ -5,6 +5,7 @@ mod abi;
 mod aot;
 mod bridge;
 mod codecache;
+mod crypto;
 mod handles;
 mod host;
 #[path = "../../thaw-js/src/layout.rs"]
@@ -96,6 +97,7 @@ impl Runtime {
             let context = v8::Context::new(handles, Default::default());
             let scope = &mut v8::ContextScope::new(handles, context);
             host::install(scope);
+            crypto::install(scope);
             bridge::install(scope);
             if SNAPSHOT.is_empty() {
                 preludes::run(scope);
@@ -226,6 +228,15 @@ mod tests {
         let expected = include_str!("../tests/globals.expected").trim_end();
         let got: serde_free::Text = serde_free::root_string(&out);
         assert_eq!(got.0, expected);
+    }
+
+    #[test]
+    fn crypto_answers_as_node_does() {
+        super::load(include_str!("../tests/crypto.js")).unwrap();
+        assert_eq!(super::run_event_loop(), 0);
+        let out = super::call("report", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
+        let expected = include_str!("../tests/crypto.expected").trim_end();
+        assert_eq!(serde_free::root_string(&out).0, expected);
     }
 
     #[test]
