@@ -48,6 +48,18 @@ console.log(Boolean(keep(own)), Boolean(keep(own)));
 const codeOf: any = getDynamicValue("codeOf");
 const give: any = getDynamicValue("give");
 give((err: any) => { console.log(String(codeOf(() => { throw err; }))); });
+// a native error a script rethrows from a method call is still that error; a flagged one prints its code
+loadScript(`globalThis.rethrower = { run(e) { throw e; } }; globalThis.flagged = () => { const e = new TypeError("bad"); __thaw_node_code(e, "ERR_X"); return String(e); };`);
+const rethrower: any = getDynamicValue("rethrower");
+const sameAs: any = getDynamicValue("Object.is");
+try { rethrower.run(own); } catch (e) { console.log(Boolean(sameAs(e, own))); }
+console.log(String(callDynamic("flagged", JSON.parse("[]"))));
+// a class instance with `toJSON` stays itself inside an array
+loadScript(`globalThis.listed = () => [new URL("file:///a")]; globalThis.isUrl = (list) => list[0] instanceof URL;`);
+const urls: any = callDynamic("listed", JSON.parse("[]"));
+const isUrl: any = getDynamicValue("isUrl");
+console.log(Boolean(isUrl(urls)));
+console.log(Number(new Uint8Array(new SharedArrayBuffer(3)).buffer.byteLength), Buffer.from(new Uint8Array(new SharedArrayBuffer(3)).buffer).length);
 process.once("beforeExit", () => console.log("beforeExit"));
 // ticks queued by a call wait for the main module to finish
 loadScript(`globalThis.later = () => { process.nextTick(() => console.log("tick")); };`);

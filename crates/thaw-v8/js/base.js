@@ -268,7 +268,8 @@ globalThis.__thaw_ta_nsub = function (start, end) {
   return Object.setPrototypeOf(new Uint8Array(this.buffer, this.byteOffset + s, Math.max(e - s, 0)), Object.getPrototypeOf(this));
 };
 globalThis.__thaw_brand = (v) => Object.prototype.toString.call(v).slice(8, -1);
-globalThis.__thaw_node_code = (error, code) => { error.code = code; return error; };
+// sets the hidden flag too, so a runtime-made error keeps printing its code after a trip through compiled code
+globalThis.__thaw_node_code = (error, code) => { error.code = code; Object.defineProperty(error, '\0node', { value: '1', configurable: true }); return error; };
 // an error the builtins flagged (`__thawCode`) prints `Name [ERR_X]: message`, as with thaw-js's toString
 {
   const plain = Error.prototype.toString;
