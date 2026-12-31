@@ -736,6 +736,14 @@ fn v8_gap_name(text: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `text` can start this executable again, which thaw-v8 cannot answer (its `thaw_tjs_run_cli` is a stub:
+/// the child would run the whole program once more).
+fn v8_runs_itself(text: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.split(|c| !ident(c)).any(|word| word == "fork" || word == "execPath")
+        || ["argv[0]", "argv[1]", "argv0"].iter().any(|name| text.contains(name))
+}
+
 /// Whether the program's own code can hand the engine text the build does not see: `eval`, `Function(..)`, or a
 /// `loadScript` of anything but one string literal. Such text cannot be checked, so it runs on thaw-js.
 fn v8_unseen_script(source: &str) -> bool {
@@ -795,6 +803,15 @@ fn v8_fallback_reason(available: bool, napi: bool, static_link: bool, missing: &
     } else {
         v8_missing_symbol(&ir()).map(|name| format!("`{name}` is not implemented on V8"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_program_that_can_run_itself_again_stays_on_thaw_js() {
+    assert!(v8_runs_itself("cp.fork(file)"));
+    assert!(v8_runs_itself("spawn(process.execPath, ['-e', 'x'])"));
+    assert!(v8_runs_itself("spawn(process.argv[0], [script])"));
+    assert!(!v8_runs_itself("spawn('sh', process.argv.slice(2))"));
 }
 
 #[cfg(test)]
@@ -1598,7 +1615,7 @@ fn build_with_native_mode_routed(
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
         None => {
             if gated_needed.contains("needs-thaw-js") {
-                v8_lacks.push("a Node module only thaw-js has (child_process, dgram, dns, http2, vm, worker_threads, ...)");
+                v8_lacks.push("a Node module only thaw-js has (dgram, dns, http2, vm, worker_threads, ...)");
             }
             // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
             if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {
@@ -1607,6 +1624,12 @@ fn build_with_native_mode_routed(
             let own = module_graph::module_sources(input, &user_source)?;
             if own.iter().any(|source| v8_unseen_script(source)) {
                 v8_lacks.push("a script that is only known at run time (eval, Function, loadScript of a non-literal)");
+            }
+            // `fork` and running itself again (`process.execPath -e`, a script) need thaw-js's command line
+            let spawns = compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_child_process_"));
+            let packages = compiler.thaw_js_bundles().iter().filter(|(name, _)| !name.starts_with("node:")).map(|(_, bundle)| bundle);
+            if spawns && own.iter().chain(packages).any(|text| v8_runs_itself(text)) {
+                v8_lacks.push("`child_process.fork` or a child that runs this program again");
             }
             // the node:* bundles are covered by `needs-thaw-js`: their other mentions are guarded or rare paths
             let packages = compiler.thaw_js_bundles().iter().filter(|(name, _)| !name.starts_with("node:")).map(|(_, bundle)| bundle);

@@ -4,6 +4,10 @@
 mod abi;
 mod aot;
 mod bridge;
+#[path = "../../thaw-js/src/child.rs"]
+#[allow(dead_code)]
+mod child;
+mod child_natives;
 mod codecache;
 mod crypto;
 mod handles;
@@ -35,6 +39,20 @@ mod node;
 #[path = "../../thaw-js/src/zlib.rs"]
 #[allow(dead_code)]
 mod zlib;
+/// What `child.rs` asks of thaw-js.
+mod json {
+    pub(crate) use crate::child_natives::parse_native;
+}
+mod builtins {
+    pub(crate) fn json_quote(s: &str, out: &mut String) {
+        out.push_str(&crate::q(s));
+    }
+}
+mod sys {
+    pub(crate) fn kill(pid: i32, sig: i32) -> i32 {
+        unsafe { libc::kill(pid as libc::pid_t, sig) }
+    }
+}
 /// What `net.rs` asks of TLS when the build has none.
 mod tls {
     pub(crate) fn socket_option(_: u32, _: &str, _: bool, _: u32) -> Option<std::io::Result<()>> {

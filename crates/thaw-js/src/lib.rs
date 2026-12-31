@@ -35,6 +35,7 @@ mod builtin_table;
 mod builtins;
 mod call_frames;
 mod child;
+mod child_natives;
 mod classes;
 mod cpu_profile;
 mod decorators;
