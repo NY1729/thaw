@@ -49,6 +49,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use thaw_arena::NativeStr as CStr;
 
+mod text;
+use text::Text;
 mod fields;
 pub(crate) mod http_glue;
 mod native_links;
@@ -993,11 +995,11 @@ fn host_get_property(lease: &HostLease, key: &[u8]) -> Value {
     }
     // The factory-built Error of a user subclass reports the plain `Error` name; the native Error it
     // stands for knows its own.
-    if key == b"name" && matches!(&value, Value::String(name) if name == "Error") {
+    if key == b"name" && matches!(&value, Value::String(name) if name.as_str() == "Error") {
         if let Some(error) = native_error_for_lease(lease) {
             let name = unsafe { thaw_error_name(error) };
             if !name.is_null() {
-                return Value::String(to_str(name));
+                return Value::String(to_str(name).into());
             }
         }
     }
@@ -1301,7 +1303,7 @@ pub(crate) enum Value {
     Number(serde_json::Number),
     /// Canonical signed decimal integer; unlike a JSON number, never passes through f64.
     BigInt(String),
-    String(String),
+    String(Text),
     /// A string containing at least one lone UTF-16 surrogate, held as
     /// WTF-8 bytes (a Rust `String` cannot represent it). Only ever
     /// produced from a native string crossing into JSON; serde_json is
@@ -2536,7 +2538,7 @@ fn canonical_key(bytes: &[u8]) -> Vec<u8> {
 
 fn utf8_or_wtf8(bytes: Vec<u8>) -> Value {
     match String::from_utf8(bytes) {
-        Ok(text) => Value::String(text),
+        Ok(text) => Value::String(text.into()),
         Err(error) => Value::Wtf8(error.into_bytes()),
     }
 }
@@ -3863,7 +3865,7 @@ fn napi_non_finite_value(value: f64) -> Value {
     };
     fields.insert(
         b"$__thaw_non_finite$".to_vec(),
-        (Value::String(tag.to_string())).into(),
+        (Value::String(tag.to_string().into())).into(),
     );
     brand_internal_value(Value::shared_object(fields))
 }
@@ -3999,7 +4001,7 @@ fn ordered_json(value: &Value) -> Value {
             let bytes = unsafe { CStr::from_ptr(thaw_error_json_text(error)) }.to_bytes();
             String::from_utf8_lossy(bytes).into_owned()
         }) {
-            return Value::String(live);
+            return Value::String(live.into());
         }
     }
     // A BigInt crosses as `{"__thaw_tjs_bigint__": "<decimal>"}` and a negative zero or a
@@ -4016,7 +4018,7 @@ fn ordered_json(value: &Value) -> Value {
             Value::BigInt(decimal) => {
                 return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_bigint__".to_vec(),
-                    Value::String(decimal.clone()),
+                    Value::String(decimal.clone().into()),
                 )]));
             }
             Value::Number(number)
@@ -4133,7 +4135,7 @@ fn ordered_json_omitting_undefined(value: &Value) -> Value {
         return Value::Null;
     }
     match date_iso_string(value) {
-        Some(Some(iso)) => return Value::String(iso),
+        Some(Some(iso)) => return Value::String(iso.into()),
         Some(None) => return Value::Null,
         None => {}
     }
@@ -4201,7 +4203,7 @@ fn filtered_json_omitting_undefined(value: &Value, keys: &[Vec<u8>]) -> Value {
     // against real Node (`JSON.stringify(date, ["timestamp"])` still
     // gives the plain ISO string, not `{"timestamp":...}`).
     match date_iso_string(value) {
-        Some(Some(iso)) => return Value::String(iso),
+        Some(Some(iso)) => return Value::String(iso.into()),
         Some(None) => return Value::Null,
         None => {}
     }
@@ -4429,7 +4431,7 @@ impl<'a> JsonParser<'a> {
         if let Some(run) = run.filter(|&run| self.bytes[start + run] == b'"') {
             if let Ok(text) = std::str::from_utf8(&self.bytes[start..start + run]) {
                 self.position = start + run + 1;
-                return Some(Value::String(text.to_owned()));
+                return Some(Value::String(text.to_owned().into()));
             }
         }
         let mut units: Vec<u16> = Vec::new();
@@ -4489,7 +4491,9 @@ impl<'a> JsonParser<'a> {
         if lone {
             Some(Value::Wtf8(wtf8_encode_utf16(&units)))
         } else {
-            String::from_utf16(&units).ok().map(Value::String)
+            String::from_utf16(&units)
+                .ok()
+                .map(|text| Value::String(text.into()))
         }
     }
 
@@ -4584,7 +4588,7 @@ impl<'a> JsonParser<'a> {
             }
             let key = match self.parse_string()? {
                 // valid UTF-8 is already its own canonical (WTF-8) form
-                Value::String(text) => text.into_bytes(),
+                Value::String(text) => text.into_string().into_bytes(),
                 Value::Wtf8(bytes) => canonical_key(&bytes),
                 _ => return None,
             };
@@ -6149,10 +6153,10 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         };
                         match &**key {
                             Value::String(text) => {
-                                text == "length"
+                                text.as_str() == "length"
                                     || text
                                         .parse::<usize>()
-                                        .is_ok_and(|index| index.to_string() == *text)
+                                        .is_ok_and(|index| index.to_string() == text.as_str())
                             }
                             _ => false,
                         }
@@ -6242,7 +6246,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             brand_internal_value(Value::shared_object_with_lease(
                 Fields::from([(
                     b"__thaw_napi_handle__".to_vec(),
-                    Value::String(handle.to_string()),
+                    Value::String(handle.to_string().into()),
                 )]),
                 Some(lease),
             ))
@@ -7516,7 +7520,7 @@ fn host_inspect_text(lease: &Rc<HostLease>, actual_string: bool) -> crate::inspe
     match (actual_string, value) {
         (true, Value::String(text)) => Node::Str(text.encode_utf16().collect()),
         (true, Value::Wtf8(bytes)) => Node::Str(wtf8_decode_utf16(&bytes)),
-        (false, Value::String(text)) => Node::Raw(text),
+        (false, Value::String(text)) => Node::Raw(text.into_string()),
         (false, Value::Wtf8(bytes)) => Node::Raw(wtf8_to_string(&bytes)),
         _ => {
             set_host_error("Invalid host inspection text".into());
@@ -7536,7 +7540,7 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
         }
         let name = match host_get_property(lease, b"name") {
             Value::String(name) => name,
-            Value::Wtf8(name) => wtf8_to_string(&name),
+            Value::Wtf8(name) => wtf8_to_string(&name).into(),
             name => {
                 HOST_INSPECT_DEPTH.with(|depth| depth.set(depth.get() + 1));
                 let rendered = crate::inspect::inspect(
@@ -7544,7 +7548,7 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
                     &crate::inspect::InspectOptions::default(),
                 );
                 HOST_INSPECT_DEPTH.with(|depth| depth.set(depth.get() - 1));
-                rendered
+                rendered.into()
             }
         };
         // A wrapper of a compiled function carries its `"<kind><name>"` label (see
@@ -7559,7 +7563,7 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
             _ => crate::inspect::FnKind::Function,
         };
         return Node::Function {
-            name,
+            name: name.into_string(),
             kind: fn_kind,
         };
     }
@@ -8107,7 +8111,7 @@ fn frame_bag_text(suffix: &[u8], key: &[u8]) -> Option<String> {
     let at = suffix.iter().position(|byte| *byte == 5)?;
     let bag = JsonParser::new(&suffix[at + 1..]).parse()?;
     match &**bag.as_object()?.get(key)? {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => Some(text.clone().into_string()),
         _ => None,
     }
 }
@@ -8177,10 +8181,10 @@ fn tagged_error_node(
         _ => name,
     };
     let message = text(&mut fields, b"message")
-        .unwrap_or_else(|| String::from_utf8_lossy(frame.display).into_owned());
+        .unwrap_or_else(|| (String::from_utf8_lossy(frame.display).into_owned()).into());
     let mut stack_like = false;
     let mut base = match text(&mut fields, b"stack") {
-        Some(stack) if stack.contains("\n    at ") => stack,
+        Some(stack) if stack.contains("\n    at ") => stack.into_string(),
         Some(stack) => format!("[{stack}]"),
         None => {
             let frames = live
@@ -8521,12 +8525,12 @@ pub extern "C" fn thaw_json_console_string(value: *mut Value) -> *const c_char {
             CString::new(text.as_bytes())
                 .ok()
                 .map(|owned| to_str(unsafe { thaw_error_console_inspect(owned.as_ptr()) }))
-                .unwrap_or_else(|| text.clone())
+                .unwrap_or_else(|| text.clone().into_string())
         }
         Value::String(value) if is_symbol_key_wire(value.as_bytes()) => {
             symbol_text(value.as_bytes())
         }
-        Value::String(value) => value.clone(),
+        Value::String(value) => value.clone().into_string(),
         Value::Wtf8(bytes) => wtf8_to_string(bytes),
         other => inspect_json(other),
     };
@@ -8794,10 +8798,10 @@ fn console_format(args: &[Value]) -> String {
             CString::new(text.as_bytes())
                 .ok()
                 .map(|owned| to_str(unsafe { thaw_error_console_inspect(owned.as_ptr()) }))
-                .unwrap_or_else(|| text.clone())
+                .unwrap_or_else(|| text.clone().into_string())
         }
         Value::String(text) if is_symbol_key_wire(text.as_bytes()) => symbol_text(text.as_bytes()),
-        Value::String(text) => text.clone(),
+        Value::String(text) => text.clone().into_string(),
         Value::Wtf8(bytes) => wtf8_to_string(bytes),
         other => inspect_json(other),
     };
@@ -8902,6 +8906,14 @@ fn console_format(args: &[Value]) -> String {
 /// Decodes WTF-8 bytes to UTF-16 code units, preserving lone surrogates
 /// (a compact copy of the runtime codec -- `thaw-std` cannot reach
 /// `thaw-runtime`'s private helpers).
+/// `utf16_length` of a `Value::String`, without scanning a long one again.
+fn text_length(text: &Text) -> usize {
+    match text.units(wtf8_decode_utf16) {
+        Some(units) => units.len(),
+        None => text.len(),
+    }
+}
+
 fn utf16_length(bytes: &[u8]) -> usize {
     // ASCII has one unit a byte: nothing to decode or allocate
     if bytes.is_ascii() {
@@ -9693,7 +9705,13 @@ fn string_index_value(value: &Value, index: usize) -> Option<Value> {
     if is_symbol_key_wire(bytes) || error_ref(value).is_some() {
         return None;
     }
-    let unit = *wtf8_decode_utf16(bytes).get(index)?;
+    let unit = match value {
+        Value::String(text) => match text.units(wtf8_decode_utf16) {
+            Some(units) => *units.get(index)?,
+            None => u16::from(*bytes.get(index)?),
+        },
+        _ => *wtf8_decode_utf16(bytes).get(index)?,
+    };
     Some(utf8_or_wtf8(wtf8_encode_utf16(&[unit])))
 }
 
@@ -9975,7 +9993,7 @@ pub extern "C" fn thaw_json_own_number(
         Some(Value::String(text))
             if bytes == b"length" && text.as_bytes().first().is_none_or(|byte| *byte >= b' ') =>
         {
-            return utf16_length(text.as_bytes()) as f64;
+            return text_length(text) as f64;
         }
         _ => return f64::NAN,
     };
@@ -10053,7 +10071,7 @@ pub extern "C" fn thaw_json_field_length(
     {
         // a leading control byte marks a symbol or another wire value, not a string
         Some(Value::String(text)) if text.as_bytes().first().is_none_or(|byte| *byte >= b' ') => {
-            utf16_length(text.as_bytes()) as f64
+            text_length(text) as f64
         }
         Some(Value::Array(items)) => shared_array_ref(items).len() as f64,
         _ => f64::NAN,
@@ -10312,7 +10330,7 @@ fn caught_json_text(value: *mut Value, key: &str) -> Option<String> {
     let key = std::ffi::CString::new(key).ok()?;
     let found = thaw_json_get(value, key.as_ptr());
     match unsafe { &*found } {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => Some(text.clone().into_string()),
         _ => None,
     }
 }
@@ -10327,7 +10345,7 @@ pub extern "C" fn thaw_json_error_to_string(value: *mut Value) -> *const c_char 
         Value::Object(_) | Value::Host(_) => {
             let name = caught_json_text(value, "name");
             let message = caught_json_text(value, "message");
-            if name.is_none() && message.is_none() {
+            (if name.is_none() && message.is_none() {
                 "[object Object]".to_string()
             } else {
                 // ponytail: a live-Json error never gets Node's `[CODE]` (the hidden runtime-error flag is not readable here)
@@ -10340,7 +10358,8 @@ pub extern "C" fn thaw_json_error_to_string(value: *mut Value) -> *const c_char 
                 } else {
                     format!("{name}: {message}")
                 }
-            }
+            })
+            .into()
         }
         _ => return thaw_json_as_string(value),
     };
@@ -10366,7 +10385,7 @@ pub extern "C" fn thaw_json_error_stack(value: *mut Value) -> *mut Value {
         }
     }
     if let Some(stack) = caught_json_text(value, "stack").filter(|stack| !stack.is_empty()) {
-        return leak(Value::String(stack));
+        return leak(Value::String(stack.into()));
     }
     // A live JS Error whose own `stack` is gone (`delete e.stack`) reads `undefined`.
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
@@ -10382,9 +10401,10 @@ pub extern "C" fn thaw_json_error_stack(value: *mut Value) -> *mut Value {
     }
     let text = thaw_json_error_to_string(value);
     leak(Value::String(
-        unsafe { CStr::from_ptr(text) }
+        (unsafe { CStr::from_ptr(text) }
             .to_string_lossy()
-            .into_owned(),
+            .into_owned())
+        .into(),
     ))
 }
 
@@ -10529,16 +10549,17 @@ pub extern "C" fn thaw_json_as_string(value: *mut Value) -> *const c_char {
                 return thaw_arena::owned_string(&wire);
             }
             let encoded = host_query(lease, 3).unwrap_or_else(|| "\"\"".into());
-            match JsonParser::new(encoded.as_bytes()).parse() {
+            (match JsonParser::new(encoded.as_bytes()).parse() {
                 Some(Value::String(text)) if text.starts_with('\u{1}') => {
-                    let copy = thaw_arena::owned_string(text);
+                    let copy = thaw_arena::owned_string(text.as_str());
                     note_plain_framed_string(copy);
                     return copy;
                 }
                 Some(Value::String(text)) => text,
                 Some(Value::Wtf8(bytes)) => return thaw_arena::owned_string(bytes),
-                _ => String::new(),
-            }
+                _ => String::new().into(),
+            })
+            .into_string()
         }
     };
     thaw_arena::owned_string(text)
@@ -10785,15 +10806,15 @@ unsafe extern "C" fn thaw_json_capture_stack_trace_at(
     }
     let text = |key: *const c_char, default: &str| match unsafe { &*thaw_json_get(value, key) } {
         Value::String(text) => text.clone(),
-        _ => default.to_string(),
+        _ => default.to_string().into(),
     };
     let (name, message) = (
         text(c"name".as_ptr(), "Error"),
         text(c"message".as_ptr(), ""),
     );
     let header = match (name.is_empty(), message.is_empty()) {
-        (true, _) => message,
-        (_, true) => name,
+        (true, _) => message.into_string(),
+        (_, true) => name.into_string(),
         _ => format!("{name}: {message}"),
     };
     let frames = unsafe { thaw_error_stack_frames(frame, ra, cut) };
@@ -10802,7 +10823,11 @@ unsafe extern "C" fn thaw_json_capture_stack_trace_at(
     } else {
         to_str(frames)
     };
-    object_insert(value, c"stack".as_ptr(), Value::String(header + &frames));
+    object_insert(
+        value,
+        c"stack".as_ptr(),
+        Value::String((header + &frames).into()),
+    );
     // V8 defines `stack` non-enumerable.
     match unsafe { value.as_ref() } {
         Some(Value::Object(shared)) => hide_key(shared, b"stack"),
@@ -11984,7 +12009,9 @@ pub unsafe extern "C" fn thaw_json_is_host_arraybuffer(value: *const Value) -> u
 pub extern "C" fn thaw_json_caught_error_message(value: *mut Value) -> *mut Value {
     if engine_is_thaw_js() {
         if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
-            return leak(host_query(lease, 35).map_or(Value::Null, Value::String));
+            return leak(
+                host_query(lease, 35).map_or(Value::Null, |text| Value::String(text.into())),
+            );
         }
     }
     thaw_json_get(value, c"message".as_ptr())
@@ -12261,7 +12288,7 @@ fn symbol_description(key: &[u8]) -> Option<Vec<u8>> {
 fn utf16_unit_value(unit: u16) -> Value {
     let bytes = wtf8_encode_utf16(&[unit]);
     match String::from_utf8(bytes) {
-        Ok(text) => Value::String(text),
+        Ok(text) => Value::String(text.into()),
         Err(error) => Value::Wtf8(error.into_bytes()),
     }
 }
@@ -12397,8 +12424,10 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
     let keys: Vec<Slot> = match unsafe { value.as_ref() } {
         Some(Value::Array(items)) => (0..shared_array_ref(items).len())
             .filter(|index| array_has_index(items, *index))
-            .map(|index| Value::String(index.to_string()))
-            .chain(std::iter::once(Value::String("length".to_string())))
+            .map(|index| Value::String(index.to_string().into()))
+            .chain(std::iter::once(Value::String(
+                ("length".to_string()).into(),
+            )))
             .collect(),
         Some(value) => {
             // Strings first, then Symbols (each in insertion order), like `Reflect.ownKeys`.
@@ -12438,7 +12467,7 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
         for key in host_enumerate_values(lease, 1) {
             let (text, key) = match key.into_value() {
                 Value::String(text) if is_symbol_key_wire(text.as_bytes()) => {
-                    (text.clone().into_bytes(), Value::String(text))
+                    (text.as_bytes().to_vec(), Value::String(text))
                 }
                 Value::Wtf8(bytes) if is_symbol_key_wire(&bytes) => {
                     (bytes.clone(), Value::Wtf8(bytes))
@@ -12560,7 +12589,7 @@ pub unsafe extern "C" fn thaw_json_number_values(value: *const Value) -> *mut u8
 
 fn native_string_value(value: &Value) -> *mut c_char {
     match value {
-        Value::String(text) => thaw_arena::owned_string(text),
+        Value::String(text) => thaw_arena::owned_string(text.as_str()),
         Value::Wtf8(bytes) => thaw_arena::owned_string(bytes),
         Value::BigInt(decimal) => thaw_arena::owned_string(decimal),
         Value::Host(_) => thaw_json_as_string(value as *const Value as *mut Value).cast_mut(),
@@ -13270,6 +13299,12 @@ pub extern "C" fn thaw_json_receiver_bool(value: u8) -> *mut Value {
     leak(Value::Bool(value != 0))
 }
 
+/// A number widened to `any`: an arena-owned box, as reading it back out of a temporary object gave.
+#[no_mangle]
+pub extern "C" fn thaw_json_box_number(value: f64) -> *mut Value {
+    thaw_json_track_arena_owned_root(leak(number_value(value)))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_receiver_number(value: f64) -> *mut Value {
     leak(number_value(value))
@@ -13348,7 +13383,7 @@ fn error_value_from_text(value: *const c_char, bytes: &[u8]) -> Option<Value> {
             unsafe { CStr::from_ptr(frames) }.to_string_lossy()
         )
     };
-    fields.insert(b"stack".to_vec(), (Value::String(header)).into());
+    fields.insert(b"stack".to_vec(), (Value::String(header.into())).into());
     let merged = unsafe { thaw_error_with_props(value) };
     let merged = unsafe { CStr::from_ptr(merged) }.to_bytes();
     if let Some(frame) = thaw_arena::error_wire::parse_tagged(merged) {
@@ -13481,9 +13516,9 @@ fn error_host_value_from_text(
                 let name = unsafe { thaw_error_name(canonical as *const c_char) };
                 if !name.is_null() {
                     let name = to_str(name);
-                    if !matches!(host_get_property(lease, b"name"), Value::String(current) if current == name)
+                    if !matches!(host_get_property(lease, b"name"), Value::String(current) if current.as_str() == name.as_str())
                     {
-                        host_set_property(lease, b"name", &Value::String(name));
+                        host_set_property(lease, b"name", &Value::String(name.into()));
                     }
                 }
             }
@@ -13518,7 +13553,7 @@ fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool)
         match marker {
             2 => {
                 fields.entry(b"cause".to_vec()).or_insert_with(|| {
-                    (Value::String(String::from_utf8_lossy(segment).into_owned())).into()
+                    (Value::String((String::from_utf8_lossy(segment).into_owned()).into())).into()
                 });
             }
             3 => code = Some(String::from_utf8_lossy(segment).into_owned()),
@@ -13552,7 +13587,7 @@ fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool)
     if let Some(code) = code {
         fields
             .entry(b"code".to_vec())
-            .or_insert((Value::String(code)).into());
+            .or_insert((Value::String(code.into())).into());
     }
 }
 
@@ -13589,7 +13624,7 @@ fn revive_tjs_date_marker(value: &Value) -> Option<Value> {
     }
     let timestamp = match &**fields.get(b"__thaw_tjs_date__".as_slice())? {
         number if number.as_f64().is_some() => number.clone(),
-        Value::String(text) if text == "NaN" => napi_non_finite_value(f64::NAN),
+        Value::String(text) if text.as_str() == "NaN" => napi_non_finite_value(f64::NAN),
         _ => return None,
     };
     let date = brand_internal_value(Value::shared_object(Fields::from([(
@@ -13817,7 +13852,9 @@ pub extern "C" fn thaw_json_map_or_set_entries(value: *mut Value) -> *mut Value 
     // A string iterates by code point (`[...anyString]`).
     if let Some(text) = value.as_str() {
         return leak(Value::shared_array(
-            text.chars().map(|c| Value::String(c.to_string())).collect(),
+            text.chars()
+                .map(|c| Value::String(c.to_string().into()))
+                .collect(),
         ));
     }
     let Some(fields) = value.as_object().filter(|_| is_branded_wrapper(value)) else {
@@ -15502,7 +15539,7 @@ mod tests {
             // A plain (non-host) prop keeps its value and takes no reference.
             set_error_prop(error, b"plain", &Value::String("x".into()));
             assert!(
-                matches!(error_prop_value(error, b"plain"), Value::String(text) if text == "x")
+                matches!(error_prop_value(error, b"plain"), Value::String(text) if text == "x".into())
             );
             assert_eq!(RETAIN_CALLS.with(Cell::get), 2);
             thaw_json_set_js_engine(0);
@@ -16076,7 +16113,7 @@ mod tests {
     fn a_framed_looking_copy_of_a_json_string_reaches_thaw_js_as_a_string_token() {
         std::thread::spawn(|| {
             thaw_json_set_js_engine(1);
-            let source = Value::String("\u{1}Error\u{1}boom".to_string());
+            let source = Value::String(("\u{1}Error\u{1}boom".to_string()).into());
             let copy = thaw_json_as_string(&source as *const Value as *mut Value);
             let value = thaw_json_receiver_string(copy);
             let Value::Object(fields) = (unsafe { &*value }) else {
@@ -16102,7 +16139,7 @@ mod tests {
 
     #[test]
     fn revive_framed_errors_reaches_nested_object_values() {
-        let framed = Value::String("\u{1}TypeError\u{1}native failure".to_string());
+        let framed = Value::String(("\u{1}TypeError\u{1}native failure".to_string()).into());
         let fields = Fields::from([
             (b"error".to_vec(), framed),
             (b"status".to_vec(), Value::Null),
@@ -16136,7 +16173,10 @@ mod tests {
             |ms: Value| Value::shared_object(Fields::from([(b"__thaw_tjs_date__".to_vec(), ms)]));
         let root = Value::shared_object(Fields::from([
             (b"d".to_vec(), marker(number_value(86400000.0))),
-            (b"n".to_vec(), marker(Value::String("NaN".to_string()))),
+            (
+                b"n".to_vec(),
+                marker(Value::String(("NaN".to_string()).into())),
+            ),
             (
                 b"a".to_vec(),
                 Value::shared_array(vec![(marker(number_value(0.0))).into()]),

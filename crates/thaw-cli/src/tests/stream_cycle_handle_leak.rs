@@ -7,14 +7,16 @@
 // runs an exact reset, and `__thaw_gc` then unpins dead wrappers and releases what that reset reclaimed.
 const SETTLE: &str = "let settlePad = '';\nfunction settle(turns: number): void {\n  if (turns === 0) return;\n  for (let k = 0; k < 500000; k++) settlePad = 'pad' + k;\n  setTimeout(() => { (globalThis as any).__thaw_gc(); settle(turns - 1); }, 1);\n}\n";
 
-fn stream_cycle_run(cycles: usize, body: &str, imports: &str, after: &str) -> (usize, usize) {
+/// `settled`: read the count after `SETTLE` has reclaimed what is dead, not wherever the last reset happened to fall.
+fn stream_cycle_run(cycles: usize, body: &str, imports: &str, after: &str, settled: bool) -> (usize, usize) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("thaw-cli-stream_cycle-{}-{unique}-{cycles}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("main.ts");
+    let (settle, at_end) = if settled { (SETTLE, "settle(4); ") } else { ("", "") };
     let source = format!(
-        "{imports}\nlet done = 0;\nfunction round(i: number): void {{\n  if (i === {cycles}) {{ console.log('cycles', done); return; }}\n{body}\n}}\nround(0);\n{after}"
+        "{imports}\n{settle}let done = 0;\nfunction round(i: number): void {{\n  if (i === {cycles}) {{ console.log('cycles', done); {at_end}return; }}\n{body}\n}}\nround(0);\n{after}"
     );
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
@@ -37,11 +39,10 @@ fn stream_cycle_run(cycles: usize, body: &str, imports: &str, after: &str) -> (u
 }
 
 fn assert_cycles_are_flat(body: &str, imports: &str) {
-    let (small_handles, small_rss) = stream_cycle_run(2000, body, imports, "");
-    let (large_handles, large_rss) = stream_cycle_run(8000, body, imports, "");
+    let (small_handles, small_rss) = stream_cycle_run(2000, body, imports, "", true);
+    let (large_handles, large_rss) = stream_cycle_run(8000, body, imports, "", true);
     assert!(
-        // a Json callback argument (the chunk) is reclaimed by the next arena reset, so the count saw-tooths by a few
-        // hundred; a leak is tens of thousands at 8000 cycles
+        // a leak is tens of thousands at 8000 cycles
         large_handles <= small_handles + 1000,
         "live handles grow with the cycle count: {small_handles} at 2000 cycles, {large_handles} at 8000"
     );
@@ -138,8 +139,8 @@ fn aot_subclass_listener_still_fires_after_its_registration_lease_is_released() 
 // Only the handle count is asserted: the JS objects of the finished streams stay reachable from the engine's native
 // roots for the length of such a drain (about 25 objects per cycle), which shows in the RSS.
 fn assert_handles_are_flat(body: &str, imports: &str, after: &str) {
-    let (small_handles, _) = stream_cycle_run(2000, body, imports, after);
-    let (large_handles, _) = stream_cycle_run(8000, body, imports, after);
+    let (small_handles, _) = stream_cycle_run(2000, body, imports, after, false);
+    let (large_handles, _) = stream_cycle_run(8000, body, imports, after, false);
     assert!(
         large_handles <= small_handles + 1000,
         "live handles grow with the cycle count: {small_handles} at 2000 cycles, {large_handles} at 8000"

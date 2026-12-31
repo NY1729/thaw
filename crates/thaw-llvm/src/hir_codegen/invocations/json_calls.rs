@@ -140,6 +140,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 let value = self.compile_expr(value)?;
                 return self.compile_json_bigint(value);
             }
+            "__thaw_json_box_number" => {
+                return self.compile_single_arg_call("thaw_json_box_number", args, "JSON number box");
+            }
             "__thaw_json_receiver_number" => {
                 return self.compile_single_arg_call(
                     "thaw_json_receiver_number", args, "JSON number");

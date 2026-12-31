@@ -43,6 +43,37 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         "(function () {{\n{}\n{clone}\n}})();",
         include_str!("../js/clone_env.js")
     );
+    // thaw-js's Node surface flags: a prelude's plain assignment is enumerable, Node's builtin global is not
+    let lib = thaw_js!("lib.rs");
+    let flags = &lib[lib
+        .find("const NODE_GLOBAL_FLAGS")
+        .expect("NODE_GLOBAL_FLAGS")..];
+    let hidden: String = flags[..flags.find("\n];").expect("NODE_GLOBAL_FLAGS")]
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("(\"")?.split_once("\", \"-"))
+        .map(|(name, _)| format!("'{name}',"))
+        .collect();
+    let hide = format!(
+        "for (const n of [{hidden}]) if (Object.getOwnPropertyDescriptor(globalThis, n)?.enumerable) Object.defineProperty(globalThis, n, {{ enumerable: false }});"
+    );
+    // the `Symbol.toStringTag`s thaw-js's shape pass adds to what these preludes define
+    let tags: String = thaw_js!("builtin_table_embed.tsv")
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let path = fields.next()?.strip_suffix(".prototype")?;
+            let tagged = fields.next()? == "@@toStringTag" && fields.next()? == "data";
+            (tagged && !path.starts_with('%') && !path.contains('.')).then(|| {
+                format!(
+                    "['{path}', '{}'],",
+                    line.rsplit('\t').next().unwrap_or(path)
+                )
+            })
+        })
+        .collect();
+    let hide = format!(
+        "{hide}\nfor (const [n, value] of [{tags}]) {{ const p = globalThis[n]?.prototype; if (p && !Object.hasOwn(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, {{ value, configurable: true }}); }}"
+    );
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
         // as thaw-js's web/console.rs wraps it: the global `console` is what the file builds
@@ -93,6 +124,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         ("iterators.js", iterators),
         ("iterator_from.js", from.to_string()),
         ("bridge.js", bridge),
+        ("globals", hide),
     ];
     for (name, source) in sources {
         v8::tc_scope!(let tc, scope);
