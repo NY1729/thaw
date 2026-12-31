@@ -30,6 +30,8 @@ named,false,WritableStream,true,function
 147e82faca64a021f4af180c2acbeaa8be6a43478105110702869e353cda8c46
 36
 object function object true
+6 7 undefinedx,y,z
+ERR_SCRIPT_EXECUTION_TIMEOUT
 tick
 received 4194304 bytes, then eof
 server connect a:1
