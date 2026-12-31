@@ -74,3 +74,22 @@ console.log(out);
 "##;
     assert_eq!(compile_and_run(source, "any_cached_read"), "1,4,undefined,5,undefined,undefined,undefined,1,4,undefined,5,undefined,undefined,undefined,1;1;n;\n");
 }
+
+// Reading a number from a string being appended to keeps its buffer, and copies taken earlier stay as they were.
+#[test]
+fn numeric_reads_between_appends_leave_copies_alone() {
+    let source = r##"function main(): void {
+  let s = ""; let out = ""; const kept: string[] = []; let n = 0;
+  for (let i = 0; i < 40; i++) {
+    s += "a" + i;
+    n += s.length + s.charCodeAt(0) + s.indexOf(s) + s.lastIndexOf("a");
+    if (i % 7 === 0) { const t = s; kept.push(t); }
+    if (s.includes("a3") && s.startsWith("a0") && s.endsWith("" + i)) n++;
+    n += s.length;
+  }
+  out = n + " " + kept.map((k) => k.length).join(",") + " " + kept[2];
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "append_numeric_reads"), "10122 2,16,35,56,77,98 a0a1a2a3a4a5a6a7a8a9a10a11a12a13a14\n");
+}

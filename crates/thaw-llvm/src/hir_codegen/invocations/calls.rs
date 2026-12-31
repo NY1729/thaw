@@ -7,6 +7,39 @@ impl<'ctx> HirCompiler<'ctx> {
         // Keep this dispatcher small: chains of immediately-invoked lambdas (one per
         // argument binding) recurse through here, and `compile_named_call` has a
         // frame of ~100 KiB in debug builds.
+        // A string intrinsic that answers with a number keeps no alias of the string it reads, so it leaves a
+        // loop-local `s += x` buffer the variable's own: reading `s.length` must not force the next append to
+        // copy. Only with arguments that cannot append meanwhile.
+        let borrowed = match (callee, args) {
+            (HirExpr::Var(name), [HirExpr::Var(string), rest @ ..])
+                if matches!(
+                    name.as_str(),
+                    "__thaw_string_length"
+                        | "__thaw_string_char_code_at"
+                        | "__thaw_string_code_point_at"
+                        | "__thaw_string_index_of"
+                        | "__thaw_string_last_index_of"
+                        | "__thaw_string_includes"
+                        | "__thaw_string_starts_with"
+                        | "__thaw_string_ends_with"
+                ) && rest
+                    .iter()
+                    .all(|arg| matches!(arg, HirExpr::Var(_) | HirExpr::Lit(_))) =>
+            {
+                self.variables.get(string).and_then(|(cell, _)| {
+                    let cell = *cell;
+                    self.string_append_states
+                        .remove(&cell)
+                        .map(|state| (cell, state))
+                })
+            }
+            _ => None,
+        };
+        if let Some((cell, state)) = borrowed {
+            let result = self.compile_named_call(callee, args);
+            self.string_append_states.insert(cell, state);
+            return result;
+        }
         match callee {
             HirExpr::Var(_) => self.compile_named_call(callee, args),
             _ => self.compile_expression_call(callee, args),
