@@ -50,6 +50,8 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             "dom_exception.js",
             thaw_js!("web/dom_exception.js").to_string(),
         ),
+        // over buffer.js's stand-ins, as thaw-js installs it
+        ("text_codec.js", wrapped(thaw_js!("web/text_codec.js"))),
         ("event_target.js", wrapped(thaw_js!("web/event_target.js"))),
         ("abort.js", thaw_js!("web/abort.js").to_string()),
         ("blob.js", thaw_js!("web/blob.js").to_string()),

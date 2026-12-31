@@ -12,7 +12,6 @@ use crate::sockets::WATCHES;
 
 struct Timer {
     due: Instant,
-    every: Option<Duration>,
     refed: bool,
     run: v8::Global<v8::Function>,
 }
@@ -42,20 +41,27 @@ pub(crate) fn ret(scope: Scope, rv: &mut v8::ReturnValue, text: &str) {
     rv.set(v8::String::new(scope, text).unwrap().into());
 }
 
-fn bytes_of(value: v8::Local<v8::Value>) -> Vec<u8> {
-    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).expect("bytes");
+/// The bytes of a typed array. A TypeError (thrown here, `None`) for anything else, such as an object that only
+/// inherits from `Buffer.prototype`.
+fn bytes_of(scope: Scope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+        let message = v8::String::new(scope, "argument must be a typed array").unwrap();
+        let error = v8::Exception::type_error(scope, message);
+        scope.throw_exception(error);
+        return None;
+    };
     let mut out = vec![0; view.byte_length()];
     view.copy_contents(&mut out);
-    out
+    Some(out)
 }
 
 /// `(typed array, start, end)` arguments as the bytes they select.
-fn window(scope: Scope, args: &v8::FunctionCallbackArguments) -> Vec<u8> {
-    let mut bytes = bytes_of(args.get(0));
+fn window(scope: Scope, args: &v8::FunctionCallbackArguments) -> Option<Vec<u8>> {
+    let mut bytes = bytes_of(scope, args.get(0))?;
     let start = (num(scope, args, 1) as usize).min(bytes.len());
     let end = (num(scope, args, 2) as usize).min(bytes.len());
     bytes.truncate(end.max(start));
-    bytes.split_off(start)
+    Some(bytes.split_off(start))
 }
 
 fn ret_bytes(scope: Scope, rv: &mut v8::ReturnValue, bytes: Vec<u8>) {
@@ -97,7 +103,7 @@ pub(crate) fn install(scope: Scope) {
             ret_bytes(s, &mut r, text);
         }
         "__thaw_utf8_decode" => |s, a, r| {
-            let bytes = bytes_of(a.get(0));
+            let Some(bytes) = bytes_of(s, a.get(0)) else { return };
             let start = (num(s, &a, 1) as usize).min(bytes.len());
             let end = if a.get(2).is_undefined() { bytes.len() } else { (num(s, &a, 2) as usize).min(bytes.len()) };
             let slice = &bytes[start..end.max(start)];
@@ -107,12 +113,13 @@ pub(crate) fn install(scope: Scope) {
             ret(s, &mut r, &String::from_utf8_lossy(slice));
         }
         "__thaw_utf8_tail" => |s, a, r| {
-            let bytes = bytes_of(a.get(0));
+            let Some(bytes) = bytes_of(s, a.get(0)) else { return };
             let tail = (1..=3.min(bytes.len())).find(|&k| matches!(std::str::from_utf8(&bytes[bytes.len() - k..]), Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()));
             r.set_double(tail.unwrap_or(0) as f64);
         }
         "__thaw_hex_encode" => |s, a, r| {
-            let text = hex(&window(s, &a));
+            let Some(bytes) = window(s, &a) else { return };
+            let text = hex(&bytes);
             ret(s, &mut r, &text);
         }
         "__thaw_hex_decode" => |s, a, r| {
@@ -122,7 +129,7 @@ pub(crate) fn install(scope: Scope) {
             ret_bytes(s, &mut r, bytes);
         }
         "__thaw_latin1_decode" => |s, a, r| {
-            let mut bytes = window(s, &a);
+            let Some(mut bytes) = window(s, &a) else { return };
             if a.get(3).boolean_value(s) {
                 bytes.iter_mut().for_each(|b| *b &= 0x7f);
             }
@@ -132,7 +139,7 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_b64_encode" => |s, a, r| {
             const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let bytes = window(s, &a);
+            let Some(bytes) = window(s, &a) else { return };
             let url = a.get(3).boolean_value(s);
             let table = if url { URL } else { STD };
             let mut out = String::new();
@@ -164,8 +171,8 @@ pub(crate) fn install(scope: Scope) {
             ret_bytes(s, &mut r, out);
         }
         "__thaw_bytes_find" => |s, a, r| {
-            let hay = bytes_of(a.get(0));
-            let needle = if a.get(1).is_array_buffer_view() { bytes_of(a.get(1)) } else { vec![a.get(1).number_value(s).unwrap_or(0.0) as i64 as u8] };
+            let Some(hay) = bytes_of(s, a.get(0)) else { return };
+            let needle = if a.get(1).is_array_buffer_view() { bytes_of(s, a.get(1)).unwrap_or_default() } else { vec![a.get(1).number_value(s).unwrap_or(0.0) as i64 as u8] };
             let from = a.get(2).number_value(s).unwrap_or(f64::NAN);
             let last = a.get(3).boolean_value(s);
             let found = (needle.len() <= hay.len()).then(|| {
@@ -182,7 +189,8 @@ pub(crate) fn install(scope: Scope) {
             r.set_double(found.map_or(-1.0, |i| i as f64));
         }
         "__thaw_bytes_cmp" => |s, a, r| {
-            let (x, y) = (bytes_of(a.get(0)), bytes_of(a.get(1)));
+            let Some(x) = bytes_of(s, a.get(0)) else { return };
+            let Some(y) = bytes_of(s, a.get(1)) else { return };
             let (ts, te, ss, se) = (num(s, &a, 2) as usize, num(s, &a, 3) as usize, num(s, &a, 4) as usize, num(s, &a, 5) as usize);
             let (sl, tl) = (se.saturating_sub(ss), te.saturating_sub(ts));
             let n = sl.min(tl).min(x.len().saturating_sub(ss)).min(y.len().saturating_sub(ts));
@@ -193,13 +201,12 @@ pub(crate) fn install(scope: Scope) {
             let Ok(f) = v8::Local::<v8::Function>::try_from(a.get(0)) else { return };
             let run = v8::Global::new(s, f);
             let delay = Duration::from_millis(u64::from(num(s, &a, 1).max(1)));
-            let every = a.get(2).boolean_value(s).then_some(delay);
             let id = TIMERS.with(|t| {
                 let t = &mut *t.borrow_mut();
                 t.next += 1;
                 let due = Instant::now() + delay;
                 t.order.insert((due, t.next), ());
-                t.by_id.insert(t.next, Timer { due, every, refed: true, run });
+                t.by_id.insert(t.next, Timer { due, refed: true, run });
                 t.next
             });
             r.set_double(f64::from(id));
@@ -459,7 +466,7 @@ fn wait_io(timeout: Option<Duration>) -> Vec<v8::Global<v8::Function>> {
     })
 }
 
-/// The next due timer's callback, re-armed first if it repeats.
+/// The next due timer's callback (base.js re-arms a repeating one).
 fn due_timer() -> Option<v8::Global<v8::Function>> {
     TIMERS.with(|t| {
         let t = &mut *t.borrow_mut();
@@ -468,15 +475,7 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
             return None;
         }
         t.order.remove(&(due, id));
-        let timer = t.by_id.get_mut(&id)?;
-        match timer.every {
-            Some(every) => {
-                timer.due = Instant::now() + every;
-                t.order.insert((timer.due, id), ());
-                Some(timer.run.clone())
-            }
-            None => Some(t.by_id.remove(&id)?.run),
-        }
+        Some(t.by_id.remove(&id)?.run)
     })
 }
 
