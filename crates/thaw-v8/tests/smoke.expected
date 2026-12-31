@@ -14,6 +14,10 @@ object native
 number 7
 true true
 E_GIVEN
+true
+TypeError [ERR_X]: bad
+true
+3 3
 main
 child 5
 7

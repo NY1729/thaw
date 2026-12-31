@@ -74,6 +74,23 @@ fn a_number_boxed_into_any_keeps_its_value() {
     assert_eq!(compile_and_run(source, "any_boxed_number"), "0 number false [0];0 number true [0];1.5 number false [1.5];NaN number false [null];Infinity number false [null];-Infinity number false [null];9007199254740992 number false [9007199254740992];1e+300 number false [1e+300];\n");
 }
 
+// `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
+#[test]
+fn exec_sees_a_subject_that_grew() {
+    let source = r##"function main(): void {
+  let s = "a1 ".repeat(40); let out = "";
+  for (let round = 0; round < 3; round++) {
+    const re = /[a-z](\d)/g; let n = 0; let m = re.exec(s); let last = "";
+    while (m !== null) { n++; last = m[1] + ":" + m.index + ":" + m.input.length; m = re.exec(s); }
+    out += n + " " + last + ";";
+    s += "b" + round + " é ";
+  }
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "exec_grown_subject"), "40 1:117:120;41 0:120:125;42 1:125:130;\n");
+}
+
 // One read site sees objects of several layouts, one with its own table, and non-objects; expected output from node.
 #[test]
 fn a_cached_field_read_follows_the_layout_it_is_given() {
