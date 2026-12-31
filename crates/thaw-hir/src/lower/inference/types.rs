@@ -3248,6 +3248,18 @@ impl<'a> FnLowerer<'a> {
                     // top-level function it defined, by name, with `Json`
                     // args in and a `Json` result out.
                     "loadScript" | "loadThawJs" | "declareThawJs" => return Ok(HirType::Bool),
+                    // the last operand crosses as a `Json` pointer: any other type would be read as one
+                    "callDynamic" | "callDynamicValue" | "callDynamicValueHandle" | "callDynamicMethod"
+                    | "callDynamicMethodHandle"
+                        if match args.last() {
+                            Some(arguments) => self.infer_expr_type(arguments)? != HirType::Json,
+                            None => true,
+                        } =>
+                    {
+                        return Err(format!(
+                            "`{name}` takes its arguments as an `any` array, e.g. `JSON.parse(\"[1]\")`"
+                        ));
+                    }
                     "callDynamic" => return Ok(HirType::Json),
                     "newDynamicFunction" | "__thaw_eval_class_token" => return Ok(HirType::JsValue),
                     "getDynamicValue" => return Ok(HirType::JsValue),
