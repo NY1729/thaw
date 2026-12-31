@@ -58,6 +58,26 @@
     return count;
   };
 
+  // ----- what compiled code pins for script objects, released once V8 has collected them -----
+  // Swept as the tables grow, not by a FinalizationRegistry: its tasks need a pumped platform, which user
+  // registries would see too. The maps hold WeakRefs; a dead entry gives its native pin back.
+  let grown = 0, bound = 1024;
+  const sweeps = [];
+  const grew = (cost = 1) => {
+    if ((grown += cost) < bound) return;
+    grown = 0;
+    let live = 0;
+    for (const sweep of sweeps) live += sweep();
+    bound = Math.max(1024, live >> 2); // entries newer than the last major GC count as live
+    __clear_kept(); // or a `WeakRef` keeps its target until the next microtask checkpoint
+  };
+  const prune = (map, gone) => {
+    for (const [key, ref] of map) {
+      if (!ref.deref()) { map.delete(key); gone?.(key); }
+    }
+    return map.size;
+  };
+
   // ----- errors: the framed text compiled code reads -----
   const describe = (e) => {
     if (typeof e === 'object' && e !== null && typeof e.message === 'string') {
@@ -118,10 +138,15 @@
   // ----- compiled byte stores (`{"x":{p,sl,o,l,k,pin,u}}`), aliased -----
   const stores = new Map(), views = new Map();
   const viewTypes = [, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, globalThis.Float16Array];
+  sweeps.push(() => prune(stores), () => prune(views));
   const external = ({ p, sl, o, l, k, pin, u }) => {
-    let store = stores.get(p);
+    let store = stores.get(p)?.deref();
     if (store && store.byteLength === sl) __unpin(u, pin);
-    else stores.set(p, (store = __native_store(p, sl)));
+    else {
+      // the pin is dropped when V8 frees this store's memory block
+      stores.set(p, new WeakRef(store = __native_store(p, sl, u, pin)));
+      grew(1 + (sl >>> 16));
+    }
     if (k === 1) return store;
     if (k === 2) return new DataView(store, o, l);
     const key = `${p}:${o}:${l}:${k}`;
@@ -661,11 +686,12 @@
   };
 
   // ----- compiled callbacks -----
-  const identities = new Map();
+  const identities = new Map(), slotsOf = new Map();
+  sweeps.push(() => prune(identities, (key) => { __drop_callback(slotsOf.get(key)); slotsOf.delete(key); }));
   const callback = (key, params, hasRest, jsvalueMask, errorMask, make) => {
     'use strict'; // a callback called with no receiver sees `this` as undefined, as a module's function does
-    const cached = identities.get(key);
-    if (cached) return store(cached);
+    const cached = identities.get(key)?.deref();
+    if (cached) { __drop_callback(make); return store(cached); }
     const f = function (...args) {
       const fixed = hasRest ? params - 1 : params;
       const items = [this];
@@ -698,6 +724,7 @@
       if (__is_async(make)) {
         return new Promise((resolve, reject) => {
           __invoke(make, wire, (rejected, out) => {
+            void f; // the closure's environment stays pinned until its Promise settles
             if (failed(out || null)) reject(fromThrown(out));
             else if (rejected) reject(new Error('native Promise rejected'));
             else resolve(out ? decode(out) : undefined);
@@ -710,13 +737,24 @@
       return decode(out);
     };
     Object.defineProperty(f, 'length', { value: hasRest ? params - 1 : params, configurable: true });
-    identities.set(key, f);
-    return store(f);
+    const stale = slotsOf.get(key);
+    if (stale !== undefined) __drop_callback(stale);
+    identities.set(key, new WeakRef(f));
+    slotsOf.set(key, make);
+    const id = store(f);
+    grew();
+    return id;
   };
 
   // ----- native wrapper identity: one live script wrapper per native object and layout -----
   const wrappers = new Map(), owners = new WeakMap();
   const liveWrapper = (pointer, layout) => wrappers.get(pointer)?.get(layout)?.deref();
+  sweeps.push(() => {
+    for (const [pointer, layouts] of wrappers) {
+      if (!prune(layouts)) { wrappers.delete(pointer); __unroot_native(pointer); }
+    }
+    return wrappers.size;
+  });
 
   // ----- AOT classes extending a script class (thaw-js's aot_derived.rs) -----
   // ponytail: a pair lives as long as the process, like every interned native object; collect with a V8 weak
@@ -973,6 +1011,7 @@
         wrappers.get(pointer).set(layout, new WeakRef(wrapper));
         if (!owners.has(wrapper)) owners.set(wrapper, []);
         owners.get(wrapper).push([pointer, layout]);
+        grew();
       }
       const id = store(canonical);
       release(candidate);
