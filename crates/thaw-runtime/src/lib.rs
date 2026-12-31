@@ -19,7 +19,7 @@
 #![cfg_attr(test, allow(unused_unsafe))]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::CString;
 use std::io::{Read, Write};
 #[cfg(unix)]
