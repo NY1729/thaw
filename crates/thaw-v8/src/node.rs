@@ -299,4 +299,105 @@ mod tests {
         )
         .unwrap();
     }
+
+    /// Names a builtin only uses behind a `typeof` / existence check, or that travel with one that does route to thaw-js.
+    const V8_MAY_LACK: &[&str] = &[
+        "__thaw_loop_stats",
+        "__thaw_process_write_bytes",
+        "__thaw_run_main_file",
+        "__thaw_tty_set_raw_mode",
+        "__thaw_tty_write",
+        "__thaw_vm_eval",
+        "__thaw_vm_free",
+        // only in node:worker_threads, which `__thaw_worker_spawn` routes
+        "__thaw_worker_decode",
+        "__thaw_worker_encode",
+        "__thaw_worker_read_source",
+        "__thaw_worker_ref",
+        "__thaw_worker_send",
+        "__thaw_worker_stdin",
+        "__thaw_worker_terminate",
+        // not natives: the builtins and bundles define these themselves (globals, locals, method names, markers);
+        // thaw-js only names them too
+        "__thaw_",
+        "__thaw_adopt_socket",
+        "__thaw_bundle_builtin_names",
+        "__thaw_bundle_cjs_export_names",
+        "__thaw_bundle_cjs_namespace",
+        "__thaw_bundle_commonjs_contexts",
+        "__thaw_bundle_create_require",
+        "__thaw_bundle_entry_key",
+        "__thaw_bundle_export_graphs",
+        "__thaw_bundle_factories",
+        "__thaw_bundle_factory_spans",
+        "__thaw_bundle_import_maps",
+        "__thaw_bundle_origin_for",
+        "__thaw_bundle_require_maps",
+        "__thaw_closeWithCallback",
+        "__thaw_endNow",
+        "__thaw_esm_origin_",
+        "__thaw_listenPathWithCallback",
+        "__thaw_listenWithCallback",
+        "__thaw_listenWithHostCallback",
+        "__thaw_native_registered",
+        "__thaw_onClientError",
+        "__thaw_onConnection",
+        "__thaw_onError",
+        "__thaw_onTimeout",
+        "__thaw_poll_platform_events",
+        "__thaw_private_origin_key",
+        "__thaw_private_origin_spec",
+        "__thaw_require",
+        "__thaw_setTimeoutWithCallback",
+        "__thaw_vm_context",
+        "__thaw_vm_prototypes",
+    ];
+
+    fn names(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if file != "tests" {
+                    names(&path, found);
+                }
+                continue;
+            }
+            if file.ends_with("tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            for (at, _) in text.match_indices("__thaw_") {
+                let end = text[at..]
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(text.len() - at);
+                found.insert(text[at..at + end].to_string());
+            }
+        }
+    }
+
+    /// Every native thaw-js has and a builtin names must exist on V8, send the program to thaw-js, or be listed above.
+    #[test]
+    fn thaw_js_only_natives_fall_back() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let (mut thaw_js, mut builtins) = Default::default();
+        names(&crates.join("thaw-js/src"), &mut thaw_js);
+        names(&crates.join("thaw-registry/src/registry"), &mut builtins);
+        names(&crates.join("thaw-node-builtins/src"), &mut builtins);
+        let uncovered: Vec<&String> = builtins
+            .intersection(&thaw_js)
+            .filter(|name| {
+                let features = thaw_bridge::required_runtime_features(name);
+                !["needs-thaw-js", "sqlite", "tls"]
+                    .iter()
+                    .any(|f| features.contains(f))
+                    && !V8_MAY_LACK.contains(&name.as_str())
+            })
+            .collect();
+        crate::load(&format!(
+            "const lacks = {uncovered:?}.filter((n) => !(n in globalThis)); if (lacks.length) throw new Error('not on V8 and no thaw-js fallback: ' + lacks.join(' '));"
+        ))
+        .unwrap();
+        crate::load("if (!__thaw_util_types.isDate(new Date()) || __thaw_util_types.isNumberObject(1)) throw new Error('util.types');").unwrap();
+    }
 }
