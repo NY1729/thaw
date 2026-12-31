@@ -134,11 +134,11 @@ globalThis.process = {
   versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
   config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
   exitCode: undefined, _exiting: false, nextTick,
-  stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
+  stdout: {}, stderr: {},
 };
 // ponytail: the process members Node's tests reach first; no handles or requests in the resource lists.
 {
-  const invalid = (Type, code, message) => Object.assign(new Type(message), { code });
+  const invalid = (Type, code, message) => __thaw_node_code(new Type(message), code);
   const received = (v) => (v === null || v === undefined ? ` Received ${v}`
     : typeof v === 'object' ? ` Received an instance of ${v.constructor?.name ?? 'Object'}`
       : ` Received type ${typeof v} (${typeof v === 'string' ? `'${v}'` : String(v)})`);
@@ -193,35 +193,58 @@ globalThis.process = {
     sourceMaps = value;
   };
 }
-// `process` events; the host emits `exit`, `uncaughtException` and `unhandledRejection`.
-{
+// Listener methods over a map of their own, for `process` and its standard streams.
+const listening = (target) => {
   const events = new Map();
   const list = (name) => events.get(name) ?? [];
   const add = (name, f, once, first) => {
     const added = { f, once };
     events.set(name, first ? [added, ...list(name)] : [...list(name), added]);
-    return process;
+    return target;
   };
   const remove = (name, f) => {
     const at = list(name).findLastIndex((l) => l.f === f);
     if (at >= 0) events.set(name, list(name).filter((_, i) => i !== at));
-    return process;
+    return target;
   };
   const emit = (name, ...args) => {
     const found = list(name);
     for (const l of found) {
       if (l.once) remove(name, l.f);
-      Reflect.apply(l.f, process, args);
+      Reflect.apply(l.f, target, args);
     }
     return found.length > 0;
   };
-  Object.assign(process, {
+  Object.assign(target, {
     on: (n, f) => add(n, f), addListener: (n, f) => add(n, f), once: (n, f) => add(n, f, true),
     prependListener: (n, f) => add(n, f, false, true), prependOnceListener: (n, f) => add(n, f, true, true),
     off: remove, removeListener: remove,
-    removeAllListeners: (n) => { if (n === undefined) events.clear(); else events.delete(n); return process; },
+    removeAllListeners: (n) => { if (n === undefined) events.clear(); else events.delete(n); return target; },
     emit, listeners: (n) => list(n).map((l) => l.f), listenerCount: (n) => list(n).length,
   });
+  return emit;
+};
+{
+  // its own prototype, which the bridge links under `EventEmitter.prototype`
+  const constructor = function process() {};
+  constructor.prototype = Object.create(Object.prototype, { constructor: { value: constructor, writable: true, configurable: true } });
+  Object.setPrototypeOf(process, constructor.prototype);
+  const emit = listening(process);
+  // enough of a stream for `pipe` and `pipeline`; writes are synchronous
+  for (const [fd, stream] of [[1, process.stdout], [2, process.stderr]]) {
+    const emitted = listening(stream);
+    const done = (cb) => { if (typeof cb === 'function') nextTick(cb); };
+    stream.fd = fd;
+    stream.write = (chunk, encoding, cb) => { __write(fd, String(chunk)); done(typeof encoding === 'function' ? encoding : cb); return true; };
+    // as Node: the standard streams are never closed
+    stream.end = (chunk, encoding, cb) => {
+      const callback = [chunk, encoding, cb].find((a) => typeof a === 'function');
+      if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') stream.write(chunk, encoding);
+      nextTick(() => { emitted('finish'); done(callback); });
+      return stream;
+    };
+    stream.destroy = (error) => { nextTick(() => { if (error) emitted('error', error); emitted('close'); }); return stream; };
+  }
   globalThis.__thaw_emit_uncaught = (error, origin) => {
     emit('uncaughtExceptionMonitor', error, origin);
     return emit('uncaughtException', error, origin);

@@ -148,3 +148,13 @@ try {
 }
 loadScript(`globalThis.heir = () => Object.create(Buffer.prototype);`);
 console.log(typeof callDynamic("heir", JSON.parse("[]")));
+// Node's shape of the globals, and a compiled function's name
+loadScript(`
+  globalThis.shape = (f) => [
+    f.name, Object.getOwnPropertyDescriptor(globalThis, "URL").enumerable, WritableStream.prototype[Symbol.toStringTag],
+    process instanceof process.constructor, typeof process.stdout.on,
+  ].join();
+`);
+function named() {}
+const shape: any = getDynamicValue("shape");
+console.log(String(shape(named)));
