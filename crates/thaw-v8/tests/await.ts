@@ -12,6 +12,7 @@ async function main(): Promise<void> {
   } catch (e) {
     console.log("catch");
   }
+  await new Promise<void>((resolve) => setTimeout(resolve, 5));
   setTimeout(() => console.log("timer"), 1);
   const again = Date.now();
   while (Date.now() - again < 5) {}
