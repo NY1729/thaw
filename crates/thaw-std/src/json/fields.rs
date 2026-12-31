@@ -7,6 +7,7 @@ use super::Slot;
 use indexmap::IndexMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Large = IndexMap<Vec<u8>, Slot>;
 
@@ -16,17 +17,26 @@ const MAX_SHAPES: u32 = 4096;
 const MAX_SHAPE_KEY: usize = 64;
 const MAX_NEXT: usize = 16;
 
+// never reused, so a remembered (id, index) pair cannot name another layout; 0 is no shape
+static NEXT_SHAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn new_shape(keys: Vec<Vec<u8>>) -> Rc<Shape> {
+    Rc::new(Shape {
+        id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
+        keys,
+        next: RefCell::default(),
+    })
+}
+
 pub(crate) struct Shape {
+    id: u64,
     keys: Vec<Vec<u8>>,
     // searched linearly, so bounded: an object past `MAX_NEXT` distinct next keys keeps its own table
     next: RefCell<Vec<Rc<Shape>>>,
 }
 
 thread_local! {
-    static EMPTY_SHAPE: Rc<Shape> = Rc::new(Shape {
-        keys: Vec::new(),
-        next: RefCell::default(),
-    });
+    static EMPTY_SHAPE: Rc<Shape> = new_shape(Vec::new());
     static SHAPES: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -58,10 +68,7 @@ impl Shape {
         SHAPES.with(|shapes| shapes.set(count + 1));
         let mut keys = self.keys.clone();
         keys.push(key.to_vec());
-        let shape = Rc::new(Shape {
-            keys,
-            next: RefCell::default(),
-        });
+        let shape = new_shape(keys);
         next.push(shape.clone());
         Some(shape)
     }
@@ -259,6 +266,25 @@ impl Fields {
             Self::Shaped { shape, slots } => shape.position(key).map(|index| &slots[index]),
             Self::Large(map) => map.get(key),
         }
+    }
+    /// `get` for a call site that always asks for the same key: `cache` remembers where the last layout had it, so
+    /// objects of that layout are read without comparing any key. `None` also for an object with its own table.
+    pub(super) fn get_cached(
+        &self,
+        key: *const std::ffi::c_char,
+        cache: &AtomicU64,
+    ) -> Option<&Slot> {
+        let Self::Shaped { shape, slots } = self else {
+            return None;
+        };
+        let seen = cache.load(Ordering::Relaxed);
+        if seen >> 8 == shape.id {
+            return slots.get((seen & 0xff) as usize);
+        }
+        // SAFETY: the caller passes the site's NUL-terminated literal
+        let index = shape.position(unsafe { std::ffi::CStr::from_ptr(key) }.to_bytes())?;
+        cache.store(shape.id << 8 | index as u64, Ordering::Relaxed);
+        slots.get(index)
     }
     pub(super) fn contains_key(&self, key: &[u8]) -> bool {
         self.get(key).is_some()

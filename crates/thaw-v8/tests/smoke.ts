@@ -1,4 +1,5 @@
 import { createServer, request } from "http";
+import querystring from "querystring";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -122,3 +123,16 @@ loadScript(`
   };
 `);
 console.log(String(callDynamic("consoleProcess", JSON.parse("[]"))));
+// a native error keeps its class, a compiled symbol is a symbol, a Buffer.prototype heir is not read as bytes
+try {
+  atob("*");
+} catch (error) {
+  console.log(error instanceof DOMException, error.name);
+}
+try {
+  querystring.escape(Symbol("s") as any);
+} catch (error) {
+  console.log(error.name);
+}
+loadScript(`globalThis.heir = () => Object.create(Buffer.prototype);`);
+console.log(typeof callDynamic("heir", JSON.parse("[]")));

@@ -351,6 +351,7 @@ thaw_json_from_number_array
 thaw_json_from_typed
 thaw_json_function_sentinel
 thaw_json_get
+thaw_json_get_cached
 thaw_json_get_mut
 thaw_json_get_prototype
 thaw_json_graph_decode

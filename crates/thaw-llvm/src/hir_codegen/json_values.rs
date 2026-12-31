@@ -237,13 +237,26 @@ impl<'ctx> HirCompiler<'ctx> {
                 "thaw_json_get"
             })
             .unwrap();
+        let mut operands = vec![obj_val.into(), key_global.as_pointer_value().into()];
+        // a plain field name gets a cache of where objects of one layout keep it
+        let cached = get_fn.get_name().to_bytes() == b"thaw_json_get"
+            && field.is_ascii()
+            && field != "length"
+            && !field.contains('\0')
+            && !field.starts_with(|first: char| first.is_ascii_digit());
+        let get_fn = if cached {
+            let i64_type = self.context.i64_type();
+            let cache = self.module.add_global(i64_type, None, "json_shape_cache");
+            cache.set_initializer(&i64_type.const_zero());
+            cache.set_linkage(Linkage::Private);
+            operands.push(cache.as_pointer_value().into());
+            self.module.get_function("thaw_json_get_cached").unwrap()
+        } else {
+            get_fn
+        };
         let call = self
             .builder
-            .build_call(
-                get_fn,
-                &[obj_val.into(), key_global.as_pointer_value().into()],
-                "json_get",
-            )
+            .build_call(get_fn, &operands, "json_get")
             .map_err(|e| e.to_string())?;
         let value = call.try_as_basic_value()
             .basic()

@@ -9393,6 +9393,27 @@ fn unlend(address: usize) -> Option<Rc<Value>> {
     LENT_CELLS.with(|lent| lent.borrow_mut().remove(&address))
 }
 
+/// `thaw_json_get` for a literal ASCII key that is neither `length` nor an index, with the call site's own cache.
+///
+/// # Safety
+/// `value` and `key` as for `thaw_json_get`; `cache` is a zeroed-once global used only with this `key`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_get_cached(
+    value: *mut Value,
+    key: *const c_char,
+    cache: *const std::sync::atomic::AtomicU64,
+) -> *mut Value {
+    let object = unsafe { &*value };
+    if let Value::Object(fields) = object {
+        if !is_branded_wrapper(object) {
+            if let Some(found) = shared_object_ref(fields).get_cached(key, unsafe { &*cache }) {
+                return track_typed_decode_child(share_element(found));
+            }
+        }
+    }
+    thaw_json_get(value, key)
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };

@@ -80,6 +80,31 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())
     }
 
+    /// The byte length of a concatenation operand: a constant for a plain ASCII literal, else asked of the runtime.
+    fn string_part_length(
+        &mut self,
+        expr: &HirExpr,
+        pointer: PointerValue<'ctx>,
+    ) -> Result<IntValue<'ctx>, String> {
+        if let HirExpr::Lit(HirLit::Str(text)) = expr {
+            if text.is_ascii() && !text.contains('\0') {
+                return Ok(self.context.i64_type().const_int(text.len() as u64, false));
+            }
+        }
+        Ok(self
+            .builder
+            .build_call(
+                self.module.get_function("thaw_string_byte_length").unwrap(),
+                &[pointer.into()],
+                "part_len",
+            )
+            .map_err(|error| error.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("strlen returned no value")?
+            .into_int_value())
+    }
+
     /// The operands of a nested `__thaw_string_concat` tree, in evaluation order.
     fn string_concat_leaves<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
         match expr {
@@ -108,19 +133,10 @@ impl<'ctx> HirCompiler<'ctx> {
         if leaves.len() == 2 {
             return self.compile_string_concat_pair(args);
         }
-        let strlen = self.module.get_function("thaw_string_byte_length").unwrap();
         let mut parts = Vec::with_capacity(leaves.len());
         for leaf in leaves {
             let pointer = self.compile_expr(leaf)?.into_pointer_value();
-            let length = self
-                .builder
-                .build_call(strlen, &[pointer.into()], "part_len")
-                .map_err(|error| error.to_string())?
-                .try_as_basic_value()
-                .basic()
-                .ok_or("strlen returned no value")?
-                .into_int_value();
-            parts.push((pointer, length));
+            parts.push((pointer, self.string_part_length(leaf, pointer)?));
         }
         let mut total = parts[0].1;
         for (_, length) in &parts[1..] {
@@ -183,25 +199,11 @@ impl<'ctx> HirCompiler<'ctx> {
         let [left, right] = args else {
             return Err("string concatenation expects two operands".to_string());
         };
-        let left = self.compile_expr(left)?.into_pointer_value();
-        let right = self.compile_expr(right)?.into_pointer_value();
-        let strlen = self.module.get_function("thaw_string_byte_length").unwrap();
-        let left_len = self
-            .builder
-            .build_call(strlen, &[left.into()], "left_len")
-            .map_err(|error| error.to_string())?
-            .try_as_basic_value()
-            .basic()
-            .ok_or("strlen returned no value")?
-            .into_int_value();
-        let right_len = self
-            .builder
-            .build_call(strlen, &[right.into()], "right_len")
-            .map_err(|error| error.to_string())?
-            .try_as_basic_value()
-            .basic()
-            .ok_or("strlen returned no value")?
-            .into_int_value();
+        let (left_expr, right_expr) = (left, right);
+        let left = self.compile_expr(left_expr)?.into_pointer_value();
+        let right = self.compile_expr(right_expr)?.into_pointer_value();
+        let left_len = self.string_part_length(left_expr, left)?;
+        let right_len = self.string_part_length(right_expr, right)?;
         let total = self
             .builder
             .build_int_add(left_len, right_len, "concat_len")
