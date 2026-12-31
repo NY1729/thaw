@@ -2782,6 +2782,9 @@ impl<'a> FnLowerer<'a> {
                         }
                         return Ok(target_type);
                     }
+                    "__thaw_json_array_at" | "__thaw_json_array_slice_range" => {
+                        return Ok(HirType::Json);
+                    }
                     "__thaw_json_array_pop" | "__thaw_json_array_shift" => {
                         let [target] = args.as_slice() else {
                             return Err("array pop/shift expects one operand".into());

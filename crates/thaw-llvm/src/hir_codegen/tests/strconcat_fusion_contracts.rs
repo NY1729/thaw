@@ -246,3 +246,33 @@ fn symbol_length_and_a_very_deep_any_value_behave_like_node() {
         "undefined NaN 2\nRangeError\n"
     );
 }
+
+#[test]
+fn includes_on_an_any_array_searches_it_like_node() {
+    let source = r####"function main(): void {
+  const a: any = JSON.parse("[1,\"2\",null,true]"); const n: any = NaN; a.push(n);
+  console.log(a.includes(1), a.includes(2), a.includes("2"), a.includes(null), a.includes(undefined), a.includes(n), a.includes(3));
+  console.log(a.includes(1, 1), a.includes(true, -2), a.includes(1, -99), a.includes(n, 4));
+  const own: any = { includes: (x: any) => x === "mine" }; const s: any = JSON.parse("\"hello\"");
+  console.log(own.includes("mine"), s.includes("ell"), s.includes("z"));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "includes_on_an_any_array_searches_it_like_node"),
+        "true false true true false true false\nfalse true true true\ntrue true false\n"
+    );
+}
+
+#[test]
+fn at_and_slice_on_an_any_array_read_it_like_node() {
+    let source = r####"function main(): void {
+  const a: any = JSON.parse("[0,1,2,{\"n\":3},4]");
+  console.log(a.at(0), a.at(-1), a.at(1.9), a.at(-1.5), a.at(5), a.at(-6), a.at(NaN));
+  console.log(a.slice(), a.slice(1, 3), a.slice(-2), a.slice(3, 1), a.slice(1, -1).length, a.slice(9), a.slice(NaN, 1.9));
+  a.slice(3)[0].n = 30; console.log(a[3].n, a.length, a.slice(3).length);
+  a[7] = 7; console.log(a.slice(4), a.slice(4).length, a.at(6));
+  const s: any = JSON.parse("\"hello\""); console.log(s.at(-1), s.slice(1, 3));
+}
+"####;
+    assert_eq!(compile_and_run(source, "at_and_slice_on_an_any_array_read_it_like_node"), "0 4 1 4 undefined undefined 0\n[ 0, 1, 2, { n: 3 }, 4 ] [ 1, 2 ] [ { n: 3 }, 4 ] [] 3 [] [ 0 ]\n30 5 2\n[ 4, <2 empty items>, 7 ] 4 undefined\no el\n");
+}

@@ -742,6 +742,10 @@ impl<'a> FnLowerer<'a> {
                 vec![HirExpr::Var(receiver_name.to_string())],
             )));
         }
+        // `at` and `slice` with numbers read the array where it is, instead of copying all of it first
+        if let Some(read) = self.lower_json_array_read_in_place(name, call, receiver_name)? {
+            return Ok(Some(read));
+        }
         if name != "push" || call.args.is_empty() || call.args.iter().any(|argument| argument.spread.is_some()) {
             return Ok(None);
         }
@@ -773,6 +777,33 @@ impl<'a> FnLowerer<'a> {
         };
         let result = self.coerce_to_declared(&HirType::Json, chain)?;
         Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?))
+    }
+
+    /// `any.at(number)` and `any.slice(number?, number?)`; other argument types keep the general lowering.
+    fn lower_json_array_read_in_place(
+        &mut self,
+        name: &str,
+        call: &CallExpr,
+        receiver_name: &str,
+    ) -> Result<Option<HirExpr>, String> {
+        let (intrinsic, defaults): (&str, &[f64]) = match name {
+            "at" => ("__thaw_json_array_at", &[0.0]),
+            "slice" => ("__thaw_json_array_slice_range", &[0.0, f64::INFINITY]),
+            _ => return Ok(None),
+        };
+        if call.args.len() > defaults.len() || call.args.iter().any(|argument| argument.spread.is_some()) {
+            return Ok(None);
+        }
+        let mut arguments = vec![HirExpr::Var(receiver_name.to_string())];
+        for argument in &call.args {
+            let value = self.lower_expr(&argument.expr)?;
+            if self.infer_expr_type(&value)? != HirType::F64 {
+                return Ok(None);
+            }
+            arguments.push(value);
+        }
+        arguments.extend(defaults[call.args.len()..].iter().map(|value| HirExpr::Lit(HirLit::F64(*value))));
+        Ok(Some(HirExpr::Call(Box::new(HirExpr::Var(intrinsic.into())), arguments)))
     }
 
     /// An `Array.prototype` method on an `any` (Json) receiver: when the value
