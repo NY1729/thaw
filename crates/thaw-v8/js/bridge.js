@@ -955,8 +955,12 @@
       const done = () => __settle(index, true, result(__promise_result(p)));
       // Settling resumes compiled code, which may wait synchronously: never from inside a microtask, where V8
       // runs no other. The tick queue is drained by the host.
-      if (__promise_state(p) === 1) done();
-      else p.then(() => process.nextTick(done), (reason) => process.nextTick(() => __settle(index, false, describe(reason))));
+      const failed = (reason) => __settle(index, false, describe(reason));
+      const state = __promise_state(p);
+      if (state === 1) done();
+      // at once, as a fulfilled one: a later tick would let an already due compiled timer run first
+      else if (state === 2) { p.catch(() => {}); failed(__promise_result(p)); }
+      else p.then(() => process.nextTick(done), (reason) => process.nextTick(failed, reason));
       return true;
     },
     consoleText: (handle) => __thaw_inspect(value(handle)),

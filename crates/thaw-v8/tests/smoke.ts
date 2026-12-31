@@ -1,5 +1,6 @@
 import { createServer, request } from "http";
 import querystring from "querystring";
+import { createHash, randomUUID } from "node:crypto";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -158,3 +159,6 @@ loadScript(`
 function named() {}
 const shape: any = getDynamicValue("shape");
 console.log(String(shape(named)));
+// node:crypto from compiled code
+console.log(createHash("sha256").update("v8").digest("hex"));
+console.log(randomUUID().length);

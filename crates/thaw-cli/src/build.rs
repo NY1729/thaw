@@ -716,8 +716,8 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 // ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 17] = [
-        "crypto", "Crypto", "SubtleCrypto", "CryptoKey", "atob", "btoa", "performance", "Performance", "PerformanceObserver",
+    const WORDS: [&str; 13] = [
+        "atob", "btoa", "performance", "Performance", "PerformanceObserver",
         "navigator", "Navigator", "ShadowRealm", "WebAssembly", "fetch", "WebSocket", "compileStreaming", "instantiateStreaming",
     ];
     const PROCESS: [&str; 30] = [
@@ -774,7 +774,7 @@ fn default_engine_needs_to_see_every_script() {
     for unseen in ["loadScript(code)", "loadScript(`a ${b}`)", "loadScript('a' + b)", "callDynamic('eval', x)", "new Function(s)"] {
         assert!(v8_unseen_script(unseen), "{unseen}");
     }
-    assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), Some("crypto"));
+    assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), None);
     assert_eq!(v8_gap_name("process.hrtime.bigint()"), Some("hrtime"));
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
 }
@@ -1598,7 +1598,7 @@ fn build_with_native_mode_routed(
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
         None => {
             if gated_needed.contains("needs-thaw-js") {
-                v8_lacks.push("a Node module only thaw-js has (child_process, crypto, dgram, dns, http2, vm, worker_threads, ...)");
+                v8_lacks.push("a Node module only thaw-js has (child_process, dgram, dns, http2, vm, worker_threads, ...)");
             }
             // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
             if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {

@@ -45,7 +45,11 @@ try { new TextDecoder('utf-8\u00a0'); } catch (e) { say(e.name, e.code); }
 try { Buffer.prototype.toString.call(Object.create(Buffer.prototype)); } catch (e) { say(e.name); }
 setTimeout(() => say(order.join(), ticks, repeats, idles, huge, ported), 30);
 // an unhandled rejection is reported after the drain, unless it got a handler in the same tick
-process.on('unhandledRejection', (r, p) => say('unhandled', r, p instanceof Promise));
+process.on('unhandledRejection', (r, p) => {
+  say('unhandled', r, p instanceof Promise);
+  process.once('rejectionHandled', (q) => say('handled', q === p));
+  setTimeout(() => p.catch(() => {}), 1);
+});
 setTimeout(() => {
   const late = Promise.reject('late');
   queueMicrotask(() => late.catch(() => {}));
