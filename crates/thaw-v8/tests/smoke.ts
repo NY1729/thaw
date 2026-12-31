@@ -2,6 +2,7 @@ import { createServer, request } from "http";
 import querystring from "querystring";
 import { createHash, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
+import vm from "node:vm";
 import { Resolver } from "node:dns";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
@@ -181,3 +182,13 @@ console.log(String(shape(named)));
 // node:crypto from compiled code
 console.log(createHash("sha256").update("v8").digest("hex"));
 console.log(randomUUID().length);
+// node:vm: a sandbox is its context's global object, and a run can be limited
+const sandbox: any = JSON.parse('{"x": 2}');
+vm.createContext(sandbox);
+vm.runInContext("var y = x * 3; z = y + 1; let kept = typeof process", sandbox);
+console.log(Number(sandbox.y), Number(sandbox.z), String(vm.runInContext("kept + Object.keys(globalThis).sort().join()", sandbox)));
+try {
+  vm.runInNewContext("for (;;) {}", {}, { timeout: 20 });
+} catch (error: any) {
+  console.log(String(error.code));
+}
