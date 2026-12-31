@@ -1875,7 +1875,20 @@ impl<'a> FnLowerer<'a> {
                             )
                         };
                         let element = HirExpr::JsonIndex(Box::new(var(json)), Box::new(var(index)));
-                        let matches = self.lower_strict_equality(element, var(needle))?;
+                        let mut matches = self.lower_strict_equality(element.clone(), var(needle))?;
+                        // `includes` is SameValueZero: `NaN` finds `NaN`
+                        if method == "includes" {
+                            let is_nan = |same: HirExpr| {
+                                Self::strict_if(same, HirExpr::Lit(HirLit::Bool(false)), HirExpr::Lit(HirLit::Bool(true)))
+                            };
+                            let needle_is_nan = is_nan(self.lower_strict_equality(var(needle), var(needle))?);
+                            let element_is_nan = is_nan(self.lower_strict_equality(element.clone(), element)?);
+                            matches = Self::strict_if(
+                                matches,
+                                HirExpr::Lit(HirLit::Bool(true)),
+                                Self::strict_if(needle_is_nan, element_is_nan, HirExpr::Lit(HirLit::Bool(false))),
+                            );
+                        }
                         let found = if method == "includes" {
                             HirExpr::Lit(HirLit::Bool(true))
                         } else {

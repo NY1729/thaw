@@ -246,3 +246,19 @@ fn symbol_length_and_a_very_deep_any_value_behave_like_node() {
         "undefined NaN 2\nRangeError\n"
     );
 }
+
+#[test]
+fn includes_on_an_any_array_searches_it_like_node() {
+    let source = r####"function main(): void {
+  const a: any = JSON.parse("[1,\"2\",null,true]"); const n: any = NaN; a.push(n);
+  console.log(a.includes(1), a.includes(2), a.includes("2"), a.includes(null), a.includes(undefined), a.includes(n), a.includes(3));
+  console.log(a.includes(1, 1), a.includes(true, -2), a.includes(1, -99), a.includes(n, 4));
+  const own: any = { includes: (x: any) => x === "mine" }; const s: any = JSON.parse("\"hello\"");
+  console.log(own.includes("mine"), s.includes("ell"), s.includes("z"));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "includes_on_an_any_array_searches_it_like_node"),
+        "true false true true false true false\nfalse true true true\ntrue true false\n"
+    );
+}

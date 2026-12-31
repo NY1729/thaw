@@ -2837,7 +2837,9 @@ fn json_and_jsvalue_includes_use_selected_javascript_methods() {
     assert!(json_body.contains("__thaw_call_selected_dynamic_method"), "{json_body}");
     assert!(json_body.contains("__thaw_json_borrowed_handle_id"), "{json_body}");
     assert!(json_body.contains("retainDynamicJson"), "{json_body}");
-    assert!(!json_body.contains("__thaw_json_search"), "{json_body}");
+    // a plain array is searched natively; the calls above are for every other value
+    assert!(json_body.contains("__thaw_json_search"), "{json_body}");
+    assert!(json_body.contains("__thaw_json_is_array"), "{json_body}");
 
     let jsvalue_program = lower(
         r#"function main(value: JsValue, needle: any): boolean {

@@ -8014,6 +8014,41 @@ impl<'a> FnLowerer<'a> {
     /// the selected-method path in both cases: preserve an existing handle
     /// when present, otherwise materialize the captured Json value as a live
     /// value before normal JavaScript property lookup and invocation.
+    /// A plain `any` array is searched where it is, as `indexOf` does: sending it to the engine copies every
+    /// element on each call. Any other value keeps `live`, the call on the value itself.
+    fn includes_in_plain_array(
+        &mut self,
+        json_name: &str,
+        member: &MemberExpr,
+        args: &[swc_ecma_ast::ExprOrSpread],
+        live: HirExpr,
+    ) -> Result<HirExpr, String> {
+        let MemberProp::Ident(property) = &member.prop else { return Ok(live) };
+        let mut walked_member = member.clone();
+        walked_member.obj = Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(json_name.into(), member.span)));
+        let walked_call = CallExpr {
+            span: member.span,
+            ctxt: Default::default(),
+            callee: Callee::Expr(Box::new(Expr::Member(walked_member.clone()))),
+            args: args.to_vec(),
+            type_args: None,
+        };
+        let walked = self.lower_native_instance_builtin_unchecked(&walked_member, property, &walked_call)?;
+        let walked = self.coerce_to_declared(&HirType::Json, walked)?;
+        let live_type = self.infer_expr_type(&live)?;
+        let live = self.coerce_to_declared(&HirType::Json, live)?;
+        let json = HirExpr::Var(json_name.to_string());
+        let is_array = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_array".into())), vec![json.clone()]);
+        let has_handle = Self::strict_has_handle(Self::strict_json_handle(json));
+        let plain = Self::strict_if(
+            is_array,
+            Self::strict_if(has_handle, HirExpr::Lit(HirLit::Bool(false)), HirExpr::Lit(HirLit::Bool(true))),
+            HirExpr::Lit(HirLit::Bool(false)),
+        );
+        let result = HirExpr::Conditional(Box::new(plain), Box::new(walked), Box::new(live), HirType::Json);
+        self.coerce_to_declared(&live_type, result)
+    }
+
     fn lower_json_includes_method_call(
         &mut self,
         member: &MemberExpr,
@@ -8065,14 +8100,13 @@ impl<'a> FnLowerer<'a> {
         )?;
         // A Buffer-shaped receiver searches its bytes (`includes('yy')` is a subsequence search).
         let result = self.buffer_aware_select(&json_name, "includes", args, member.span, false, result)?;
-        self.wrap_call_argument_bindings(
+        // the handle bindings send the receiver to the engine, so they run only in the live branch
+        let result = self.wrap_call_argument_bindings(
             result,
-            &[
-                (json_name, HirType::Json, receiver),
-                (handle_name, HirType::I64, borrowed_handle),
-                (live_name, HirType::JsValue, live),
-            ],
-        )
+            &[(handle_name, HirType::I64, borrowed_handle), (live_name, HirType::JsValue, live)],
+        )?;
+        let result = self.includes_in_plain_array(&json_name, member, args, result)?;
+        self.wrap_call_argument_bindings(result, &[(json_name, HirType::Json, receiver)])
     }
 }
 
