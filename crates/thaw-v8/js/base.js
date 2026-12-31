@@ -105,6 +105,32 @@ const nextTick = (f, ...args) => {
   if (typeof f !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
   ticks.push([f, args]);
 };
+// `process.stdout` / `stderr`: written straight to the descriptor, with the listener methods `pipe` calls
+function __thaw_std(fd) {
+  const listeners = {};
+  const stream = {
+    fd,
+    write: (s, encoding, done) => {
+      __write(fd, String(s));
+      const callback = typeof encoding === 'function' ? encoding : done;
+      if (callback) nextTick(callback);
+      return true;
+    },
+    on: (name, f) => { (listeners[name] ||= []).push(f); return stream; },
+    removeListener: (name, f) => { listeners[name] = (listeners[name] || []).filter((g) => g !== f && g.once !== f); return stream; },
+    once: (name, f) => {
+      const g = (...args) => { stream.removeListener(name, g); f.apply(stream, args); };
+      g.once = f;
+      return stream.on(name, g);
+    },
+    emit: (name, ...args) => [...(listeners[name] || [])].map((f) => f.apply(stream, args)).length > 0,
+    listenerCount: (name) => (listeners[name] || []).length,
+  };
+  stream.addListener = stream.on;
+  stream.prependListener = stream.on;
+  stream.off = stream.removeListener;
+  return stream;
+}
 globalThis.process = {
   // as Node's: values are stored as strings, symbols are refused, and writes reach the real environment, which
   // compiled code reads
@@ -134,7 +160,7 @@ globalThis.process = {
   versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
   config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
   exitCode: undefined, _exiting: false, nextTick,
-  stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
+  stdout: __thaw_std(1), stderr: __thaw_std(2),
 };
 // ponytail: the process members Node's tests reach first; no handles or requests in the resource lists.
 {

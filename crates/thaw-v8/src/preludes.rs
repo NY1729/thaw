@@ -32,6 +32,17 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         .find("globalThis.__thaw_iterator_from")
         .expect("iterator_from")..];
     let from = &from[..from.find("\n  };\n").expect("iterator_from") + 5];
+    // thaw-js's `structuredClone` and transfer lists, likewise
+    let clone = &extras[extras
+        .find("  // ----- structuredClone")
+        .expect("structuredClone")..];
+    let clone = &clone[..clone
+        .find("  // ----- util.types")
+        .expect("structuredClone")];
+    let clone = format!(
+        "(function () {{\n{}\n{clone}\n}})();",
+        include_str!("../js/clone_env.js")
+    );
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
         // as thaw-js's web/console.rs wraps it: the global `console` is what the file builds
@@ -53,6 +64,8 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         // over buffer.js's stand-ins, as thaw-js installs it
         ("text_codec.js", wrapped(thaw_js!("web/text_codec.js"))),
         ("event_target.js", wrapped(thaw_js!("web/event_target.js"))),
+        ("structured_clone.js", clone),
+        ("messaging.js", wrapped(thaw_js!("web/messaging.js"))),
         ("abort.js", thaw_js!("web/abort.js").to_string()),
         ("blob.js", thaw_js!("web/blob.js").to_string()),
         ("headers.js", include_str!("../js/headers.js").to_string()),
@@ -76,6 +89,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             "process_members.js",
             thaw_js!("web/process_members.js").to_string(),
         ),
+        ("websocket.js", wrapped(thaw_js!("web/websocket.js"))),
         ("iterators.js", iterators),
         ("iterator_from.js", from.to_string()),
         ("bridge.js", bridge),
