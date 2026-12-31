@@ -14,6 +14,8 @@ mod preludes;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod vmem;
 // shared with thaw-js: neither file names an engine type
+#[path = "../../thaw-js/src/dns.rs"]
+mod dns;
 #[path = "../../thaw-js/src/hexcodec.rs"]
 #[allow(dead_code)]
 mod hexcodec;
@@ -24,6 +26,8 @@ mod net;
 #[allow(dead_code)]
 mod os_native;
 mod sockets;
+#[path = "../../thaw-js/src/udp.rs"]
+mod udp;
 /// What `os_native.rs` quotes its JSON with.
 fn q(s: &str) -> String {
     serde_json::Value::from(s).to_string()
