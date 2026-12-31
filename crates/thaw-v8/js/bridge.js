@@ -3,6 +3,8 @@
 // ponytail: one realm; no script byte stores aliased by compiled code ("xj": byte results are copied), no
 // native-error identity packets.
 (function () {
+  // taken before program code runs, which may replace them
+  const objectKeys = Object.keys;
   const U1 = '\u0001', U2 = '\u0002', U3 = '\u0003';
 
   // ----- handles: id = generation * 2^32 + slot + 1; one live id per object; 0 is undefined -----
@@ -64,7 +66,7 @@
       const code = typeof e.code === 'string' ? U3 + e.code : '';
       const notes = {};
       for (const key of ['\0id', '\0node']) if (Object.hasOwn(e, key)) notes[key] = e[key];
-      const bag = Object.keys(notes).length ? '\u0005' + JSON.stringify(notes) : '';
+      const bag = objectKeys(notes).length ? '\u0005' + JSON.stringify(notes) : '';
       return U1 + (typeof e.name === 'string' ? e.name : 'Error') + U1 + e.message + code + bag;
     }
     return String(e);
@@ -222,7 +224,7 @@
         if (n.k === 'DataView') return (memo[i] = new DataView(bytes.buffer));
         return (memo[i] = n.k === 'Uint8Array' ? bytes : Buffer.from(bytes.buffer));
       }
-      throw new TypeError('thaw-v8: unsupported wire node ' + JSON.stringify(Object.keys(n)));
+      throw new TypeError('thaw-v8: unsupported wire node ' + JSON.stringify(objectKeys(n)));
     };
     return token(root);
   };
@@ -289,7 +291,7 @@
         for (let i = 0; i < v.length; i++) items.push(i in v ? token(v[i]) : { h: 1 });
         nodes[index] = { a: items };
       } else {
-        const entries = Object.keys(v).map((k) => [k, token(v[k]), 7]);
+        const entries = objectKeys(v).map((k) => [k, token(v[k]), 7]);
         if (Object.getPrototypeOf(v) === null) entries.push(['__thaw_tjs_nullproto__', { v: true }, 7]);
         nodes[index] = { o: entries };
       }
@@ -329,6 +331,9 @@
     __compile_package(name, bundle)(module, module.exports, later);
     awaited(module.exports?.__thaw_module_ready);
     packages.set(name, module.exports);
+    // Node's `process` is an EventEmitter: link its prototype once the program has the class
+    const emitter = (name === 'events' || name === 'node:events') && module.exports?.EventEmitter;
+    if (emitter) Object.setPrototypeOf(Object.getPrototypeOf(process), emitter.prototype);
   };
   const walk = (from, path) => {
     let self, at = from;
@@ -342,6 +347,8 @@
     const root = packages.get(pkg);
     let [found, self] = walk(root, path);
     if (found === undefined && path.length > 1) [found, self] = walk(root, path.slice(1));
+    // `node:process` is the global itself, whose namespace thaw-js serves natively
+    if (found === undefined && root === globalThis.process && path[0] === '__namespace') found = { ...root, default: root };
     if (found === undefined && path.length === 1) {
       found = typeof root?.default === 'function' ? root.default : root?.__esModule ? undefined : root;
       self = undefined;
@@ -435,7 +442,7 @@
       v.forEach((x, i) => { if (!x?.__thaw_tjs_hole__) out[i] = fromJson(x, dates); });
       return out;
     }
-    const keys = Object.keys(v), only = keys.length === 1 ? keys[0] : undefined;
+    const keys = objectKeys(v), only = keys.length === 1 ? keys[0] : undefined;
     if (only === '__thaw_tjs_cb__' || only === '__thaw_tjs_handle__') return value(v[only]);
     if (only === '__thaw_tjs_str__') return v[only];
     if (only === '__thaw_tjs_bigint__') return BigInt(v[only]);
@@ -478,7 +485,7 @@
     if (v instanceof RegExp) throw new TypeError('cannot return a RegExp here');
     if (Array.isArray(v)) return v.map((x) => (x === undefined || typeof x === 'function' ? null : toJson(x, depth + 1)));
     const out = {};
-    for (const key of Object.keys(v)) if (typeof v[key] !== 'function') out[key] = toJson(v[key], depth + 1);
+    for (const key of objectKeys(v)) if (typeof v[key] !== 'function') out[key] = toJson(v[key], depth + 1);
     if (Object.getPrototypeOf(v) === null) out.__thaw_tjs_nullproto__ = true;
     return out;
   };
@@ -634,13 +641,28 @@
       case 35: return String(v?.message ?? '');
       case 36: return v instanceof Uint8Array ? Buffer.from(v).toString('hex') : '';
       case 37: return 'null';
+      // `W<name>` well-known, `R<key>` registered, `U<text>` unique, '' for a non-symbol
+      case 61: {
+        if (typeof v !== 'symbol') return '';
+        let text = symbolTexts.get(v);
+        if (text !== undefined) return 'U' + text;
+        const name = v.description?.startsWith('Symbol.') ? v.description.slice(7) : undefined;
+        if (name !== undefined && Symbol[name] === v) return 'W' + name;
+        const key = Symbol.keyFor(v);
+        if (key !== undefined) return 'R' + key;
+        // above any id compiled code makes
+        text = U3 + (2 ** 52 + symbols.size) + (v.description === undefined ? '' : ':' + v.description);
+        symbols.set(text, v);
+        symbolTexts.set(v, text);
+        return 'U' + text;
+      }
       default: throw new TypeError(`thaw-v8 does not support host query ${op}`);
     }
   };
   const forIn = (v) => {
     const out = [], seen = new Set();
     for (let o = v; o !== null; o = Reflect.getPrototypeOf(o)) {
-      const enumerable = new Set(Object.keys(o));
+      const enumerable = new Set(objectKeys(o));
       for (const k of Reflect.ownKeys(o)) {
         if (typeof k !== 'string' || seen.has(k)) continue;
         seen.add(k);
@@ -662,7 +684,7 @@
 
   // ----- compiled callbacks -----
   const identities = new Map();
-  const callback = (key, params, hasRest, jsvalueMask, errorMask, make) => {
+  const callback = (key, params, hasRest, jsvalueMask, errorMask, make, label) => {
     'use strict'; // a callback called with no receiver sees `this` as undefined, as a module's function does
     const cached = identities.get(key);
     if (cached) return store(cached);
@@ -710,6 +732,10 @@
       return decode(out);
     };
     Object.defineProperty(f, 'length', { value: hasRest ? params - 1 : params, configurable: true });
+    if (label) {
+      Object.defineProperty(f, 'name', { value: label.slice(1), configurable: true });
+      Object.defineProperty(f, '__thaw_label__', { value: label, writable: true, configurable: true });
+    }
     identities.set(key, f);
     return store(f);
   };
