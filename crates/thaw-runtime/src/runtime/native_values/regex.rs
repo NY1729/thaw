@@ -182,6 +182,12 @@ fn groups_json_pointer(groups: Vec<(String, Option<Vec<u16>>)>) -> *mut u8 {
 /// The WTF-8 subject a match remembers: an ASCII subject is its own encoding (no UTF-16 round trip); anything else
 /// is the canonical re-encoding of the decoded units, as before.
 unsafe fn subject_input(value: *const c_char, text: &[u16]) -> std::rc::Rc<[u8]> {
+    // the cache only holds well-formed copies of what was written; a non-ASCII one is re-encoded below as before
+    if let Some(bytes) = unsafe { thaw_arena::cached_bytes(value) } {
+        if matches!(unsafe { thaw_arena::cached_string(value) }, Some(thaw_arena::Cached::Ascii(_))) {
+            return bytes;
+        }
+    }
     let raw = unsafe { CStr::from_ptr(value) }.to_bytes();
     if raw.is_ascii() { raw.into() } else { wtf8_encode_utf16(text).into() }
 }
@@ -583,7 +589,14 @@ fn last_index_to_length(last_index: f64) -> usize {
 /// Arguments must be live native strings or NUL-terminated C strings.
 pub unsafe extern "C" fn thaw_regex_exec(source: *const c_char, flags: *const c_char, value: *const c_char, last_index: f64) -> *mut u8 {
     if source.is_null() || flags.is_null() || value.is_null() { return std::ptr::null_mut(); }
-    let text = unsafe { take_units(value) };
+    // a long subject is decoded once, not on every step of an `exec` loop
+    let (text, scratch) = match unsafe { thaw_arena::cached_units(value) } {
+        Some(units) => (units, None),
+        None => {
+            let units = unsafe { take_units(value) };
+            (std::rc::Rc::from(units.as_slice()), Some(units))
+        }
+    };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
     let start = last_index_to_length(last_index);
     let found = unsafe {
@@ -612,7 +625,9 @@ pub unsafe extern "C" fn thaw_regex_exec(source: *const c_char, flags: *const c_
         }
         result
     });
-    UNITS_SCRATCH.with(|scratch| scratch.replace(text));
+    if let Some(units) = scratch {
+        UNITS_SCRATCH.with(|slot| slot.replace(units));
+    }
     result.unwrap_or(std::ptr::null_mut())
 }
 
@@ -736,7 +751,8 @@ pub unsafe extern "C" fn thaw_regex_console_wrap(matches: *const u8, json: *mut 
 /// Arguments must be live native strings or NUL-terminated C strings.
 pub unsafe extern "C" fn thaw_regex_exec_advance(value: *const c_char, source: *const c_char, flags: *const c_char, last_index: f64) -> f64 {
     if value.is_null() || source.is_null() || flags.is_null() { return -1.0; }
-    let text = unsafe { regex_units(value) };
+    let text = unsafe { thaw_arena::cached_units(value) }
+        .unwrap_or_else(|| unsafe { regex_units(value) }.into());
     let source = unsafe { regex_units(source) };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
     let start = last_index_to_length(last_index);
