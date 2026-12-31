@@ -61,6 +61,23 @@ fn a_repeated_field_read_sees_the_write_between() {
     assert_eq!(compile_and_run(source, "any_repeated_read"), "348\n");
 }
 
+// `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
+#[test]
+fn exec_sees_a_subject_that_grew() {
+    let source = r##"function main(): void {
+  let s = "a1 ".repeat(40); let out = "";
+  for (let round = 0; round < 3; round++) {
+    const re = /[a-z](\d)/g; let n = 0; let m = re.exec(s); let last = "";
+    while (m !== null) { n++; last = m[1] + ":" + m.index + ":" + m.input.length; m = re.exec(s); }
+    out += n + " " + last + ";";
+    s += "b" + round + " é ";
+  }
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "exec_grown_subject"), "40 1:117:120;41 0:120:125;42 1:125:130;\n");
+}
+
 // One read site sees objects of several layouts, one with its own table, and non-objects; expected output from node.
 #[test]
 fn a_cached_field_read_follows_the_layout_it_is_given() {
@@ -87,4 +104,23 @@ fn indexing_a_long_any_string_reads_its_utf16_units() {
 }
 "##;
     assert_eq!(compile_and_run(source, "any_long_string_index"), "a,b,日,本,�,�,a,b,日,本,�,�,a,b,日,本,�,�,a,b,日,本,�,�,a,b,5h 180 undefined\n");
+}
+
+// Reading a number from a string being appended to keeps its buffer, and copies taken earlier stay as they were.
+#[test]
+fn numeric_reads_between_appends_leave_copies_alone() {
+    let source = r##"function main(): void {
+  let s = ""; let out = ""; const kept: string[] = []; let n = 0;
+  for (let i = 0; i < 40; i++) {
+    s += "a" + i;
+    n += s.length + s.charCodeAt(0) + s.indexOf(s) + s.lastIndexOf("a");
+    if (i % 7 === 0) { const t = s; kept.push(t); }
+    if (s.includes("a3") && s.startsWith("a0") && s.endsWith("" + i)) n++;
+    n += s.length;
+  }
+  out = n + " " + kept.map((k) => k.length).join(",") + " " + kept[2];
+  console.log(out);
+}
+"##;
+    assert_eq!(compile_and_run(source, "append_numeric_reads"), "10122 2,16,35,56,77,98 a0a1a2a3a4a5a6a7a8a9a10a11a12a13a14\n");
 }

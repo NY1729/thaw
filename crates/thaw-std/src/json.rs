@@ -230,7 +230,8 @@ fn graph_origin_serial(value: &Value) -> u64 {
 
 #[derive(Default)]
 struct TypedDecodeScope {
-    children: Vec<usize>,
+    // a set: decoding a big array tracks every element, and each is looked up first
+    children: indexmap::IndexSet<usize>,
     handles: Vec<u64>,
     origins: Vec<(usize, u64, u64)>,
 }
@@ -249,7 +250,7 @@ fn track_typed_decode_child(value: *mut Value) -> *mut Value {
             return;
         }
         if let Some(scope) = scopes.last_mut().and_then(Option::as_mut) {
-            scope.children.push(value as usize);
+            scope.children.insert(value as usize);
         }
     });
     value
@@ -270,12 +271,7 @@ fn untrack_typed_decode_child(value: *mut Value) {
             .rev()
             .filter_map(Option::as_mut)
         {
-            if let Some(index) = scope
-                .children
-                .iter()
-                .position(|child| *child == value as usize)
-            {
-                scope.children.swap_remove(index);
+            if scope.children.swap_remove(&(value as usize)) {
                 break;
             }
         }
