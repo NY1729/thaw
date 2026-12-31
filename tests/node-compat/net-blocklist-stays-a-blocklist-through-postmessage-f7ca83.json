@@ -1,5 +1,5 @@
 {
   "name": "net BlockList stays a BlockList through postMessage",
   "expect": "matched",
-  "source": "import { BlockList } from 'node:net'; const b: any = new BlockList(); b.addAddress('1.2.3.4'); const mc = new MessageChannel(); mc.port1.onmessage = ({ data }: any) => { console.log(data !== b, data.check('1.2.3.4'), data.check('9.9.9.9')); data.addAddress('1.2.3.5'); console.log(b.check('1.2.3.5')); mc.port1.close(); }; mc.port2.postMessage(b);"
+  "source": "import { BlockList } from 'node:net'; function main(): void { const b: any = new BlockList(); b.addAddress('1.2.3.4'); const mc = new MessageChannel(); mc.port1.onmessage = ({ data }: any) => { console.log(data !== b, data.check('1.2.3.4'), data.check('9.9.9.9')); data.addAddress('1.2.3.5'); console.log(b.check('1.2.3.5')); mc.port1.close(); }; mc.port2.postMessage(b); }"
 }
