@@ -828,6 +828,13 @@ impl<'ctx> HirCompiler<'ctx> {
         let json_get_type = i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into()], false);
         self.module
             .add_function("thaw_json_get", json_get_type, Some(Linkage::External));
+        let json_get_cached_type =
+            i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into(), i8_ptr.into()], false);
+        self.module.add_function(
+            "thaw_json_get_cached",
+            json_get_cached_type,
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_json_caught_error_message",
             i8_ptr.fn_type(&[i8_ptr.into()], false),
