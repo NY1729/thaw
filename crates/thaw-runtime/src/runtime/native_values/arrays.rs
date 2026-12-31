@@ -1638,11 +1638,8 @@ pub unsafe extern "C" fn thaw_number_array_sort(array: *mut u8) -> *mut u8 {
     let Some(slots) = (unsafe { native_array_slots(array) }) else {
         return std::ptr::null_mut();
     };
-    slots.sort_by(|left, right| {
-        javascript_number_string(f64::from_bits(*left))
-            .encode_utf16()
-            .cmp(javascript_number_string(f64::from_bits(*right)).encode_utf16())
-    });
+    // each element is formatted once; number text is ASCII, so it orders as its UTF-16 units do
+    slots.sort_by_cached_key(|slot| javascript_number_string(f64::from_bits(*slot)));
     array
 }
 
