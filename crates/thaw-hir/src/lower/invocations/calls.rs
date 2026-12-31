@@ -8025,7 +8025,7 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<HirExpr, String> {
         let MemberProp::Ident(property) = &member.prop else { return Ok(live) };
         let mut walked_member = member.clone();
-        walked_member.obj = Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(json_name.into(), member.span)));
+        *walked_member.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(json_name.into(), member.span));
         let walked_call = CallExpr {
             span: member.span,
             ctxt: Default::default(),
