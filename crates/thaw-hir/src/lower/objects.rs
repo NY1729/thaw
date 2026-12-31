@@ -6347,8 +6347,13 @@ impl<'a> FnLowerer<'a> {
         let mut metadata_actions = Vec::new();
         let mut callback_actions = Vec::new();
         let mut define_actions = Vec::new();
+        // taken here so that nested records (the response's socket) keep their own
+        let omit_writers = std::mem::take(&mut self.omit_view_writers);
         for index in ecmascript_field_order(fields) {
             let name = &fields[index].0;
+            if omit_writers && matches!(name.as_str(), "write" | "end") {
+                continue;
+            }
             let has_getter = fields
                 .iter()
                 .any(|(field, _)| field == &format!("__thaw_getter_{name}"));
