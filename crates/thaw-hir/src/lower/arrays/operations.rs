@@ -592,7 +592,21 @@ impl<'a> FnLowerer<'a> {
             mode,
             ArrayPredicateMode::FindLast | ArrayPredicateMode::FindLastIndex
         );
-        let element = if sparse_find {
+        // an `any` array is read where it is: no copy of all elements for a search that stops early
+        let json_source = match (&mut self.any_predicate_source, &receiver) {
+            (Some((copy, json, used)), HirExpr::Var(name)) if name == copy && !sparse_find => {
+                *used = true;
+                Some(HirExpr::Var(json.clone()))
+            }
+            _ => None,
+        };
+        let receiver = match json_source {
+            Some(_) => HirExpr::ArrayLit(Vec::new()),
+            None => receiver,
+        };
+        let element = if let Some(json) = &json_source {
+            HirExpr::JsonIndex(Box::new(json.clone()), Box::new(HirExpr::Var(index_name.clone())))
+        } else if sparse_find {
             let (ty, present, absent) = Self::array_optional_read(
                 &element_type,
                 HirExpr::TypedIndex(
@@ -626,7 +640,7 @@ impl<'a> FnLowerer<'a> {
         };
         let visit = vec![
             HirStmt::Let(
-                element_name,
+                element_name.clone(),
                 callback_element_type,
                 element,
             ),
@@ -636,7 +650,22 @@ impl<'a> FnLowerer<'a> {
                 Vec::new(),
             ),
         ];
-        let visit = if matches!(mode, ArrayPredicateMode::Some | ArrayPredicateMode::Every) {
+        let visit = if let (Some(json), true) =
+            (&json_source, matches!(mode, ArrayPredicateMode::Some | ArrayPredicateMode::Every))
+        {
+            // `some`/`every` skip holes; only an `undefined` element needs the check
+            let undefined = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_is_undefined".into())),
+                vec![HirExpr::Var(element_name.clone())],
+            );
+            let key = self.coerce_primitive_to_string(HirExpr::Var(index_name.clone()))?;
+            let present = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_has".into())), vec![json.clone(), key]);
+            let holds = Self::strict_if(undefined, present, HirExpr::Lit(HirLit::Bool(true)));
+            let (read, visit) = visit.split_at(1);
+            let mut checked = read.to_vec();
+            checked.push(HirStmt::If(holds, visit.to_vec(), Vec::new()));
+            checked
+        } else if matches!(mode, ArrayPredicateMode::Some | ArrayPredicateMode::Every) {
             vec![HirStmt::If(
                 HirExpr::Call(
                     Box::new(HirExpr::Var("__thaw_array_has_index".into())),
@@ -664,7 +693,10 @@ impl<'a> FnLowerer<'a> {
             HirStmt::Let(
                 length_name.clone(),
                 HirType::F64,
-                HirExpr::ArrayLen(Box::new(HirExpr::Var(receiver_name.clone()))),
+                match json_source {
+                    Some(json) => HirExpr::JsonAsNumber(Box::new(HirExpr::JsonGet(Box::new(json), "length".into()))),
+                    None => HirExpr::ArrayLen(Box::new(HirExpr::Var(receiver_name.clone()))),
+                },
             ),
             HirStmt::Let(
                 index_name.clone(),

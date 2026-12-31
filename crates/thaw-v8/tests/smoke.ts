@@ -1,6 +1,8 @@
 import { createServer, request } from "http";
 import querystring from "querystring";
 import { createHash, randomUUID } from "node:crypto";
+import dgram from "node:dgram";
+import { Resolver } from "node:dns";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -91,11 +93,28 @@ server.listen(0, () => {
     server.close();
     // a server held as `any` still takes `listen`'s callback
     const held: any = createServer((q, r) => r.end());
-    const listening: any = () => { console.log("held listening"); held.close(); };
+    const listening: any = () => { console.log("held listening"); held.close(); resolveOverUdp(); };
     held.listen(0, listening);
   });
   req.end();
 });
+// node:dgram and node:dns queries: a UDP name server on loopback answers one A query
+function resolveOverUdp() {
+  const nameServer = dgram.createSocket("udp4");
+  nameServer.on("message", (query: any, peer: any) => {
+    const header = Buffer.from([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    const answer = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+    nameServer.send(Buffer.concat([query.subarray(0, 2), header, query.subarray(12), answer]), peer.port, peer.address);
+  });
+  nameServer.bind(0, "127.0.0.1", () => {
+    const resolver = new Resolver();
+    resolver.setServers(["127.0.0.1:" + nameServer.address().port]);
+    resolver.resolve4("thaw.test", (error: any, addresses: any) => {
+      console.log("resolve4 " + String(addresses));
+      nameServer.close();
+    });
+  });
+}
 // sockets: a server and a client in one program, served by the event loop
 loadScript(`
   globalThis.echo = () => {

@@ -1191,6 +1191,9 @@ pub(crate) const EXTRAS_LATE: &str = r#"
       if (v instanceof RegExp) { out = new RegExp(v.source, v.flags); seen.set(v, out); return out; }
       if (v instanceof Map) { out = new Map(); seen.set(v, out); v.forEach(function (x, k) { out.set(clone(k), clone(x)); }); return out; }
       if (v instanceof Set) { out = new Set(); seen.set(v, out); v.forEach(function (x) { out.add(clone(x)); }); return out; }
+      // a built-in host object (net.BlockList) names its own clone
+      var own = v[Symbol.for('thaw.clone')];
+      if (typeof own === 'function') { out = own.call(v); seen.set(v, out); return out; }
       if (typeof globalThis.__thaw_blob_clone === 'function') { out = globalThis.__thaw_blob_clone(v); if (out) { seen.set(v, out); return out; } }
       var backing = v instanceof DataView || ArrayBuffer.isView(v) ? v.buffer : v;
       if (backing instanceof ArrayBuffer && detGet.call(backing)) {

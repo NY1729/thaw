@@ -276,3 +276,18 @@ fn at_and_slice_on_an_any_array_read_it_like_node() {
 "####;
     assert_eq!(compile_and_run(source, "at_and_slice_on_an_any_array_read_it_like_node"), "0 4 1 4 undefined undefined 0\n[ 0, 1, 2, { n: 3 }, 4 ] [ 1, 2 ] [ { n: 3 }, 4 ] [] 3 [] [ 0 ]\n30 5 2\n[ 4, <2 empty items>, 7 ] 4 undefined\no el\n");
 }
+
+#[test]
+fn predicate_methods_on_an_any_array_read_it_like_node() {
+    let source = r####"function main(): void {
+  const a: any = JSON.parse("[1,2,3,4,5]");
+  console.log(a.find((x: any) => x > 2), a.find((x: any) => x > 9), a.findIndex((x: any) => x === 4), a.findLast((x: any) => x < 4), a.findLastIndex((x: any) => x > 9));
+  console.log(a.some((x: any) => x === 5), a.every((x: any) => x > 0), a.every((x: any, i: number) => i < 2), a.find((x: any, i: number) => i === 3));
+  let k = 100; console.log(a.some((x: any) => x === k), a.find((x: any) => { a.push(x); return x === 5; }), a.length);
+  a[12] = 1; let n = 0; a.some((x: any) => { n++; return false; }); let m = 0; a.every((x: any) => { m++; return true; }); let f = 0; a.findIndex((x: any) => { f++; return false; }); console.log(n, m, f);
+  const o: any = JSON.parse("{\"d\":[{\"id\":7}]}"); console.log(o.d.find((u: any) => u.id === 7).id);
+  const own: any = { find: (p: any) => "own" }; console.log(own.find((x: any) => true));
+}
+"####;
+    assert_eq!(compile_and_run(source, "predicate_methods_on_an_any_array_read_it_like_node"), "3 undefined 3 3 -1\ntrue true false 4\nfalse 5 10\n11 11 13\n7\nown\n");
+}

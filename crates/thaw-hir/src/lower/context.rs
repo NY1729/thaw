@@ -135,6 +135,9 @@ struct FnLowerer<'a> {
     accessor_projection_depth: usize,
     /// Set for the next accessor view only: leave `write`/`end` to the caller.
     omit_view_writers: bool,
+    /// Set while a predicate method (`find`, `some`, ..) is lowered for an `any` array: (the name the method
+    /// is lowered on, the `any` value to read elements from, whether the loop did read from it).
+    any_predicate_source: Option<(Symbol, Symbol, bool)>,
     member_receiver_bindings: HashSet<Symbol>,
     /// Names used as a call callee (`h("x")`) somewhere in the statement list.
     called_bindings: HashSet<Symbol>,

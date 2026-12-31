@@ -2566,7 +2566,7 @@ impl Interp {
             crate::mem_trace::mem_trace_report("net");
             worker::install(&mut it);
             crate::mem_trace::mem_trace_report("worker");
-            dns::install(&mut it);
+            net_bindings::install_dns(&mut it);
             crate::mem_trace::mem_trace_report("dns");
             crate::mem_trace::mem_trace_report("vm");
             zlib::install(&mut it);

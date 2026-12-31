@@ -34,5 +34,6 @@ received 4194304 bytes, then eof
 server connect a:1
 client connect 200
 held listening
+resolve4 192.0.2.7
 beforeExit
 exit 0
