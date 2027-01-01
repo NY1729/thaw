@@ -310,7 +310,7 @@ extern "C" fn report_text(handle: u64) -> *const c_char {
 }
 
 /// A function of the compiled runtime, when the program linked it: the registered table first, then `dlsym`.
-fn host_symbol(name: &CStr) -> Option<*mut c_void> {
+pub(crate) fn host_symbol(name: &CStr) -> Option<*mut c_void> {
     let (table, count) = HOST.get();
     // SAFETY: compiled code passes `count` static entries with NUL-terminated names.
     let entries = (!table.is_null())
