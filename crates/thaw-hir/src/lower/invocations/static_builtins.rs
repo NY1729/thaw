@@ -7067,18 +7067,22 @@ impl<'a> FnLowerer<'a> {
                     if object.sym == *"Math" && matches!(property.sym.as_ref(), "min" | "max") {
                         // `Math.max(...arr, 10)` / `Math.max(...set)`: a runtime-length spread
                         // (anything but an array literal) among other arguments, or a non-array
-                        // iterable alone, collects into one array literal first.
+                        // iterable or iterator (`map.values()`) alone, collects into one array literal first.
                         let runtime_spread = |a: &swc_ecma_ast::ExprOrSpread| {
                             a.spread.is_some() && !matches!(a.expr.as_ref(), Expr::Array(_))
                         };
-                        let mut is_set = false;
+                        let mut is_iterable = false;
                         if let [a] = call.args.as_slice() {
                             if runtime_spread(a) {
                                 let lowered = self.lower_expr(&a.expr)?;
-                                is_set = matches!(self.infer_expr_type(&lowered)?, HirType::Set(_));
+                                // a function type here is a lazy iterator
+                                is_iterable = matches!(
+                                    self.infer_expr_type(&lowered)?,
+                                    HirType::Set(_) | HirType::Function(_, _)
+                                );
                             }
                         }
-                        if (call.args.len() > 1 && call.args.iter().any(runtime_spread)) || is_set {
+                        if (call.args.len() > 1 && call.args.iter().any(runtime_spread)) || is_iterable {
                             let spread = Expr::Array(swc_ecma_ast::ArrayLit {
                                 span: swc_common::DUMMY_SP,
                                 elems: call.args.iter().cloned().map(Some).collect(),
