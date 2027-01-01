@@ -1547,13 +1547,16 @@ impl<'ctx> HirCompiler<'ctx> {
                 let presence = self.compile_array_presence(handle)?;
                 let length = self.builder.build_load(self.context.i64_type(), buffer, "fill_length")
                     .map_err(|error| error.to_string())?.into_int_value();
-                self.builder
+                let presence = self.builder
                     .build_call(
                         self.module.get_function("thaw_array_presence_fill").unwrap(),
                         &[presence.into(), length.into(), start.into(), end.into(), self.context.i8_type().const_int(1, false).into()],
                         "array_presence_fill",
                     )
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value().basic().ok_or("array presence fill returned no value")?
+                    .into_pointer_value();
+                self.compile_array_set_presence(handle, presence)?;
                 return Ok(handle.into());
             }
             "__thaw_array_fill" => {
