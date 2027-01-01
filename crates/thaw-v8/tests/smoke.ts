@@ -2,7 +2,9 @@ import { createServer, request } from "http";
 import querystring from "querystring";
 import { createHash, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
+import vm from "node:vm";
 import { Resolver } from "node:dns";
+import * as osNamespace from "node:os";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -181,3 +183,16 @@ console.log(String(shape(named)));
 // node:crypto from compiled code
 console.log(createHash("sha256").update("v8").digest("hex"));
 console.log(randomUUID().length);
+// a builtin's namespace used as a value
+const osValue: any = osNamespace;
+console.log(typeof osNamespace, typeof osValue.platform, typeof osValue.default, Object.keys(osValue).includes("platform"));
+// node:vm: a sandbox is its context's global object, and a run can be limited
+const sandbox: any = JSON.parse('{"x": 2}');
+vm.createContext(sandbox);
+vm.runInContext("var y = x * 3; z = y + 1; let kept = typeof process", sandbox);
+console.log(Number(sandbox.y), Number(sandbox.z), String(vm.runInContext("kept + Object.keys(globalThis).sort().join()", sandbox)));
+try {
+  vm.runInNewContext("for (;;) {}", {}, { timeout: 20 });
+} catch (error: any) {
+  console.log(String(error.code));
+}

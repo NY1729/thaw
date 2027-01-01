@@ -328,3 +328,17 @@ fn push_on_a_logical_assignment_of_an_any_member_like_node() {
 "####;
     assert_eq!(compile_and_run(source, "push_on_a_logical_assignment_of_an_any_member_like_node"), "{ a: [ 1, 2 ] }\n");
 }
+
+#[test]
+fn for_of_over_an_any_array_sees_the_body_changes_like_node() {
+    let source = r####"function main(): void {
+  const a: any = [1, 2, 3]; let r = ""; for (const x of a) { r += x; if (a.length < 5) a.push(x); } console.log(r);
+  const b: any = [1, 2, 3]; let s = ""; for (const x of b) { b.pop(); s += x; } console.log(s, b);
+  const c: any = [1, , 3]; for (const x of c) console.log(x);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "for_of_over_an_any_array_sees_the_body_changes_like_node"),
+        "12312\n12 [ 1 ]\n1\nundefined\n3\n"
+    );
+}

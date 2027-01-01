@@ -2489,7 +2489,14 @@ impl<'a> FnLowerer<'a> {
                     // sentinel shapes (returns the value unchanged).
                     if values_type == HirType::Json {
                         values = HirExpr::Call(
-                            Box::new(HirExpr::Var("__thaw_json_map_or_set_entries".to_string())),
+                            Box::new(HirExpr::Var(
+                                if may_change_an_array(&for_of.body) {
+                                    "__thaw_json_for_of_values"
+                                } else {
+                                    "__thaw_json_map_or_set_entries"
+                                }
+                                .to_string(),
+                            )),
                             vec![values],
                         );
                     }
@@ -2524,7 +2531,8 @@ impl<'a> FnLowerer<'a> {
                     } else {
                         (element.clone(), false)
                     };
-                    if array_holes_possible && !await_item {
+                    // a `Json` item is read with `JsonIndex`, which already answers `undefined` for a hole
+                    if array_holes_possible && !await_item && !json_array {
                         item_type = HirType::Optional(Box::new(item_type));
                     }
                     let values_name = format!("__thaw_for_of_values_{}", self.next_binding);
@@ -3839,4 +3847,50 @@ fn recursive_function_argument_block(statement: &swc_ecma_ast::ExprStmt) -> Opti
     }
     declarations.push(Stmt::Expr(swc_ecma_ast::ExprStmt { span: statement.span, expr: Box::new(Expr::Call(rewritten)) }));
     Some(Stmt::Block(swc_ecma_ast::BlockStmt { span: statement.span, ctxt: Default::default(), stmts: declarations }))
+}
+
+/// Whether a loop body could change an array, the iterated one included: any call other than `console.*`
+/// and `Math.*`, a write to a member, `delete`, `new`, `await`, `yield`. Such a `for...of` reads a live
+/// engine array element by element; the others copy it once, which is much faster.
+// ponytail: a getter or `valueOf` that writes to the array is not seen; make every loop live if one matters.
+fn may_change_an_array(body: &Stmt) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            let builtin = matches!(&call.callee, swc_ecma_ast::Callee::Expr(callee)
+                if matches!(callee.as_ref(), swc_ecma_ast::Expr::Member(member)
+                    if matches!(member.obj.as_ref(), swc_ecma_ast::Expr::Ident(object)
+                        if object.sym == *"console" || object.sym == *"Math")));
+            self.0 |= !builtin;
+            call.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+            self.0 |= !matches!(assign.left, swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Ident(_)));
+            assign.visit_children_with(self);
+        }
+        fn visit_update_expr(&mut self, update: &swc_ecma_ast::UpdateExpr) {
+            self.0 |= !matches!(update.arg.as_ref(), swc_ecma_ast::Expr::Ident(_));
+            update.visit_children_with(self);
+        }
+        fn visit_unary_expr(&mut self, unary: &swc_ecma_ast::UnaryExpr) {
+            self.0 |= unary.op == swc_ecma_ast::UnaryOp::Delete;
+            unary.visit_children_with(self);
+        }
+        fn visit_new_expr(&mut self, _: &swc_ecma_ast::NewExpr) {
+            self.0 = true;
+        }
+        fn visit_await_expr(&mut self, _: &swc_ecma_ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &swc_ecma_ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_tagged_tpl(&mut self, _: &swc_ecma_ast::TaggedTpl) {
+            self.0 = true;
+        }
+    }
+    let mut finder = Finder(false);
+    body.visit_with(&mut finder);
+    finder.0
 }
