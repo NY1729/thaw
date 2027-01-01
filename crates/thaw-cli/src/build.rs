@@ -715,10 +715,7 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 // ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 9] = [
-        "atob", "btoa", "performance", "Performance", "PerformanceObserver",
-        "navigator", "Navigator", "ShadowRealm", "WebSocket",
-    ];
+    const WORDS: [&str; 1] = ["ShadowRealm"];
     const PROCESS: [&str; 29] = [
         "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
         "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "initgroups", "kill",
@@ -785,6 +782,8 @@ fn default_engine_needs_to_see_every_script() {
     assert_eq!(v8_gap_name("process.umask()"), Some("umask"));
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
     assert_eq!(v8_gap_name("await WebAssembly.compileStreaming(response)"), None);
+    assert_eq!(v8_gap_name("atob(a); performance.now(); navigator.language; new WebSocket(u)"), None);
+    assert_eq!(v8_gap_name("new ShadowRealm()"), Some("ShadowRealm"));
 }
 
 /// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
@@ -3014,6 +3013,9 @@ fn cargo_build_staticlib(
             .arg("--target-dir")
             .arg(feature_target_dir(pkg, features));
     }
+    if cfg!(target_os = "linux") && pkg == "thaw-rt-dylib" {
+        initial_exec_tls(&mut command);
+    }
     let output = command
         .output()
         .map_err(|e| format!("failed to invoke `cargo build -p {pkg}`: {e}"))?;
@@ -3027,6 +3029,19 @@ fn cargo_build_staticlib(
     let stdout = String::from_utf8_lossy(&output.stdout);
     staticlib_artifact_path(&stdout, pkg)
         .ok_or_else(|| format!("could not find a staticlib for `{pkg}` in `cargo build` output"))
+}
+
+/// The shared runtime is loaded with the program, so its `thread_local`s can use the initial-exec model; the
+/// default one calls `__tls_get_addr` on every access (10-20% of the instructions of `any`-heavy programs).
+/// ponytail: `-Z tls-model` is unstable, hence `RUSTC_BOOTSTRAP`; drop both once rustc stabilises a TLS model
+/// option. An explicit `RUSTFLAGS` replaces the `--config` flags and so keeps the default model.
+fn initial_exec_tls(command: &mut Command) {
+    // `--target` keeps the flag off proc macros and build scripts: rustc cannot dlopen an initial-exec one.
+    // `--config` appends to `[build].rustflags`, so a config's frame pointers stay.
+    command
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args(["--target", env!("THAW_HOST_TARGET")])
+        .args(["--config", "build.rustflags=[\"-Ztls-model=initial-exec\"]"]);
 }
 
 /// `--shared-rt`: the core runtime as `libthaw_rt.so.1` (crate `thaw-rt-dylib`), copied into

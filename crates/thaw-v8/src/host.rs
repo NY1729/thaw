@@ -30,6 +30,8 @@ struct Timers {
 thread_local! {
     static STARTED: Instant = Instant::now();
     static TIMERS: RefCell<Timers> = RefCell::default();
+    /// When the loop first waited, and how long it has waited in all.
+    static LOOP: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
     /// Set by `process.exit` and by an uncaught error.
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
 }
@@ -258,6 +260,37 @@ pub(crate) fn install(scope: Scope) {
                 // SAFETY: the runtime's function of that name.
                 unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(f64)>(set)(a.get(0).number_value(s).unwrap_or(0.0)) }
             }
+        }
+        // `undefined` for text they reject, as thaw-js's
+        "__thaw_btoa" => |s, a, r| {
+            let text = a.get(0).to_rust_string_lossy(s);
+            if let Some(out) = crate::hexcodec::btoa(&text) {
+                ret(s, &mut r, &out);
+            }
+        }
+        "__thaw_atob" => |s, a, r| {
+            let text = a.get(0).to_rust_string_lossy(s);
+            if let Some(out) = crate::hexcodec::atob(&text) {
+                // Latin-1 characters, one byte each
+                let bytes: Vec<u8> = out.chars().map(|c| c as u8).collect();
+                let out = v8::String::new_from_one_byte(s, &bytes, v8::NewStringType::Normal).unwrap();
+                r.set(out.into());
+            }
+        }
+        // milliseconds since this thread's engine started
+        "__thaw_perf_now" => |s, a, r| { r.set_double(STARTED.with(|t| t.elapsed().as_secs_f64() * 1000.0)); }
+        // `[active, idle]` milliseconds of the event loop; zeros before it ran
+        "__thaw_loop_stats" => |s, a, r| {
+            let (active, idle) = LOOP.get().map_or((0.0, 0.0), |(start, idle)| {
+                let elapsed = start.elapsed();
+                let idle = idle.min(elapsed);
+                ((elapsed - idle).as_secs_f64() * 1000.0, idle.as_secs_f64() * 1000.0)
+            });
+            let items = [active, idle].map(|n| v8::Number::new(s, n).into());
+            r.set(v8::Array::new_with_elements(s, &items).into());
+        }
+        "__thaw_available_parallelism" => |s, a, r| {
+            r.set_double(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64);
         }
         "__thaw_url_parse" => |s, a, r| {
             let input = a.get(0).to_rust_string_lossy(s);
@@ -668,7 +701,11 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
     }
-    for (run, frame) in wait_io(wait) {
+    let waiting = Instant::now();
+    let ready = wait_io(wait);
+    let (start, idle) = LOOP.get().unwrap_or((waiting, Duration::ZERO));
+    LOOP.set(Some((start, idle + waiting.elapsed())));
+    for (run, frame) in ready {
         let frame = v8::Local::new(scope, &frame);
         let previous = scope.get_continuation_preserved_embedder_data();
         scope.set_continuation_preserved_embedder_data(frame);

@@ -640,7 +640,43 @@ function main(): void {
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
 
-// A one-ASCII-character read returns a static string: it must behave like any other string.
+// A full `fill` makes a holey array dense again (compiled code then keeps its inline element access).
+#[test]
+fn a_full_fill_of_a_holey_array_behaves_like_node() {
+    let source = r####"function main(): void {
+  const a = new Array<number>(4);
+  a.fill(0, 2);
+  console.log(a, 0 in a);
+  a.fill(7);
+  console.log(a, 0 in a, a.length);
+  const b = new Array<boolean>(3).fill(true);
+  b[1] = false;
+  b[4] = true;
+  console.log(b);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_full_fill_of_a_holey_array_behaves_like_node"),
+        "[ <2 empty items>, 0, 0 ] false\n[ 7, 7, 7, 7 ] true 4\n[ true, false, true, <1 empty item>, true ]\n"
+    );
+}
+
+#[test]
+fn strict_equality_against_an_element_read_behaves_like_node() {
+    let source = r####"function main(): void {
+  const xs = [1, 2, 3];
+  const log: string[] = [];
+  const at = (i: number): number => { log.push("i" + i); return i; };
+  console.log(xs[0] === 1, xs[at(5)] === 1, xs[1] !== 2, xs[9] !== 2, xs[at(1)] === xs[at(2)], xs[7] === xs[8]);
+  console.log(log);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "strict_equality_against_an_element_read_behaves_like_node"),
+        "true false false true false true\n[ 'i5', 'i1', 'i2' ]\n"
+    );
+}
+
 #[test]
 fn one_character_reads_behave_like_node() {
     let source = r####"function main(): void {
