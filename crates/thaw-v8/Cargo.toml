@@ -12,7 +12,9 @@ crate-type = ["staticlib", "rlib"]
 # The V8 sandbox stays off (compiled code shares Buffer memory with JS).
 # zstd is always on (V8 builds have no per-program feature gating); the feature exists for thaw-js's `cfg`s.
 [features]
-default = ["zstd"]
+default = ["zstd", "tls"]
+# always on, like zstd; for thaw-js's `cfg`s
+tls = []
 zstd = ["dep:zstd-safe", "zstd-safe/zstdmt"]
 
 [dependencies]
@@ -50,6 +52,10 @@ signature = { version = "2" }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 pbkdf2 = { version = "0.12" }
 base64 = "0.22"
+# thaw-js's tls.rs
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+x509-parser = "0.18"
 
 # for the preludes' startup snapshot
 [dev-dependencies]
@@ -61,4 +67,4 @@ v8 = "=158.1.0"
 
 # thaw-js's files included by path gate arms on its features; this crate has only `zstd`
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls", "zlib"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zlib"))'] }

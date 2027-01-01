@@ -3755,6 +3755,7 @@ dependencies = [
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "rsa",
+ "rustls",
  "scrypt",
  "sec1 0.7.3",
  "serde_json",
@@ -3765,7 +3766,9 @@ dependencies = [
  "thaw-bridge",
  "url",
  "v8",
+ "webpki-roots",
  "x25519-dalek",
+ "x509-parser",
  "zstd-safe",
 ]
 
