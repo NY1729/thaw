@@ -622,9 +622,16 @@ promise_exception_getter!(
 pub unsafe extern "C" fn thaw_promise_exception_native_text_copy(
     promise: *const ThawPromise,
 ) -> *const u8 {
-    unsafe { promise.as_ref() }
-        .and_then(|promise| promise.rejection_text.as_ref())
-        .map_or(std::ptr::null(), |text| thaw_arena::arena_string(text).cast())
+    let Some(promise) = (unsafe { promise.as_ref() }) else { return std::ptr::null() };
+    let Some(text) = promise.rejection_text.as_ref() else { return std::ptr::null() };
+    let copy = thaw_arena::arena_string(text);
+    // A framed Error's copy stays that Error: its assigned properties, `cause` and `===`
+    // are keyed by the rejected pointer.
+    if let Some(reason) = promise.result.filter(|reason| !reason.is_null() && text.first() == Some(&1)) {
+        let identity = thaw_arena::native_error_alias(reason as usize).unwrap_or(reason as usize);
+        thaw_arena::register_native_error_alias(copy, identity);
+    }
+    copy.cast()
 }
 
 
