@@ -183,6 +183,14 @@ console.log(String(shape(named)));
 // node:crypto from compiled code
 console.log(createHash("sha256").update("v8").digest("hex"));
 console.log(randomUUID().length);
+// an `any` value's tag, string keys and class name
+const listValue: any = [1];
+const symbolKey: any = Symbol("k");
+const keyed: any = { [symbolKey]: 1, a: 2 };
+class Named { v = 1 }
+const holder: any = { c: new Named() };
+console.log(Object.prototype.toString.call(listValue), Object.keys(keyed).join(), Object.values(keyed).join());
+console.log(holder);
 // a builtin's namespace used as a value
 const osValue: any = osNamespace;
 console.log(typeof osNamespace, typeof osValue.platform, typeof osValue.default, Object.keys(osValue).includes("platform"));
