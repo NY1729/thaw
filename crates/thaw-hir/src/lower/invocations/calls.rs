@@ -3072,6 +3072,25 @@ impl<'a> FnLowerer<'a> {
                         });
                     }
                 }
+                // `AsyncLocalStorage.bind(f)`: a static of a builtin module's class that has no native
+                // form is the engine's own method, so call it as on `(Class as any)`.
+                if let Expr::Ident(class) = member.obj.as_ref() {
+                    if class.sym.starts_with("__thaw_class_ctor_") {
+                        let any = swc_ecma_ast::TsKeywordType {
+                            span: call.span,
+                            kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                        };
+                        let mut receiver = member.clone();
+                        receiver.obj = Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                            span: call.span,
+                            expr: member.obj.clone(),
+                            type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(any)),
+                        }));
+                        let mut rewritten = call.clone();
+                        rewritten.callee = Callee::Expr(Box::new(Expr::Member(receiver)));
+                        return self.lower_call(&rewritten);
+                    }
+                }
                 // `T.from(..)` where `T extends <JS-realm class>` declares no such static: the call goes to the
                 // JS-visible class `T'`, which inherits the base's statics.
                 if let Some((receiver, binding)) = self.js_base_class_value_receiver(&member.obj, &property) {
