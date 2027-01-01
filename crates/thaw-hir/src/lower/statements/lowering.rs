@@ -394,12 +394,28 @@ impl<'a> FnLowerer<'a> {
                 let view = format!("__thaw_error_view_{}", self.next_binding);
                 self.next_binding += 1;
                 self.scope.insert(view.clone(), HirType::Json);
+                let arguments = self.coerce_to_declared(
+                    &HirType::Json,
+                    HirExpr::ArrayLit(vec![HirExpr::Var(view.clone())]),
+                )?;
+                let shape = HirExpr::Call(
+                    Box::new(HirExpr::Var("callDynamicValueMixedExact".into())),
+                    vec![
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("getDynamicValue".into())),
+                            vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::ERROR_VIEW.into()))],
+                        ),
+                        arguments,
+                        HirExpr::ArrayLit(Vec::new()),
+                    ],
+                );
                 let snapshot = HirExpr::Block(vec![
                     HirStmt::Let(view.clone(), HirType::Json, snapshot),
                     HirStmt::Expr(HirExpr::Call(
                         Box::new(HirExpr::Var("__thaw_json_mark_error_projection".into())),
                         vec![HirExpr::Var(view.clone()), frame],
                     )),
+                    HirStmt::Expr(shape),
                     HirStmt::Return(Some(HirExpr::Var(view))),
                 ]);
                 let describer = HirExpr::Lambda(

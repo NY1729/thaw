@@ -530,3 +530,20 @@ function main(): void {
         "{\"code\":404} [{\"code\":404}] {\n \"code\": 404\n}\n{} [{}] {}\n"
     );
 }
+
+#[test]
+fn a_caught_error_passed_as_any_has_the_shape_of_an_error_like_node() {
+    let source = r####"class NotFound extends Error { code = 404; }
+function show(e: any): void {
+  console.log(`${e}`, "x " + e, String(e), e.toString(), e.message);
+  console.log(Object.keys(e).join(), JSON.stringify(e), e.stack.split("\n")[0]);
+}
+function main(): void {
+  try { throw new NotFound("n"); } catch (e) { show(e); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_caught_error_passed_as_any_has_the_shape_of_an_error_like_node"),
+        "Error: n x Error: n Error: n Error: n n\ncode {\"code\":404} Error: n\n"
+    );
+}
