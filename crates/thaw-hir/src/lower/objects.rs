@@ -2372,12 +2372,11 @@ impl<'a> FnLowerer<'a> {
         if self.infer_expr_type(&index)? != HirType::F64 {
             return Ok(None);
         }
-        self.lower_string_index_optional_from_values(member, receiver, index).map(Some)
+        self.lower_string_index_optional_from_values(receiver, index).map(Some)
     }
 
     fn lower_string_index_optional_from_values(
         &mut self,
-        member: &MemberExpr,
         receiver: HirExpr,
         index: HirExpr,
     ) -> Result<HirExpr, String> {
@@ -2395,26 +2394,12 @@ impl<'a> FnLowerer<'a> {
         let receiver_var = HirExpr::Var(receiver_name.clone());
         let index_var = HirExpr::Var(index_name.clone());
         let length_var = HirExpr::Var(length_name.clone());
-        let at = self.lower_call(&CallExpr {
-            span: member.span,
-            ctxt: Default::default(),
-            callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
-                span: member.span,
-                obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                    receiver_name.clone().into(),
-                    member.span,
-                ))),
-                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("charAt".into(), member.span)),
-            }))),
-            args: vec![swc_ecma_ast::ExprOrSpread {
-                spread: None,
-                expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                    index_name.clone().into(),
-                    member.span,
-                ))),
-            }],
-            type_args: None,
-        })?;
+        // The bounds are checked here, so read the unit directly: going through `charAt` (with its own
+        // argument normalisation) kept this from being inlined and allocated on every `text[i]`.
+        let at = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_string_at".into())),
+            vec![receiver_var.clone(), index_var.clone()],
+        );
         let lower_bound = HirExpr::BinOp(
             BinOp::GtEq,
             Box::new(index_var.clone()),
@@ -2463,7 +2448,6 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_string_key_read(
         &mut self,
-        member: &MemberExpr,
         receiver: HirExpr,
         key: HirExpr,
     ) -> Result<HirExpr, String> {
@@ -2489,7 +2473,6 @@ impl<'a> FnLowerer<'a> {
             vec![key_var.clone()],
         );
         let string_index = self.lower_string_index_optional_from_values(
-            member,
             receiver_var.clone(),
             index_var.clone(),
         )?;
@@ -4009,9 +3992,9 @@ impl<'a> FnLowerer<'a> {
                     HirType::Str | HirType::StrLiteral(_) => {
                         let key = self.lower_expr(&computed.expr)?;
                         match self.infer_expr_type(&key)? {
-                            HirType::F64 => self.lower_string_index_optional_from_values(member, obj, key),
+                            HirType::F64 => self.lower_string_index_optional_from_values(obj, key),
                             HirType::Str | HirType::StrLiteral(_) => {
-                                self.lower_string_key_read(member, obj, key)
+                                self.lower_string_key_read(obj, key)
                             }
                             other => Err(format!("string index key must be a number or string, got {other:?}")),
                         }

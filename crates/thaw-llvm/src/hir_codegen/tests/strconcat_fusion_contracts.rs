@@ -715,3 +715,19 @@ function main(): void {
         "[ 9, 4, 6 ] [ 'sq', 'sq', 'ci' ]\n5 15\n"
     );
 }
+
+// `text[i]` reads the unit directly, and is still `undefined` outside the string or at a fractional index.
+#[test]
+fn string_indexing_behaves_like_node() {
+    let source = r####"function main(): void {
+  const t = "héllo"; const out: string[] = [];
+  for (let i = -1; i <= t.length; i++) out.push(String(t[i]));
+  console.log(out.join("|"));
+  console.log(t[1.5], t[NaN], t[-0], t[100] ?? "none", t[2] === "l");
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "string_indexing_behaves_like_node"),
+        "undefined|h|é|l|l|o|undefined\nundefined undefined h none true\n"
+    );
+}
