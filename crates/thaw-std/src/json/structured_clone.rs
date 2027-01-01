@@ -738,6 +738,7 @@ mod tests {
         Value::Host(Rc::new(HostLease {
             handle,
             release: clone_test_release,
+            error_frame: Default::default(),
         }))
     }
 
