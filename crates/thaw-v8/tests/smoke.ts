@@ -191,6 +191,11 @@ class Named { v = 1 }
 const holder: any = { c: new Named() };
 console.log(Object.prototype.toString.call(listValue), Object.keys(keyed).join(), Object.values(keyed).join());
 console.log(holder);
+// an Error handed to the engine keeps its cause, non-enumerable
+loadScript(`globalThis.causeOf = (e) => String(e.cause) + " " + Object.keys(e).length`);
+const causeArgs: any = JSON.parse("[]");
+causeArgs.push(new Error("o", { cause: "s" }));
+console.log(String(callDynamic("causeOf", causeArgs)));
 // a builtin's namespace used as a value
 const osValue: any = osNamespace;
 console.log(typeof osNamespace, typeof osValue.platform, typeof osValue.default, Object.keys(osValue).includes("platform"));
