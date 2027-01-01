@@ -720,9 +720,9 @@ fn v8_gap_name(text: &str) -> Option<&'static str> {
         "atob", "btoa", "performance", "Performance", "PerformanceObserver",
         "navigator", "Navigator", "ShadowRealm", "WebAssembly", "fetch", "WebSocket", "compileStreaming", "instantiateStreaming",
     ];
-    const PROCESS: [&str; 30] = [
+    const PROCESS: [&str; 29] = [
         "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
-        "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "hrtime", "initgroups", "kill",
+        "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "initgroups", "kill",
         "loadEnvFile", "mainModule", "moduleLoadList", "reallyExit", "setUncaughtExceptionCaptureCallback", "setegid",
         "seteuid", "setgid", "setgroups", "setuid", "stdin", "title", "umask",
     ];
@@ -783,7 +783,7 @@ fn default_engine_needs_to_see_every_script() {
         assert!(v8_unseen_script(unseen), "{unseen}");
     }
     assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), None);
-    assert_eq!(v8_gap_name("process.hrtime.bigint()"), Some("hrtime"));
+    assert_eq!(v8_gap_name("process.umask()"), Some("umask"));
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
 }
 

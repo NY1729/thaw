@@ -167,6 +167,20 @@ globalThis.process = {
     getActiveResourcesInfo: () => [...timers].filter((t) => t.refed).map((t) => t.constructor.name),
     _getActiveHandles: () => [], _getActiveRequests: () => [],
   });
+  // `[seconds, nanoseconds]`, or the difference from `previous`; offset by 1s as thaw-js's
+  const hrtimeNs = () => BigInt(Math.floor(__thaw_uptime() * 1e9)) + 1000000000n;
+  process.hrtime = function hrtime(previous) {
+    const ns = hrtimeNs();
+    let s = Number(ns / 1000000000n), n = Number(ns % 1000000000n);
+    if (previous !== undefined) {
+      if (!Array.isArray(previous)) throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', `The "time" argument must be an instance of Array.${received(previous)}`);
+      if (previous.length !== 2) throw invalid(RangeError, 'ERR_OUT_OF_RANGE', `The value of "time" is out of range. It must be 2. Received ${previous.length}`);
+      s -= previous[0]; n -= previous[1];
+      if (n < 0) { s -= 1; n += 1e9; }
+    }
+    return [s, n];
+  };
+  process.hrtime.bigint = function hrtimeBigInt() { return hrtimeNs(); };
   const memoryUsage = () => {
     const [rss, heapTotal, heapUsed, external] = __thaw_memory_usage();
     return { rss, heapTotal, heapUsed, external, arrayBuffers: 0 };
