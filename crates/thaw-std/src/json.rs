@@ -128,6 +128,17 @@ pub(crate) struct HostTextResult {
     error: *const c_char,
 }
 
+/// `tag`: 0 an owned `handle` (or `error`), 1 number, 2 boolean (`number` is 0 or 1), 3 null, 4 undefined.
+#[repr(C)]
+pub(crate) struct HostPrimitiveResult {
+    tag: u8,
+    handle: u64,
+    number: f64,
+    error: *const c_char,
+}
+
+type HostPrimitiveGet = extern "C" fn(u64, *const c_char) -> HostPrimitiveResult;
+
 #[derive(Clone, Copy)]
 struct HostOperations {
     retain: extern "C" fn(u64) -> u8,
@@ -158,6 +169,7 @@ type GraphOriginSerials = (u64, HashMap<usize, (u64, GraphOriginRef)>);
 
 thread_local! {
     static HOST_OPERATIONS: Cell<Option<HostOperations>> = const { Cell::new(None) };
+    static HOST_PRIMITIVE_GET: Cell<Option<HostPrimitiveGet>> = const { Cell::new(None) };
     static ERROR_FACTORY_OPERATIONS: Cell<Option<ErrorFactoryOperations>> = const { Cell::new(None) };
     // Which JS engine backs this program's JS handles: 0 = no JS engine (default), 1 = thaw-js.
     static JS_ENGINE: Cell<u8> = const { Cell::new(0) };
@@ -593,6 +605,12 @@ pub extern "C" fn thaw_json_register_host_operations(
     });
 }
 
+/// Optional: a property read that answers primitives without allocating a handle; without it `get` is used.
+#[no_mangle]
+pub extern "C" fn thaw_json_register_host_primitive_get(get: HostPrimitiveGet) {
+    HOST_PRIMITIVE_GET.with(|slot| slot.set(Some(get)));
+}
+
 /// Registers the optional JS Error factory and native-object identity bridge. The standard
 /// library stays usable without a JS engine; when absent, framed errors keep the native JSON fallback.
 #[no_mangle]
@@ -1014,14 +1032,32 @@ fn host_get_property_raw(lease: &HostLease, key: &[u8]) -> Value {
     // JSON-string escaping preserves NUL and lone UTF-16 surrogates across
     // the C boundary; the host parses this as one exact property key.
     let key_json = host_key_json(key);
-    let result = without_typed_decode_scope(|| (ops.get)(lease.handle, key_json.as_ptr()));
-    if !result.error.is_null() {
-        let error = to_str(result.error);
-        unsafe { thaw_arena::destroy_string(result.error.cast_mut()) };
-        set_host_error(error);
+    let read = without_typed_decode_scope(|| match HOST_PRIMITIVE_GET.get() {
+        Some(get) => get(lease.handle, key_json.as_ptr()),
+        None => {
+            let result = (ops.get)(lease.handle, key_json.as_ptr());
+            HostPrimitiveResult {
+                tag: 0,
+                handle: result.value,
+                number: 0.0,
+                error: result.error,
+            }
+        }
+    });
+    let (handle, error) = match read.tag {
+        1 => return number_value(read.number),
+        2 => return Value::Bool(read.number != 0.0),
+        3 => return Value::Null,
+        4 => return napi_undefined_value(),
+        _ => (read.handle, read.error),
+    };
+    if !error.is_null() {
+        let message = to_str(error);
+        unsafe { thaw_arena::destroy_string(error.cast_mut()) };
+        set_host_error(message);
         return Value::Null;
     }
-    host_value_from_owned_handle(result.value).unwrap_or_else(|| {
+    host_value_from_owned_handle(handle).unwrap_or_else(|| {
         set_host_error("Invalid host value handle".into());
         Value::Null
     })

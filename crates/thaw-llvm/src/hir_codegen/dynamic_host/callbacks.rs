@@ -582,6 +582,12 @@ impl<'ctx> HirCompiler<'ctx> {
             &operations,
             "register_js_error_factory",
         ).map_err(|error| error.to_string())?;
+        let primitive_get = self.module.get_function("thaw_tjs_get_property_primitive_result").unwrap();
+        self.builder.build_call(
+            self.module.get_function("thaw_json_register_host_primitive_get").unwrap(),
+            &[primitive_get.as_global_value().as_pointer_value().into()],
+            "register_js_primitive_get",
+        ).map_err(|error| error.to_string())?;
         let engine_id = self.builder.build_call(
             self.module.get_function("thaw_tjs_engine_id").unwrap(),
             &[],
