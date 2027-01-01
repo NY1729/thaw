@@ -3047,6 +3047,31 @@ impl<'a> FnLowerer<'a> {
                             Vec::new(),
                         ));
                     }
+                    // `break label` / `continue label` of a loop outside the lambda leaves the same way.
+                    let exit = format!("__thaw_loop_exit_{}", self.next_binding);
+                    self.next_binding += 1;
+                    let mut exits = BTreeSet::new();
+                    redirect_labeled_exits(&mut statements, &exit, 0, &mut exits);
+                    if !exits.is_empty() {
+                        saved_scope.insert(exit.clone(), HirType::F64);
+                        self.scope.insert(exit.clone(), HirType::F64);
+                        escape.push(HirStmt::Let(exit.clone(), HirType::F64, HirExpr::Lit(HirLit::F64(0.0))));
+                        for (depth, is_continue) in exits {
+                            after_call.push(HirStmt::If(
+                                HirExpr::BinOp(
+                                    BinOp::EqEqEq,
+                                    Box::new(HirExpr::Var(exit.clone())),
+                                    Box::new(HirExpr::Lit(HirLit::F64(labeled_exit_code(depth, is_continue)))),
+                                ),
+                                vec![if is_continue {
+                                    HirStmt::ContinueDepth(depth)
+                                } else {
+                                    HirStmt::BreakDepth(depth)
+                                }],
+                                Vec::new(),
+                            ));
+                        }
+                    }
                     statements.push(HirStmt::Return(None));
                     let lambda_body = HirExpr::Block(statements);
                     let mut referenced = BTreeSet::new();
@@ -3742,6 +3767,49 @@ impl<'a> FnLowerer<'a> {
         }
         Ok(())
     }
+}
+
+fn labeled_exit_code(depth: usize, is_continue: bool) -> f64 {
+    (2 * depth + usize::from(is_continue) + 1) as f64
+}
+
+/// Turns each labeled exit that targets a loop outside `stmts` (`loops` counts the ones entered
+/// inside) into `exit = code; return`, and collects the `(depth outside, is continue)` targets.
+fn redirect_labeled_exits(
+    stmts: &mut Vec<HirStmt>,
+    exit: &str,
+    loops: usize,
+    found: &mut BTreeSet<(usize, bool)>,
+) {
+    let mut rewritten = Vec::with_capacity(stmts.len());
+    for mut stmt in std::mem::take(stmts) {
+        match &mut stmt {
+            HirStmt::BreakDepth(depth) | HirStmt::ContinueDepth(depth) if *depth >= loops => {
+                let depth = *depth - loops;
+                let is_continue = matches!(stmt, HirStmt::ContinueDepth(_));
+                found.insert((depth, is_continue));
+                rewritten.push(HirStmt::Expr(HirExpr::Assign(
+                    exit.to_string(),
+                    Box::new(HirExpr::Lit(HirLit::F64(labeled_exit_code(depth, is_continue)))),
+                )));
+                rewritten.push(HirStmt::Return(None));
+                continue;
+            }
+            HirStmt::If(_, then_body, else_body) => {
+                redirect_labeled_exits(then_body, exit, loops, found);
+                redirect_labeled_exits(else_body, exit, loops, found);
+            }
+            HirStmt::While(_, body) => redirect_labeled_exits(body, exit, loops + 1, found),
+            HirStmt::Finally(body, _) => redirect_labeled_exits(body, exit, loops, found),
+            HirStmt::Try(body, _, catch_body, _) => {
+                redirect_labeled_exits(body, exit, loops, found);
+                redirect_labeled_exits(catch_body, exit, loops, found);
+            }
+            _ => {}
+        }
+        rewritten.push(stmt);
+    }
+    *stmts = rewritten;
 }
 
 fn redirect_returns(stmts: &mut Vec<HirStmt>, flag: &str, slot: Option<&str>) {

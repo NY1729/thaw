@@ -664,7 +664,8 @@
       case 20: return flag(!Reflect.isExtensible(v));
       case 21: return '';
       case 22: return flag(Error.prototype.isPrototypeOf(v));
-      case 23: return '';
+      // the class name a projected instance was made with (dynamic_prelude.js)
+      case 23: return globalThis.__thaw_json_host_query(v, 23);
       case 24: {
         if (v instanceof Map) return 'map';
         if (v instanceof Set) return 'set';
@@ -677,7 +678,7 @@
       case 29: return flag(mustStayLive(v));
       case 30: return flag(typeof v === 'object' && v !== null && isPlain(v));
       case 31: return v instanceof ArrayBuffer || v instanceof SharedArrayBuffer ? JSON.stringify(Array.from(new Uint8Array(v))) : 'null';
-      case 32: return Object.prototype.toString.call(v).slice(8, -1);
+      case 32: return Object.prototype.toString.call(v);
       case 33: return JSON.stringify(Array.isArray(v) ? [...v.keys()].filter((i) => !(i in v)) : []);
       case 34: return JSON.stringify(v) ?? 'null';
       case 35: return String(v?.message ?? '');
@@ -701,6 +702,8 @@
       default: throw new TypeError(`thaw-v8 does not support host query ${op}`);
     }
   };
+  // a symbol key compiled code made is stored under its wire text: no string key of the object
+  const symbolKeyWire = (key) => /^\u0003R?\d+(:|$)/.test(key);
   const forIn = (v) => {
     const out = [], seen = new Set();
     for (let o = v; o !== null; o = Reflect.getPrototypeOf(o)) {
@@ -708,13 +711,14 @@
       for (const k of Reflect.ownKeys(o)) {
         if (typeof k !== 'string' || seen.has(k)) continue;
         seen.add(k);
-        if (enumerable.has(k)) out.push(k);
+        if (enumerable.has(k) && !symbolKeyWire(k)) out.push(k);
       }
     }
     return out;
   };
   const enumerations = [
-    Object.entries, Reflect.ownKeys, Object.keys, Object.values,
+    Object.entries, Reflect.ownKeys, (v) => objectKeys(v).filter((key) => !symbolKeyWire(key)),
+    (v) => objectKeys(v).filter((key) => !symbolKeyWire(key)).map((key) => v[key]),
     (v) => Array.from(Map.prototype.keys.call(v)), (v) => Array.from(Set.prototype.values.call(v)), (v) => Array.from(Map.prototype.values.call(v)),
     (v) => [...v], (v) => [Reflect.getPrototypeOf(v)], forIn,
     (v) => Array.from(Map.prototype.entries.call(v)), (v) => Array.from(Set.prototype.values.call(v)),
@@ -947,7 +951,7 @@
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
     ...aot,
-    describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
+    slots, describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
       if (typeof f !== 'function') throw new TypeError(name + ' is not a function');

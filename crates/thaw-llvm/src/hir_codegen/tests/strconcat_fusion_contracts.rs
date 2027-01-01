@@ -354,6 +354,24 @@ fn math_extreme_apply_spreads_its_array_like_node() {
 }
 
 #[test]
+fn labeled_exits_leave_a_for_of_over_a_generator_or_any_like_node() {
+    let source = r####"function* g() { try { yield 1; yield 2; } finally { console.log("closed"); } }
+function find(a: any): string {
+  let out = "";
+  outer: for (let i = 0; i < 2; i++) { for (const y of a) { if (y > i) continue outer; } out += i; }
+  rows: for (const x of a) { for (const y of g()) { if (x === 2) break rows; out += x + "" + y; continue rows; } }
+  top: while (true) { for (const y of a) { for (const z of g()) { if (y + z > 3) break top; } } }
+  return out + "!";
+}
+function main(): void { console.log(find([1, 2, 3])); }
+"####;
+    assert_eq!(
+        compile_and_run(source, "labeled_exits_leave_a_for_of_over_a_generator_or_any_like_node"),
+        "closed\nclosed\nclosed\nclosed\n11!\n"
+    );
+}
+
+#[test]
 fn an_any_catch_parameter_holds_the_rejected_value_like_node() {
     let source = r####"async function main(): Promise<void> {
   const o: any = { n: 1 };
