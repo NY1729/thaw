@@ -318,6 +318,18 @@ fn a_then_callback_writes_to_its_any_parameter_like_node() {
 }
 
 #[test]
+fn push_on_a_logical_assignment_of_an_any_member_like_node() {
+    let source = r####"function main(): void {
+  const g: any = {};
+  (g.a ||= []).push(1);
+  (g["a"] ??= []).push(2);
+  console.log(g);
+}
+"####;
+    assert_eq!(compile_and_run(source, "push_on_a_logical_assignment_of_an_any_member_like_node"), "{ a: [ 1, 2 ] }\n");
+}
+
+#[test]
 fn for_of_over_an_any_array_sees_the_body_changes_like_node() {
     let source = r####"function main(): void {
   const a: any = [1, 2, 3]; let r = ""; for (const x of a) { r += x; if (a.length < 5) a.push(x); } console.log(r);
