@@ -365,6 +365,12 @@ pub(crate) fn pending() -> bool {
         || crate::bridge::pending_native()
         || crate::zlib::active_for(crate::node::REALM)
         || crate::child::active()
+        || v8_tasks()
+}
+
+/// V8 has work of its own under way (an async `WebAssembly` compile), which keeps the program alive as in Node.
+fn v8_tasks() -> bool {
+    crate::enter(|scope, _| scope.has_pending_background_tasks())
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.
@@ -620,6 +626,8 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
 pub(crate) fn loop_turn(scope: Scope) -> bool {
     // script jobs queue native continuations and those settle script promises: until all queues are empty
     let servers = loop {
+        // what V8 posted to this thread (a finished compile, a notified `Atomics.waitAsync`) settles its promise here
+        while v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), scope, false) {}
         drain(scope);
         // compiled `http` servers are served here too: the client they answer may be a script socket
         let servers = crate::bridge::poll_servers();
@@ -641,9 +649,9 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
             w.min(Duration::from_millis(1))
         }));
     }
-    // a zlib job's thread and a child process wake no fd here: the shims' poll collects them
+    // a zlib job's thread, a child process and V8's compile threads wake no fd here: look again shortly
     let jobs = crate::zlib::active_for(crate::node::REALM) || crate::child::active();
-    if jobs {
+    if jobs || v8_tasks() {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
     }

@@ -712,13 +712,13 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 }
 
 /// A global or `process` member `text` names that thaw-js has and thaw-v8 lacks (or that cannot work there:
-/// `fetch`/`WebSocket` have no TLS, `WebAssembly`'s async compile never settles).
+/// `fetch`/`WebSocket` have no TLS).
 // ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 13] = [
+    const WORDS: [&str; 10] = [
         "atob", "btoa", "performance", "Performance", "PerformanceObserver",
-        "navigator", "Navigator", "ShadowRealm", "WebAssembly", "fetch", "WebSocket", "compileStreaming", "instantiateStreaming",
+        "navigator", "Navigator", "ShadowRealm", "fetch", "WebSocket",
     ];
     const PROCESS: [&str; 29] = [
         "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
@@ -785,6 +785,7 @@ fn default_engine_needs_to_see_every_script() {
     assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), None);
     assert_eq!(v8_gap_name("process.umask()"), Some("umask"));
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
+    assert_eq!(v8_gap_name("await WebAssembly.compileStreaming(response)"), None);
 }
 
 /// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
@@ -1609,7 +1610,7 @@ fn build_with_native_mode_routed(
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
     let forced = forced_engine()?;
     // What of the program thaw-v8 cannot run. It always has zlib, brotli and zstd.
-    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd"].contains(f)).collect();
+    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd", "wasm"].contains(f)).collect();
     let v8 = match forced {
         Some(v8) => v8,
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
@@ -1630,6 +1631,10 @@ fn build_with_native_mode_routed(
             let packages = compiler.thaw_js_bundles().iter().filter(|(name, _)| !name.starts_with("node:")).map(|(_, bundle)| bundle);
             if spawns && own.iter().chain(packages).any(|text| v8_runs_itself(text)) {
                 v8_lacks.push("`child_process.fork` or a child that runs this program again");
+            }
+            // `node:wasi` hands its imports to thaw-js's own `WebAssembly`; V8's cannot read them
+            if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thawWasiOptions")) {
+                v8_lacks.push("node:wasi");
             }
             // the node:* bundles are covered by `needs-thaw-js`: their other mentions are guarded or rare paths
             let packages = compiler.thaw_js_bundles().iter().filter(|(name, _)| !name.starts_with("node:")).map(|(_, bundle)| bundle);

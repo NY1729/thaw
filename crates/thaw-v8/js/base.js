@@ -42,6 +42,22 @@ const timer = (name, every, Type = Timeout) => (f, ms, ...args) => {
   return new Type(args.length ? function () { Reflect.apply(f, this, args); } : f, ms, every);
 };
 globalThis.setTimeout = timer('setTimeout', false);
+// V8 posts a `waitAsync` timeout as a delayed task, which wakes no `poll`: an unref'd timer for the same instant
+// bounds the loop's sleep without keeping the program alive (Node's does not).
+{
+  const { waitAsync } = Atomics;
+  const { setTimeout } = globalThis;
+  Atomics.waitAsync = { waitAsync(typedArray, index, value, timeout) {
+    const result = waitAsync(typedArray, index, value, timeout);
+    const ms = result.async ? Number(timeout) : NaN;
+    if (ms < 2 ** 31 - 1) {
+      const timer = setTimeout(() => {}, Math.ceil(ms) + 1);
+      timer.unref();
+      result.value.then(() => clearTimeout(timer));
+    }
+    return result;
+  } }.waitAsync;
+}
 globalThis.setInterval = timer('setInterval', true);
 // ponytail: a 0 ms timer and the microtask queue stand in for Node's check phase and nextTick queue
 const immediate = timer('setImmediate', false, Immediate);
