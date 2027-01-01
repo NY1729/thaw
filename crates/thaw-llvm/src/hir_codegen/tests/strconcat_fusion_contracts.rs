@@ -639,3 +639,20 @@ function main(): void {
 "####;
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
+
+// A one-ASCII-character read returns a static string: it must behave like any other string.
+#[test]
+fn one_character_reads_behave_like_node() {
+    let source = r####"function main(): void {
+  const s = "ab\u0000é";
+  let t = s[0];
+  t += "z";
+  console.log(t, s[0], s.charAt(1) === "b", s[0] + s[1], String.fromCharCode(97, 98));
+  console.log(s[2].length, String.fromCharCode(0).length, s[3], s.at(-1));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "one_character_reads_behave_like_node"),
+        "az a true ab ab\n1 1 é é\n"
+    );
+}
