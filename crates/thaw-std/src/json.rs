@@ -11723,7 +11723,9 @@ fn plain_tree(value: &Value, depth: usize) -> bool {
         return false;
     }
     match value {
-        Value::Null | Value::Bool(_) | Value::String(_) => true,
+        Value::Null | Value::Bool(_) => true,
+        // a framed Error is carried as a string and serializes as its own properties
+        Value::String(text) => !text.as_bytes().starts_with(&[1]),
         Value::Number(number) => number.as_f64().is_some_and(|f| {
             // a float prints as `Number::toString` (`js_number_text`; -0 is `0`); a 64-bit integer above 2^53 prints
             // exactly here and rounded in JS, so it is left to the engine
