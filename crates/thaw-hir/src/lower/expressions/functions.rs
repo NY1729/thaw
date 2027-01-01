@@ -611,6 +611,7 @@ impl<'a> FnLowerer<'a> {
                 lowerer.bindings.entry("this".into()).or_default().push(name.clone());
                 params.push(HirParam { name: name.clone(), ty: physical });
             }
+            let mut any_reason = None;
             let mut destructuring = Vec::new();
             let json_iteration_callback = std::mem::take(&mut lowerer.native_iteration_callback)
                 | std::mem::take(&mut lowerer.stored_arrow_initializer);
@@ -634,6 +635,11 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     param.ty.clone()
                 };
+                if let Some(reason) = lowerer.any_catch_reason_parameter(&param.name, pattern, &arrow.body) {
+                    any_reason = Some((param.name.clone(), reason.name.clone()));
+                    params.push(reason);
+                    continue;
+                }
                 let name = lowerer.bind_local(&param.name, ty.clone());
                 lowerer.remember_source_parameter(&name, pattern);
                 lowerer.mark_array_parameter(&name, &ty);
@@ -651,6 +657,9 @@ impl<'a> FnLowerer<'a> {
                 .map(|param| param.name.clone())
             {
                 prefix.extend(lowerer.snapshot_promise_rejection(&binding));
+            }
+            if let Some((source, reason)) = any_reason {
+                prefix.push(lowerer.bind_any_catch_reason(&source, &reason)?);
             }
             for (pattern, name, ty) in destructuring {
                 lowerer.lower_binding_pattern(pattern, HirExpr::Var(name), &ty, &mut prefix)?;
@@ -1582,6 +1591,7 @@ impl<'a> FnLowerer<'a> {
                 lowerer.bindings.entry("this".into()).or_default().push(name.clone());
                 params.push(HirParam { name: name.clone(), ty: physical });
             }
+            let mut any_reason = None;
             let mut destructuring = Vec::new();
             for (index, (pat, ty)) in arrow.params.iter().zip(parameter_types).enumerate() {
                 let source_name = match pat {
@@ -1679,6 +1689,11 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     ty
                 };
+                if let Some(reason) = lowerer.any_catch_reason_parameter(&source_name, pat, &arrow.body) {
+                    any_reason = Some((source_name.clone(), reason.name.clone()));
+                    params.push(reason);
+                    continue;
+                }
                 let name = lowerer.bind_local(&source_name, ty.clone());
                 lowerer.remember_source_parameter(&name, pat);
                 lowerer.mark_array_parameter(&name, &ty);
@@ -1707,6 +1722,9 @@ impl<'a> FnLowerer<'a> {
                 .map(|param| param.name.clone())
             {
                 prefix.extend(lowerer.snapshot_promise_rejection(&binding));
+            }
+            if let Some((source, reason)) = any_reason {
+                prefix.push(lowerer.bind_any_catch_reason(&source, &reason)?);
             }
             for (pattern, name, ty) in destructuring {
                 lowerer.lower_binding_pattern(pattern, HirExpr::Var(name), &ty, &mut prefix)?;
@@ -2198,6 +2216,54 @@ fn parameter_annotation_mut(pattern: &mut Pat) -> Option<&mut Option<Box<swc_ecm
         Pat::Assign(assignment) => parameter_annotation_mut(&mut assignment.left),
         _ => None,
     }
+}
+
+impl FnLowerer<'_> {
+    /// `.catch((e: any) => ..)` receives the rejection as text with its value in side channels.
+    /// The text becomes a hidden parameter, and `e` is the value as `any`.
+    fn any_catch_reason_parameter(
+        &mut self,
+        source: &str,
+        pattern: &Pat,
+        body: &ArrowFunctionBody,
+    ) -> Option<HirParam> {
+        if self.promise_catch_parameter.as_deref() != Some(source)
+            // Unannotated ones keep the text binding, whose `throw e` forwards every side channel.
+            || !matches!(pattern, Pat::Ident(binding) if binding.type_ann.is_some())
+            || !parameter_is_any_annotated(pattern)
+            // An `AggregateError`'s entries are complete only in the text binding.
+            || reads_errors_member(body, source)
+        {
+            return None;
+        }
+        // Consumed: a nested callback's parameter of the same name is not a rejection.
+        self.promise_catch_parameter = None;
+        let name = self.bind_local(&format!("{source}__thaw_reason"), HirType::Str);
+        self.promise_catch_bindings.insert(name.clone());
+        Some(HirParam { name, ty: HirType::Str })
+    }
+
+    fn bind_any_catch_reason(&mut self, source: &str, reason: &str) -> Result<HirStmt, String> {
+        let carrier = self.promise_rejection_carrier(reason);
+        let value = self.caught_carrier_as_json(carrier)?;
+        let name = self.bind_local(source, HirType::Json);
+        Ok(HirStmt::Let(name, HirType::Json, value))
+    }
+}
+
+/// Whether the body reads `name.errors`.
+fn reads_errors_member(body: &ArrowFunctionBody, name: &str) -> bool {
+    struct Errors<'a>(&'a str, bool);
+    impl Visit for Errors<'_> {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            self.1 |= matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *self.0)
+                && matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"errors");
+            member.visit_children_with(self);
+        }
+    }
+    let mut errors = Errors(name, false);
+    body.visit_with(&mut errors);
+    errors.1
 }
 
 /// Whether an arrow/function parameter's own annotation is `any`/`unknown`
