@@ -668,3 +668,39 @@ pub(crate) const PROCESS_SIGNALS: &[(&str, i32)] = &[
     ("SIGTERM", libc::SIGTERM),
     ("SIGBREAK", 21),
 ];
+
+/// Signals whose default action cannot (or must not) be replaced by a listener.
+pub(crate) fn signal_not_hookable(sig: i32) -> bool {
+    #[cfg(unix)]
+    return matches!(
+        sig,
+        libc::SIGKILL
+            | libc::SIGSTOP
+            | libc::SIGSEGV
+            | libc::SIGABRT
+            | libc::SIGPIPE
+            | libc::SIGCHLD
+    );
+    #[cfg(windows)]
+    return !matches!(sig, libc::SIGINT | libc::SIGTERM);
+}
+
+/// The signals [`record_signal`] saw and no loop has consumed yet, one bit per number.
+pub(crate) static PENDING_SIGNALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// A non-blocking pipe [`record_signal`] writes a byte to, waking a loop that sleeps in `poll`; -1 for none.
+pub(crate) static SIGNAL_WAKE_FD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+/// The handler a loop installs for a signal with a listener.
+pub(crate) extern "C" fn record_signal(sig: libc::c_int) {
+    PENDING_SIGNALS.fetch_or(1 << sig, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        let fd = SIGNAL_WAKE_FD.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            // SAFETY: `write` is async-signal-safe and the fd is never closed.
+            unsafe { libc::write(fd, [0u8].as_ptr().cast(), 1) };
+        }
+    }
+}

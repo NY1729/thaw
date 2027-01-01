@@ -632,6 +632,18 @@ fn wait_io(timeout: Option<Duration>) -> Vec<(v8::Global<v8::Function>, v8::Glob
             })
             .collect()
     });
+    // a hooked signal ends the sleep too (`deliver_signals` reads the pipe); it does not keep the program alive
+    let idle = fds.is_empty();
+    fds.extend(crate::process::wake_fd().map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }));
+    let timeout = if idle {
+        Some(timeout.unwrap_or_default())
+    } else {
+        timeout
+    };
     if fds.is_empty() {
         std::thread::sleep(timeout.unwrap_or_default());
         return Vec::new();
@@ -666,6 +678,27 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
         t.order.remove(&(due, id));
         Some(t.by_id.remove(&id)?.run)
     })
+}
+
+/// Emits `process`'s event for each signal that arrived.
+fn deliver_signals(scope: Scope) {
+    for (name, number) in crate::process::take_signals() {
+        let Some(emit) = global_function(scope, "__thaw_signal_event") else {
+            return;
+        };
+        {
+            v8::scope!(let turn, scope);
+            v8::tc_scope!(let tc, turn);
+            let emit = v8::Local::new(tc, &emit);
+            let this = v8::undefined(tc).into();
+            let name = v8::String::new(tc, name).unwrap().into();
+            let number = v8::Integer::new(tc, number).into();
+            if emit.call(tc, this, &[name, number]).is_none() {
+                thrown_in_loop(tc);
+            }
+        }
+        drain(scope);
+    }
 }
 
 /// One round of the loop: the ready sockets, then one due timer (so sockets are polled between timers). `false`
@@ -706,6 +739,7 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
     let ready = wait_io(wait);
     let (start, idle) = LOOP.get().unwrap_or((waiting, Duration::ZERO));
     LOOP.set(Some((start, idle + waiting.elapsed())));
+    deliver_signals(scope);
     for (run, frame) in ready {
         let frame = v8::Local::new(scope, &frame);
         let previous = scope.get_continuation_preserved_embedder_data();

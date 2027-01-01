@@ -282,6 +282,55 @@ mod tests {
     }
 
     #[test]
+    fn an_outside_signal_reaches_process_listeners_and_removal_restores_the_default() {
+        const SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGUSR2, libc::SIGTERM];
+        let disposition = |signal| {
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+            old.sa_sigaction
+        };
+        super::load(
+            "globalThis.got = [];
+             const holding = setTimeout(() => got.push('timeout'), 30000);
+             for (const name of ['SIGHUP', 'SIGINT', 'SIGUSR2', 'SIGTERM']) {
+               process.once(name, (n, number) => {
+                 got.push(n + ' ' + number);
+                 if (got.length === 4) clearTimeout(holding);
+               });
+             }",
+        )
+        .unwrap();
+        assert!(SIGNALS.iter().all(|&s| disposition(s) != libc::SIG_DFL));
+        let sender = std::thread::spawn(|| {
+            // the loop is asleep in its timer's wait by now
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for signal in SIGNALS {
+                unsafe { libc::kill(libc::getpid(), signal) };
+            }
+        });
+        assert_eq!(super::run_event_loop(), 0);
+        sender.join().unwrap();
+        super::load(
+            "const all = got.sort().join();
+             if (all !== 'SIGHUP 1,SIGINT 2,SIGTERM 15,SIGUSR2 12') throw new Error(all);",
+        )
+        .unwrap();
+        assert!(SIGNALS.iter().all(|&s| disposition(s) == libc::SIG_DFL));
+        // removal by hand, and a listener left in place does not keep the loop alive
+        super::load(
+            "const f = () => {};
+             process.on('SIGINT', f); process.on('SIGHUP', f); process.off('SIGINT', f); process.removeAllListeners('SIGHUP');
+             process.on('SIGUSR2', f);",
+        )
+        .unwrap();
+        assert_eq!(disposition(libc::SIGINT), libc::SIG_DFL);
+        assert_eq!(disposition(libc::SIGHUP), libc::SIG_DFL);
+        assert_eq!(super::run_event_loop(), 0);
+        super::load("process.removeAllListeners();").unwrap();
+        assert_eq!(disposition(libc::SIGUSR2), libc::SIG_DFL);
+    }
+
+    #[test]
     fn async_webassembly_settles_and_keeps_the_program_alive() {
         super::load(
             "const bytes = new Uint8Array([0,97,115,109,1,0,0,0]);

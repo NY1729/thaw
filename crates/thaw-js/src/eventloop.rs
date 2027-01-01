@@ -299,31 +299,10 @@ impl Rt {
     }
 }
 
-use crate::os_native::PROCESS_SIGNALS;
+use crate::os_native::{record_signal, signal_not_hookable, PENDING_SIGNALS, PROCESS_SIGNALS};
 
-/// Signals whose default action cannot (or must not) be replaced by a listener.
-fn signal_not_hookable(sig: i32) -> bool {
-    #[cfg(unix)]
-    return matches!(
-        sig,
-        libc::SIGKILL
-            | libc::SIGSTOP
-            | libc::SIGSEGV
-            | libc::SIGABRT
-            | libc::SIGPIPE
-            | libc::SIGCHLD
-    );
-    #[cfg(windows)]
-    return !matches!(sig, libc::SIGINT | libc::SIGTERM);
-}
-
-static PENDING_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HOOKED_SIGNALS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-extern "C" fn record_signal(sig: libc::c_int) {
-    PENDING_SIGNALS.fetch_or(1 << sig, std::sync::atomic::Ordering::Relaxed);
-}
 
 impl Interp {
     /// Hook the OS signals `process` has listeners for (once each) and emit the ones that arrived.
