@@ -1208,6 +1208,15 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Paren(paren) => self.lower_expr(&paren.expr),
             Expr::TsAs(assertion) => {
+                // `[] as string[]`: a bare `[]` would allocate a `number[]`.
+                if matches!(assertion.expr.as_ref(), Expr::Array(array) if array.elems.is_empty()) {
+                    if let Ok(HirType::Array(element)) =
+                        lower_ts_type(&assertion.type_ann, self.interfaces, self.generic_interfaces)
+                    {
+                        let length = Box::new(HirExpr::Lit(HirLit::F64(0.0)));
+                        return Ok(HirExpr::ArrayAlloc(length, *element));
+                    }
+                }
                 if let Some(cast) = self.lower_interface_view_class_cast(assertion)? {
                     return Ok(cast);
                 }
