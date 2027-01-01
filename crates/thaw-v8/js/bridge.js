@@ -362,6 +362,8 @@
 
   // ----- packages -----
   const packages = new Map();
+  // the realm `fetch` (thaw-js's web/fetch.js) takes its HTTP client from the linked node:http / node:https bundles
+  globalThis.__thaw_fetch_transport = (name) => packages.get(`node:${name}`);
   const register = (name, bundle) => {
     const module = { exports: {} };
     // Packages (the bundled node:* modules above all) deliver I/O with `queueMicrotask`; compiled code reached from
