@@ -882,7 +882,11 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
             };
-            let return_type = declared_return.clone().unwrap_or(inferred_return);
+            // The storage plan marks a function-valued result `Dynamic`: the body says what it is.
+            let return_type = declared_return
+                .clone()
+                .filter(|ty| *ty != HirType::Dynamic)
+                .unwrap_or(inferred_return);
             let mut body = body;
             lowerer.prepend_referenced_promise_snapshots_expr(&params, &mut body);
             let mut referenced = BTreeSet::new();
