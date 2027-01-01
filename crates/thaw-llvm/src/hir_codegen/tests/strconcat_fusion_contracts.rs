@@ -461,3 +461,20 @@ function main(): void {
         "2:1|2 2:3|4 301\n3 [ 0, 1, 2 ]\n5 [ 0, 1, 2, 3, 4 ]\n7 [\n  0, 1, 2, 3,\n  4, 5, 6\n]\n[ -1, 0 ] [ 1, 2, 3, 4, 5, 6 ]\n[ 6, 5, 4, 3 ] 1 2 [ 6, 5, 4, 3 ]\n[ 3, 4, 5, 6 ] [ 3, 4, 5, 6 ]\n[ 'a', 'b' ]\n"
     );
 }
+
+#[test]
+fn a_rejected_error_keeps_its_identity_and_properties_like_node() {
+    let source = r####"async function main(): Promise<void> {
+  const e: any = new Error("m"); e.status = 5;
+  try { await Promise.reject(e); } catch (x: any) { console.log(x === e, x.status, x.message); }
+  await Promise.reject(e).catch((x) => console.log(x === e, (x as any).status));
+  await new Promise<void>((_, r) => r(e)).catch((x: any) => console.log(x.status));
+  async function g(): Promise<void> { const inner = new Error("o", { cause: 7 }); (inner as any).code = "E1"; throw inner; }
+  try { await g(); } catch (x: any) { console.log(x.cause, x.code); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_rejected_error_keeps_its_identity_and_properties_like_node"),
+        "true 5 m\ntrue 5\n5\n7 E1\n"
+    );
+}

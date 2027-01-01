@@ -1206,7 +1206,7 @@ fn promise_try_wraps_values_promises_and_throws() {
     "#;
     assert_eq!(
         compile_and_run(source, "promise_try"),
-        "42\n42\n7\nError: boom\n"
+        "42\n42\n7\nError: boom\n    at fail (input.ts:2:9)\n    at main (input.ts:5:9)\n"
     );
 }
 
