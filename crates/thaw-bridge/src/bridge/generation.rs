@@ -521,7 +521,7 @@ pub fn gated_natives(source: &str) -> Vec<&'static str> {
     // natives only thaw-js registers: V8 is not the default for code that names them
     // (`recordableBrand`: `node:perf_hooks` reads the `performance` global, which V8 lacks, while loading)
     let thaw_js_only = [
-        "__thaw_hpack_", "__thaw_test_mock_timers_", "__thaw_worker_spawn",
+        "__thaw_hpack_", "__thaw_worker_spawn",
         "__thaw_heap_snapshot", "__thaw_register_native_bundle", "recordableBrand",
     ]
     .iter()

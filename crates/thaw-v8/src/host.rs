@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -245,6 +246,18 @@ pub(crate) fn install(scope: Scope) {
         "__timer_ref" => |s, a, r| {
             let (id, refed) = (num(s, &a, 0), a.get(1).boolean_value(s));
             TIMERS.with(|t| if let Some(timer) = t.borrow_mut().by_id.get_mut(&id) { timer.refed = refed });
+        }
+        // mock timers mirror their clock into the cell compiled `Date` reads; no argument restores the wall clock
+        "__thaw_test_mock_clock" => |s, a, _r| {
+            if a.get(0).is_null_or_undefined() {
+                if let Some(clear) = crate::bridge::host_symbol(c"thaw_mock_clock_clear") {
+                    // SAFETY: the runtime's function of that name.
+                    unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(clear)() }
+                }
+            } else if let Some(set) = crate::bridge::host_symbol(c"thaw_mock_clock_set") {
+                // SAFETY: the runtime's function of that name.
+                unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(f64)>(set)(a.get(0).number_value(s).unwrap_or(0.0)) }
+            }
         }
         "__thaw_url_parse" => |s, a, r| {
             let input = a.get(0).to_rust_string_lossy(s);

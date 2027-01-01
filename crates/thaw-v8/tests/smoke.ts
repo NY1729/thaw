@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { createServer as createNetServer, connect } from "node:net";
+import * as asyncHooks from "node:async_hooks";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -235,6 +236,19 @@ try {
 }
 loadScript(`globalThis.heir = () => Object.create(Buffer.prototype);`);
 console.log(typeof callDynamic("heir", JSON.parse("[]")));
+// node:test `mock.timers` natives: virtual timers, and a mocked clock compiled `Date` reads too
+loadScript(`
+  globalThis.mocked = () => {
+    const seen = [], clock = __thaw_test_mock_timers_enable({ now: 1000 });
+    setTimeout(() => seen.push(Date.now()), 50);
+    __thaw_test_mock_timers_tick(clock, 60);
+    globalThis.unmock = () => __thaw_test_mock_timers_reset(clock);
+    return seen.join();
+  };
+`);
+console.log(String(callDynamic("mocked", JSON.parse("[]"))), Date.now(), new Date().getTime());
+callDynamic("unmock", JSON.parse("[]"));
+console.log(Date.now() > 1000000);
 // Node's shape of the globals, and a compiled function's name
 loadScript(`
   globalThis.shape = (f) => [
@@ -298,4 +312,5 @@ als.run("als", () => {
   });
 });
 hook.disable();
-process.on("exit", () => { console.log(stores.sort().join(), timeouts); });
+const namespaced: any = asyncHooks;
+process.on("exit", () => { console.log(stores.sort().join(), timeouts, typeof namespaced.executionAsyncId, Number(namespaced.asyncWrapProviders.NONE)); });
