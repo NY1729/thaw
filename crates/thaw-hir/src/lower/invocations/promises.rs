@@ -40,7 +40,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// Lowers a `Promise.all`/`allSettled` input; a plain primitive is joined as
+    /// Lowers a `Promise.all`/`allSettled` input; a plain primitive or `any` is joined as
     /// `Promise.resolve(value)`. (`race`/`any` keep rejecting non-promises, which a test pins.)
     fn lower_promise_input(&mut self, expr: &Expr) -> Result<HirExpr, String> {
         let value = self.lower_expr(expr)?;
@@ -51,6 +51,8 @@ impl<'a> FnLowerer<'a> {
             && matches!(
                 self.infer_expr_type_inner(&value)?,
                 HirType::F64 | HirType::Bool | HirType::Str | HirType::StrLiteral(_) | HirType::Bytes
+                    // An `any` may or may not be a thenable; `Promise.resolve` decides at run time.
+                    | HirType::Json
             )
         {
             return self.lower_call(&Self::promise_resolve_call(expr.span(), expr));

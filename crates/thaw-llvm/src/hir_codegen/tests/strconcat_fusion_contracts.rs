@@ -390,3 +390,48 @@ fn an_any_catch_parameter_holds_the_rejected_value_like_node() {
         "2 2\nobject 3 { m: 3 }\nx true\nstring s\nnumber 6\nAggregateError a\n[ 1, 2 ] 2\n2\n"
     );
 }
+
+#[test]
+fn promise_all_takes_any_elements_like_node() {
+    let source = r####"async function main(): Promise<void> {
+  const o: any = { n: 1 }; const p: any = Promise.resolve(7); const q: Promise<number> = Promise.resolve(3);
+  const r: any = await Promise.all([o, 2, Promise.resolve(o)]); console.log(r, r[0] === r[2], r[0] === o);
+  console.log(await Promise.all([p, q, o.n]), await Promise.all([o.n, o]));
+  console.log(await Promise.allSettled([o, p]));
+  await Promise.all([o, Promise.reject(new Error("x"))]).catch((e: any) => console.log(e.message));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "promise_all_takes_any_elements_like_node"),
+        "[ { n: 1 }, 2, { n: 1 } ] true true\n[ 7, 3, 1 ] [ 1, { n: 1 } ]\n[\n  { status: 'fulfilled', value: { n: 1 } },\n  { status: 'fulfilled', value: 7 }\n]\nx\n"
+    );
+}
+
+#[test]
+fn nested_functions_returning_any_closures_build_like_node() {
+    let source = r####"function main(): void {
+  function memo(f: (n: number) => any): (n: number) => any { const c: any = {}; return (n: number): any => { if (!(n in c)) c[n] = f(n); return c[n]; }; }
+  const sq = memo((n) => n * n); console.log(sq(3), sq(3));
+  function make(): () => any { return (): any => ({ a: 1 }); }
+  console.log(make()());
+  function pick(x: any): (y: any) => any { return (y: any): any => [x, y]; }
+  console.log(pick(1)("b"));
+}
+"####;
+    assert_eq!(compile_and_run(source, "nested_functions_returning_any_closures_build_like_node"), "9 9\n{ a: 1 }\n[ 1, 'b' ]\n");
+}
+
+#[test]
+fn group_by_takes_any_items_and_keys_like_node() {
+    let source = r####"function main(): void {
+  const a: any = [{ t: "x", n: 1 }, { t: "y", n: 2 }, { t: "x", n: 3 }];
+  console.log(Object.groupBy(a, (v: any) => v.t));
+  console.log(Object.groupBy([1, 2, 3], (v) => v % 2));
+  console.log(Map.groupBy(a, (v: any) => v.t).size);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "group_by_takes_any_items_and_keys_like_node"),
+        "[Object: null prototype] {\n  x: [ { t: 'x', n: 1 }, { t: 'x', n: 3 } ],\n  y: [ { t: 'y', n: 2 } ]\n}\n[Object: null prototype] { '0': [ 2 ], '1': [ 1, 3 ] }\n2\n"
+    );
+}
