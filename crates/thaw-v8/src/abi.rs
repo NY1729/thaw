@@ -285,9 +285,9 @@ pub unsafe extern "C" fn thaw_tjs_property_predicate_json_key_result(
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_query_result(value: u64, operation: u8) -> ThawResult {
-    plain(bridge::text(
-        "query",
-        &[id(value), Arg::Num(f64::from(operation))],
+    plain(bridge::query_fast(value, operation).map_or_else(
+        || bridge::text("query", &[id(value), Arg::Num(f64::from(operation))]),
+        Ok,
     ))
 }
 

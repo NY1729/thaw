@@ -76,6 +76,8 @@ struct Runtime {
     isolate: *mut v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
     bridge: v8::Global<v8::Object>,
+    /// bridge.js's handle table, for the reads Rust answers itself.
+    slots: v8::Global<v8::Array>,
 }
 
 thread_local! {
@@ -115,7 +117,7 @@ impl Runtime {
         });
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_promise_reject_callback(host::promise_rejected);
-        let (context, bridge) = {
+        let (context, bridge, slots) = {
             v8::scope!(let handles, &mut isolate);
             // the snapshot's default context is bare (what a `vm` context starts from); the preludes' is its context 0
             let context = if SNAPSHOT.is_empty() {
@@ -136,13 +138,21 @@ impl Runtime {
             let api = global.get(scope, key.into()).expect("bridge.js");
             global.delete(scope, key.into());
             let api = v8::Local::<v8::Object>::try_from(api).expect("bridge.js is an object");
-            (v8::Global::new(scope, context), v8::Global::new(scope, api))
+            let key = v8::String::new(scope, "slots").unwrap();
+            let slots = api.get(scope, key.into()).expect("bridge.slots");
+            let slots = v8::Local::<v8::Array>::try_from(slots).expect("bridge.slots");
+            (
+                v8::Global::new(scope, context),
+                v8::Global::new(scope, api),
+                v8::Global::new(scope, slots),
+            )
         };
         bridge::install_hooks();
         Self {
             isolate: Box::into_raw(Box::new(isolate)),
             context,
             bridge,
+            slots,
         }
     }
 }
