@@ -597,3 +597,18 @@ async function main(): Promise<void> {
         "1 a true\n"
     );
 }
+
+#[test]
+fn math_min_max_accept_a_spread_iterator_like_node() {
+    let source = r####"function* g(): Generator<number> { yield 4; yield 9; }
+function main(): void {
+  const m = new Map([["a", 1], ["b", 2]]);
+  const s = new Set([3, 1]);
+  console.log(Math.max(...m.values()), Math.min(...s.values()), Math.max(...g()), Math.max(...m.values(), 7));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "math_min_max_accept_a_spread_iterator_like_node"),
+        "2 1 9 7\n"
+    );
+}
