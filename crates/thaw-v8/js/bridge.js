@@ -378,12 +378,19 @@
     }
     return [at, self];
   };
+  const namespace = (value) => {
+    const names = value !== null && (typeof value === 'object' || typeof value === 'function') ? Object.keys(value).filter((name) => name !== 'default') : [];
+    const ns = {};
+    for (const name of [...names, 'default'].sort()) Object.defineProperty(ns, name, { value: name === 'default' ? value : value[name], enumerable: true, writable: true });
+    Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' });
+    return Object.preventExtensions(ns);
+  };
   const member = (pkg, path) => {
     const root = packages.get(pkg);
     let [found, self] = walk(root, path);
     if (found === undefined && path.length > 1) [found, self] = walk(root, path.slice(1));
-    // `node:process` is the global itself, whose namespace thaw-js serves natively
-    if (found === undefined && root === globalThis.process && path[0] === '__namespace') found = { ...root, default: root };
+    // `import * as m from 'node:..'` used as a value: the module's namespace object, as thaw-js's CJS_NAMESPACE_RUNTIME
+    if (path.length === 1 && path[0] === '__namespace') return [namespace(root), undefined];
     if (found === undefined && path.length === 1) {
       found = typeof root?.default === 'function' ? root.default : root?.__esModule ? undefined : root;
       self = undefined;
