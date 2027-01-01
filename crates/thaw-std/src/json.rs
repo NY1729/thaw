@@ -6986,6 +6986,8 @@ pub unsafe extern "C" fn thaw_json_callback_error_tuple(
                 }
             }
         });
+        // the packet drops this after freeing the copies
+        leases.push(Box::new(TextIdentityLease([pending, native_text])));
     }
     let packet = thaw_arena::exception::ExceptionPacket {
         id: 0,
@@ -13568,6 +13570,21 @@ fn reset_native_error_text_identity(_: bool) {
     NATIVE_ERROR_TEXT_IDENTITY.with(|table| table.borrow_mut().clear());
 }
 
+/// Removes the identity entries of a packet's heap copies with them: a later string that malloc puts at
+/// the same address is not that Error.
+struct TextIdentityLease([usize; 2]);
+
+impl Drop for TextIdentityLease {
+    fn drop(&mut self) {
+        let _ = NATIVE_ERROR_TEXT_IDENTITY.try_with(|table| {
+            let mut table = table.borrow_mut();
+            for copy in self.0 {
+                table.remove(&copy);
+            }
+        });
+    }
+}
+
 /// Canonical identity pointer of a (possibly copied) caught Error text; every Error side-table
 /// lookup keys through this. Non-error strings map to themselves.
 #[no_mangle]
@@ -15518,6 +15535,12 @@ mod tests {
                 let token = unsafe { thaw_exception_native_token(result) };
                 let packet = thaw_arena::exception::packet(token).unwrap();
                 assert_eq!(packet.native_error_identity, expected);
+                let copied = packet.native_text as *const u8;
+                assert_eq!(thaw_error_canonical_pointer(copied), original as usize);
+                // Freeing the packet frees the copy: its address no longer names that Error.
+                drop(packet);
+                unsafe { thaw_arena::destroy_string(result) };
+                assert_eq!(thaw_error_canonical_pointer(copied), copied as usize);
             }
         })
         .join()
