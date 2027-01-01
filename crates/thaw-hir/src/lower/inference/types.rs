@@ -3031,7 +3031,8 @@ impl<'a> FnLowerer<'a> {
                     "__thaw_json_date_timestamp" => return Ok(HirType::F64),
                     "__thaw_json_date_set_timestamp" => return Ok(HirType::F64),
                     "__thaw_json_brand_wrapper" => return Ok(HirType::Json),
-                    "__thaw_json_has_wrapper_key" | "__thaw_json_is_error_instance" => {
+                    "__thaw_json_has_wrapper_key" | "__thaw_json_is_error_instance"
+                    | "__thaw_json_mark_error_projection" => {
                         return Ok(HirType::Bool)
                     }
                     "__thaw_json_map_or_set_entries"

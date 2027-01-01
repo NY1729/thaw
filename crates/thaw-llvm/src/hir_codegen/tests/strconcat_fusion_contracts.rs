@@ -498,6 +498,25 @@ async function main(): Promise<void> {
 }
 
 #[test]
+fn a_caught_error_passed_as_any_keeps_its_class_like_node() {
+    let source = r####"class NotFound extends Error { code = 404; }
+class Other extends Error { other = 1; }
+function show(e: any): void { console.log(e instanceof NotFound, e instanceof Other, e instanceof Error, e.code, e.message); }
+async function f(): Promise<void> { throw new NotFound("a"); }
+function g(): void { throw new NotFound("s"); }
+async function main(): Promise<void> {
+  await f().catch((e: any) => show(e));
+  try { await f(); } catch (e: any) { show(e); }
+  try { g(); } catch (e) { show(e); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_caught_error_passed_as_any_keeps_its_class_like_node"),
+        "true false true 404 a\ntrue false true 404 a\ntrue false true 404 s\n"
+    );
+}
+
+#[test]
 fn json_stringify_of_an_error_held_in_any_prints_its_own_properties_like_node() {
     let source = r####"class NotFound extends Error { code = 404; }
 function show(e: any): void { console.log(JSON.stringify(e), JSON.stringify([e]), JSON.stringify(e, null, 1)); }

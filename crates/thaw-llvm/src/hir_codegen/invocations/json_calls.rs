@@ -460,13 +460,13 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
-            "__thaw_json_is_error_instance" => {
+            "__thaw_json_is_error_instance" | "__thaw_json_mark_error_projection" => {
                 let [value, key] = args else {
                     return Err("__thaw_json_is_error_instance expects two arguments".into());
                 };
                 let value = self.compile_expr(value)?;
                 let key = self.compile_expr(key)?;
-                let function = self.module.get_function("thaw_json_is_error_instance").unwrap();
+                let function = self.module.get_function(name.trim_start_matches("__")).unwrap();
                 let call = self
                     .builder
                     .build_call(function, &[value.into(), key.into()], "json_is_error_instance_u8")
