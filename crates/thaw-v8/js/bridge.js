@@ -947,7 +947,7 @@
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
     ...aot,
-    describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
+    slots, describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
       if (typeof f !== 'function') throw new TypeError(name + ' is not a function');

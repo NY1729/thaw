@@ -51,6 +51,11 @@ fn live<T>(id: u64, with: impl FnOnce(usize, &[Cell<u32>; 2]) -> T) -> Option<T>
     (slot[0].get() == (id >> 32) as u32 && slot[1].get() > 0).then(|| with(index, slot))
 }
 
+/// The slot of a live `id` in bridge.js's table.
+pub(crate) fn slot(id: u64) -> Option<u32> {
+    live(id, |index, _| index as u32)
+}
+
 pub(crate) fn retain(id: u64) -> bool {
     live(id, |_, slot| slot[1].set(slot[1].get() + 1)).is_some()
 }
@@ -86,6 +91,38 @@ mod tests {
         // released by the script, seen here
         assert_eq!(number("release", &[Arg::Num(next as f64)]), Ok(1.0));
         assert!(!super::retain(next));
+    }
+
+    #[test]
+    fn rust_answers_queries_as_the_script_does() {
+        let make = number("newFunction", &[Arg::Text(
+            r#"["return [undefined, null, true, 0, -0, 1.5, NaN, -1/0, 1e21, '', 'a', 2n, Symbol(), {}, [], () => 1, new Proxy([], {})]"]"#,
+        )])
+        .unwrap();
+        let list = number(
+            "callHandle",
+            &[
+                Arg::Num(make),
+                Arg::Text(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#),
+                Arg::Bool(false),
+            ],
+        )
+        .unwrap();
+        for i in 0..17 {
+            let id = number(
+                "getPropertyKey",
+                &[Arg::Num(list), Arg::Text(&format!("\"{i}\""))],
+            )
+            .unwrap();
+            assert!(crate::bridge::query_fast(id as u64, 0).is_some());
+            for op in [0u8, 1, 4, 5, 6, 7, 9, 10, 14, 16] {
+                if let Some(fast) = crate::bridge::query_fast(id as u64, op) {
+                    let slow =
+                        crate::bridge::text("query", &[Arg::Num(id), Arg::Num(f64::from(op))]);
+                    assert_eq!(Ok(fast), slow, "value {i}, operation {op}");
+                }
+            }
+        }
     }
 
     /// A dynamic `buffer[i]` loop: one object stored and released over and over while many others are live.
