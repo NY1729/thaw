@@ -547,3 +547,20 @@ function main(): void {
         "Error: n x Error: n Error: n Error: n n\ncode {\"code\":404} Error: n\n"
     );
 }
+
+#[test]
+fn an_unannotated_setter_parameter_takes_the_getter_type_like_node() {
+    let source = r####"class A { #x = 1; get x() { return this.#x; } set x(v) { this.#x = v; } }
+class B { private label = "a"; get name(): string { return this.label; } set name(v) { this.label = v.toUpperCase(); } }
+class C { total = 0; set add(v) { this.total += v; } }
+function main(): void {
+  const a = new A(); a.x += 4; console.log(a.x);
+  const b = new B(); b.name = "zed"; console.log(b.name);
+  const c = new C(); c.add = 5; console.log(c.total);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_unannotated_setter_parameter_takes_the_getter_type_like_node"),
+        "5\nZED\n5\n"
+    );
+}
