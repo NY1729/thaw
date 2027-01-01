@@ -582,3 +582,18 @@ function main(): void {
         "5\nZED\n5\n"
     );
 }
+
+#[test]
+fn reduce_with_a_type_argument_types_its_initial_value_like_node() {
+    let source = r####"function main(): void {
+  const names = ["ann", "bob", "al"];
+  console.log(names.reduce<Record<string, string[]>>((acc, n) => { (acc[n[0]] ||= []).push(n); return acc; }, {}));
+  console.log(names.reduce<Record<string, number>>((acc, n) => { acc[n[0]] = (acc[n[0]] ?? 0) + 1; return acc; }, {}));
+  console.log(names.reduceRight<string[]>((acc, n) => { acc.push(n); return acc; }, []));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "reduce_with_a_type_argument_types_its_initial_value_like_node"),
+        "{ a: [ 'ann', 'al' ], b: [ 'bob' ] }\n{ a: 2, b: 1 }\n[ 'al', 'bob', 'ann' ]\n"
+    );
+}
