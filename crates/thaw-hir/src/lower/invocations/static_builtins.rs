@@ -5193,6 +5193,16 @@ impl<'a> FnLowerer<'a> {
                     (items, items_type) = self.lower_union_array_sequence(items, members)?;
                             }
                         }
+                        if items_type == HirType::Json {
+                            items_type = HirType::Array(Box::new(HirType::Json));
+                            items = HirExpr::JsonAsNative(
+                                Box::new(HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_json_map_or_set_entries".into())),
+                                    vec![items],
+                                )),
+                                items_type.clone(),
+                            );
+                        }
                         let HirType::Array(item_type) = &items_type else {
                             return Err(format!(
                                 "`{label}` requires a homogeneous array, got {items_type:?}"

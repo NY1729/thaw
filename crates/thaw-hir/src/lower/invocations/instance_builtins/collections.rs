@@ -626,12 +626,9 @@ impl<'a> FnLowerer<'a> {
         let HirType::Function(_, key_type) = self.infer_expr_type(&key_fn)? else {
             unreachable!("Map.groupBy key function was validated as a function")
         };
-        let key_type = key_type.as_ref().clone();
-        if object_result && key_type != HirType::Str {
-            return Err(format!(
-                "Object.groupBy key function must return a string, got {key_type:?}"
-            ));
-        }
+        // `Object.groupBy` turns any key into a property key.
+        let returned_type = key_type.as_ref().clone();
+        let key_type = if object_result { HirType::Str } else { returned_type.clone() };
         let key_suffix = map_key_intrinsic_suffix(&key_type)?;
         let (value_suffix, needs_type_wrap) =
             map_value_get_suffix(&HirType::Array(Box::new(item_type.clone())))?;
@@ -642,7 +639,7 @@ impl<'a> FnLowerer<'a> {
         let items_type = HirType::Array(Box::new(item_type.clone()));
         let key_fn_type = HirType::Function(
             vec![item_type.clone(), HirType::F64],
-            Box::new(key_type.clone()),
+            Box::new(returned_type.clone()),
         );
         self.scope.insert(items_name.clone(), items_type.clone());
         self.scope.insert(key_fn_name.clone(), key_fn_type.clone());
@@ -730,6 +727,13 @@ impl<'a> FnLowerer<'a> {
         } else {
             HirExpr::Lit(HirLit::Bool(true))
         };
+        let mut key_call = HirExpr::Call(
+            Box::new(var(&key_fn_name)),
+            vec![var(&item_name), var(&index_name)],
+        );
+        if object_result && returned_type != HirType::Str {
+            key_call = self.coerce_concat_operand_to_string(key_call)?;
+        }
         let mut statements = Vec::new();
         if !live_length {
             statements.push(HirStmt::Let(
@@ -782,10 +786,7 @@ impl<'a> FnLowerer<'a> {
                     HirStmt::Let(
                         key_name.clone(),
                         key_type.clone(),
-                        HirExpr::Call(
-                            Box::new(var(&key_fn_name)),
-                            vec![var(&item_name), var(&index_name)],
-                        ),
+                        key_call,
                     ),
                     HirStmt::If(
                         has_bucket,

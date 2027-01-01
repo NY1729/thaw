@@ -390,3 +390,18 @@ fn an_any_catch_parameter_holds_the_rejected_value_like_node() {
         "2 2\nobject 3 { m: 3 }\nx true\nstring s\nnumber 6\nAggregateError a\n[ 1, 2 ] 2\n2\n"
     );
 }
+
+#[test]
+fn group_by_takes_any_items_and_keys_like_node() {
+    let source = r####"function main(): void {
+  const a: any = [{ t: "x", n: 1 }, { t: "y", n: 2 }, { t: "x", n: 3 }];
+  console.log(Object.groupBy(a, (v: any) => v.t));
+  console.log(Object.groupBy([1, 2, 3], (v) => v % 2));
+  console.log(Map.groupBy(a, (v: any) => v.t).size);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "group_by_takes_any_items_and_keys_like_node"),
+        "[Object: null prototype] {\n  x: [ { t: 'x', n: 1 }, { t: 'x', n: 3 } ],\n  y: [ { t: 'y', n: 2 } ]\n}\n[Object: null prototype] { '0': [ 2 ], '1': [ 1, 3 ] }\n2\n"
+    );
+}
