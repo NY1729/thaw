@@ -7695,7 +7695,10 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
         };
         if let Some(tag) = namespace {
             namespace_ctor = Some(format!("Object [{tag}]"));
-        } else if !matches!(&text, Node::Raw(value) if value == "[object Object]") {
+        } else if lease.error_frame.get().is_none()
+            && !matches!(&text, Node::Raw(value) if value == "[object Object]")
+        {
+            // (a caught Error's view converts to `name: message` but prints with its properties)
             return text;
         }
     }
@@ -7713,8 +7716,20 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
             extra: Vec::new(),
         }
     } else {
-        let fields: Fields = host_enumerable_entries(lease).into_iter().collect();
-        if let Some(node) = aggregate_error_inspect_node(0, &fields, stack) {
+        let mut fields: Fields = host_enumerable_entries(lease).into_iter().collect();
+        // A caught Error's view keeps `message`/`name` off its own enumerable keys.
+        let caught_error = lease.error_frame.get().is_some();
+        if caught_error {
+            for key in ["message", "name"] {
+                if !fields.contains_key(key.as_bytes()) {
+                    fields.insert(
+                        key.as_bytes().to_vec(),
+                        host_get_property(lease, key.as_bytes()).into(),
+                    );
+                }
+            }
+        }
+        if let Some(node) = error_inspect_node(0, &fields, stack, caught_error) {
             node
         } else {
             let entries: Vec<_> = ordered_object_fields(&fields)
@@ -7739,10 +7754,12 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
     node
 }
 
-fn aggregate_error_inspect_node(
+/// `[Name: message] { ...own props }` for an AggregateError, or for any object known to be an Error.
+fn error_inspect_node(
     id: usize,
     fields: &Fields,
     stack: &mut Vec<usize>,
+    known_error: bool,
 ) -> Option<crate::inspect::Node> {
     use crate::inspect::{Ctor, Node};
 
@@ -7753,15 +7770,19 @@ fn aggregate_error_inspect_node(
             .map(str::to_string)
     };
     let message = field("message")?;
-    if field("name").as_deref() != Some("AggregateError")
-        || !fields
-            .get(b"errors".as_slice())
-            .is_some_and(|errors| unsafe { thaw_json_is_array(&**errors as *const Value) != 0 })
+    let name = field("name")?;
+    if !known_error
+        && (name != "AggregateError"
+            || !fields
+                .get(b"errors".as_slice())
+                .is_some_and(|errors| unsafe {
+                    thaw_json_is_array(&**errors as *const Value) != 0
+                }))
     {
         return None;
     }
 
-    let header = error_header("AggregateError", &message);
+    let header = error_header(&name, &message);
     let entries: Vec<(Vec<u16>, Node)> = ordered_object_fields(fields)
         .into_iter()
         .filter(|(key, _)| {
@@ -7782,6 +7803,9 @@ fn aggregate_error_inspect_node(
         .collect();
     if id != 0 {
         stack.pop();
+    }
+    if entries.is_empty() {
+        return Some(Node::Raw(header));
     }
     Some(Node::Object {
         id,
@@ -8008,7 +8032,7 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
                 };
-                if let Some(node) = aggregate_error_inspect_node(id, fields, stack) {
+                if let Some(node) = error_inspect_node(id, fields, stack, false) {
                     return node;
                 }
                 if class.as_deref() == Some("RegExp") {

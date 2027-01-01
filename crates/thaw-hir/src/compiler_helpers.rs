@@ -58,6 +58,7 @@ pub const AOT_MARK_WRITTEN: &str = "__thaw_aot_mark_written";
 /// `(aot: Object, key: F64) -> Bool`: whether the field was written while `super()` was running.
 pub const AOT_IS_WRITTEN: &str = "__thaw_aot_is_written";
 pub const JSON_HOST_INSTANCEOF: &str = "__thaw_json_host_instanceof";
+pub const ERROR_VIEW: &str = "__thaw_error_view";
 pub const JSON_STRINGIFY_DIRECT: &str = "__thaw_json_stringify_direct";
 pub const JSON_UNDEFINED: &str = "__thaw_json_undefined";
 pub const OBJECT_FROM_OPERATIONS: &str = "__thaw_object_from_operations";
@@ -100,6 +101,7 @@ pub const COMPILER_EMITTED_JS_HELPERS: &[&str] = &[
     DATE_FROM_LIVE_VALUE,
     DYNAMIC_ADD,
     DYNAMIC_BINARY,
+    ERROR_VIEW,
     INSTANCEOF_DYNAMIC_VALUE,
     INSTANCEOF_DYNAMIC_VALUE_BY_NAME,
     IS_TRUTHY_DYNAMIC_VALUE,

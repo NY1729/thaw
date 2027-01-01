@@ -188,6 +188,16 @@
   // `value instanceof constructor`. An imported class reached through its generated dispatcher
   // (`__thaw_class_ctor_<hex of "$new$pkg::Class">`) is a plain function with no `prototype`: it stands for the class
   // named by its symbol, so the value's chain is matched by constructor name instead of throwing.
+  // The live view of a caught Error (`catch (e)` handed on as `any`) takes an Error's shape: `message` and a
+  // default `name` are not own enumerable properties, and it converts to `name: message`.
+  globalThis.__thaw_error_view = (view) => {
+    thawGraphDefineProperty(view, 'message', { enumerable: false });
+    if (view.name === 'Error' || view.name === 'TypeError' || view.name === 'RangeError' || view.name === 'SyntaxError') {
+      thawGraphDefineProperty(view, 'name', { enumerable: false });
+    }
+    Object.setPrototypeOf(view, Error.prototype);
+    thawGraphDefineProperty(view, 'stack', { configurable: true, writable: true, value: `${view.name}: ${view.message}` });
+  };
   globalThis.__thaw_json_host_instanceof = (value, constructor) => {
     if (typeof constructor === 'function' && thawGraphApply(thawStringStartsWith, constructor.name, ['__thaw_class_ctor_'])) {
       const prototype = constructor.prototype;
