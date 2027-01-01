@@ -435,3 +435,29 @@ fn group_by_takes_any_items_and_keys_like_node() {
         "[Object: null prototype] {\n  x: [ { t: 'x', n: 1 }, { t: 'x', n: 3 } ],\n  y: [ { t: 'y', n: 2 } ]\n}\n[Object: null prototype] { '0': [ 2 ], '1': [ 1, 3 ] }\n2\n"
     );
 }
+
+#[test]
+fn borrowed_array_mutators_and_rest_apply_match_node() {
+    let source = r####"function all(...xs: any[]) { return xs.length + ":" + xs.join("|"); }
+function first(a: number, ...rest: number[]) { return a * 100 + rest.length; }
+function main(): void {
+  const v: any = [1, 2];
+  const n: number[] = [3, 4];
+  console.log(all.apply(null, v), all.apply(null, n), first.apply(null, n));
+  const a: number[] = [0];
+  console.log(Array.prototype.push.apply(a, v), a);
+  console.log(a.push.apply(a, n), a);
+  console.log([].push.call(a, 5, 6), a);
+  Array.prototype.unshift.call(a, -1);
+  console.log(Array.prototype.splice.call(a, 0, 2), a);
+  Array.prototype.sort.call(a, (x: number, y: number) => y - x);
+  console.log(a, Array.prototype.pop.call(a), a.pop.call(a), a);
+  console.log(Array.prototype.reverse.apply(a), a);
+  const s: string[] = ["a"]; s.push.apply(s, ["b"]); console.log(s);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "borrowed_array_mutators_and_rest_apply_match_node"),
+        "2:1|2 2:3|4 301\n3 [ 0, 1, 2 ]\n5 [ 0, 1, 2, 3, 4 ]\n7 [\n  0, 1, 2, 3,\n  4, 5, 6\n]\n[ -1, 0 ] [ 1, 2, 3, 4, 5, 6 ]\n[ 6, 5, 4, 3 ] 1 2 [ 6, 5, 4, 3 ]\n[ 3, 4, 5, 6 ] [ 3, 4, 5, 6 ]\n[ 'a', 'b' ]\n"
+    );
+}

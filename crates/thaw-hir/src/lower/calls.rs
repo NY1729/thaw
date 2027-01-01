@@ -581,6 +581,71 @@ impl<'a> FnLowerer<'a> {
         .map(Some)
     }
 
+    /// `Array.prototype.push.call(list, a)` / `list.push.apply(list, values)` on a natively typed
+    /// array is `list.push(..)`. The generic route would hand a copy to the engine and lose the
+    /// mutation.
+    fn lower_array_mutator_borrow(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else {
+            return Ok(None);
+        };
+        let Expr::Member(operation) = callee.as_ref() else {
+            return Ok(None);
+        };
+        let Expr::Member(method) = operation.obj.as_ref() else {
+            return Ok(None);
+        };
+        let Some((this_argument, supplied)) = call.args.split_first() else {
+            return Ok(None);
+        };
+        let (Expr::Ident(receiver), None) = (this_argument.expr.as_ref(), this_argument.spread) else {
+            return Ok(None);
+        };
+        let is_array_method = match method.obj.as_ref() {
+            Expr::Array(literal) => literal.elems.is_empty(),
+            Expr::Ident(owner) => owner.sym == receiver.sym,
+            Expr::Member(prototype) => {
+                member_property_name(&prototype.prop).as_deref() == Some("prototype")
+                    && matches!(prototype.obj.as_ref(), Expr::Ident(array) if array.sym == *"Array")
+                    && self.is_unshadowed_class_identifier("Array")
+            }
+            _ => false,
+        };
+        let mutates = matches!(
+            member_property_name(&method.prop).as_deref(),
+            Some("push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin")
+        );
+        if !is_array_method
+            || !mutates
+            || !matches!(self.peek_type_without_lowering(&this_argument.expr), Some(HirType::Array(_)))
+        {
+            return Ok(None);
+        }
+        let args = match member_property_name(&operation.prop).as_deref() {
+            Some("call") => supplied.to_vec(),
+            Some("apply") => match supplied {
+                [] => Vec::new(),
+                [values] if values.spread.is_none() => vec![swc_ecma_ast::ExprOrSpread {
+                    spread: Some(call.span),
+                    expr: values.expr.clone(),
+                }],
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        self.lower_call(&CallExpr {
+            span: call.span,
+            ctxt: call.ctxt,
+            callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                span: method.span,
+                obj: this_argument.expr.clone(),
+                prop: method.prop.clone(),
+            }))),
+            args,
+            type_args: None,
+        })
+        .map(Some)
+    }
+
     fn lower_this_parameter_call_or_apply(
         &mut self,
         call: &CallExpr,
@@ -2158,6 +2223,26 @@ impl<'a> FnLowerer<'a> {
         } else {
             supplied.to_vec()
         };
+        // A rest function that takes no receiver: `f.apply(null, args)` is `f(...args)`.
+        if operation_name == "apply"
+            && rest.is_some()
+            && declared_receiver.is_none()
+            && matches!(operation.obj.as_ref(), Expr::Ident(_))
+            && matches!(this_argument.expr.as_ref(), Expr::Lit(_) | Expr::Ident(_))
+            && supplied.first().is_some_and(|values| {
+                matches!(self.peek_type_without_lowering(&values.expr), Some(HirType::Array(_) | HirType::Json))
+            })
+        {
+            return self
+                .lower_call(&CallExpr {
+                    span: call.span,
+                    ctxt: call.ctxt,
+                    callee: Callee::Expr(operation.obj.clone()),
+                    args: forwarded,
+                    type_args: None,
+                })
+                .map(Some);
+        }
         // `f.call(t, ...args)` / `f.apply(t, args)` with an array of unknown length into fixed
         // parameters that can all hold `undefined`: pass `args[0]`, `args[1]`, ... instead.
         // ponytail: elements past the last parameter are dropped (only `arguments` could see them).
