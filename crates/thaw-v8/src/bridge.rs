@@ -136,6 +136,48 @@ pub(crate) fn text(name: &str, args: &[Arg]) -> Result<String, String> {
     call(name, args, |s, v| v.to_rust_string_lossy(s))
 }
 
+/// `query` (bridge.js) for the operations that run no script, read straight off the value: compiled code asks
+/// several of them per element of an `any`. `None`: script answers.
+pub(crate) fn query_fast(id: u64, operation: u8) -> Option<String> {
+    if !matches!(operation, 0 | 1 | 4 | 5 | 6 | 7 | 9 | 10 | 14 | 16) {
+        return None;
+    }
+    crate::enter(|scope, runtime| {
+        let value: v8::Local<v8::Value> = if id == 0 {
+            v8::undefined(scope).into()
+        } else {
+            let index = crate::handles::slot(id)?;
+            let slots = v8::Local::new(scope, &runtime.slots);
+            let slot = v8::Local::<v8::Object>::try_from(slots.get_index(scope, index)?).ok()?;
+            let key = v8::String::new(scope, "value")?;
+            slot.get(scope, key.into())?
+        };
+        let flag = |b: bool| Some(if b { "1" } else { "0" }.to_string());
+        match operation {
+            0 if value.is_null() => Some("object".into()),
+            0 => Some(value.type_of(scope).to_rust_string_lossy(scope)),
+            1 => flag(value.boolean_value(scope)),
+            // `Array.isArray` looks through proxies
+            4 if value.is_proxy() => None,
+            4 => flag(value.is_array()),
+            5 => flag(value.is_undefined()),
+            6 => flag(value.is_null_or_undefined()),
+            7 => flag(value.is_null()),
+            9 => flag(value.is_object() && !value.is_function()),
+            14 => flag(value.is_function()),
+            // numbers only: converting anything else may run script
+            _ => {
+                let number = v8::Local::<v8::Number>::try_from(value).ok()?.value();
+                if number == 0.0 && number.is_sign_negative() {
+                    Some("-0".into())
+                } else {
+                    Some(value.to_rust_string_lossy(scope))
+                }
+            }
+        }
+    })
+}
+
 /// `[value handle, exception handle, exception is an object]`.
 pub(crate) fn triple(name: &str, args: &[Arg]) -> Result<[u64; 3], String> {
     call(name, args, |s, v| {
