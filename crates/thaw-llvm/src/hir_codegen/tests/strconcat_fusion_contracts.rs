@@ -547,3 +547,18 @@ function main(): void {
         "Error: n x Error: n Error: n Error: n n\ncode {\"code\":404} Error: n\n"
     );
 }
+
+#[test]
+fn an_async_arrow_takes_an_any_result_from_its_context_like_node() {
+    let source = r####"function f(): () => Promise<any> { return async () => 1; }
+async function main(): Promise<void> {
+  const g: () => Promise<any> = async () => "a";
+  const h = (): (() => Promise<any>) => async () => { await 0; return true; };
+  console.log(await f()(), await g(), await h()());
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_async_arrow_takes_an_any_result_from_its_context_like_node"),
+        "1 a true\n"
+    );
+}

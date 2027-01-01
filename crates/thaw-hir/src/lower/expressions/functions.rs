@@ -688,6 +688,10 @@ impl<'a> FnLowerer<'a> {
             // below when this arrow is a plain (non-async) callback with
             // no declared return annotation.
             let arrow_return_hint = lowerer.expected_arrow_return_hint.take();
+            // `const g: () => Promise<any> = async () => 1`: the contextual `any` result boxes the value.
+            let declared_async_result = declared_async_result.or_else(|| {
+                (arrow.is_async && arrow_return_hint == Some(HirType::Json)).then_some(HirType::Json)
+            });
             lowerer.async_return = arrow.is_async;
             lowerer.ret_type = declared_async_result
                 .clone()
