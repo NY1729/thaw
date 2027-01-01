@@ -70,6 +70,11 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
     let b64 = &extras[extras.find("  function b64error(").expect("atob")..];
     let b64 = &b64[..b64.find("  // WeakMap / WeakSet").expect("atob")];
     let b64 = format!("(function () {{\n{}\n}})();", b64);
+    // Node's list of loaded builtins, thaw-js's copy
+    let load_list = format!(
+        "globalThis.process.moduleLoadList = `{}`.trim().split('\\n');",
+        thaw_js!("data/node22_module_load_list.txt")
+    );
     // the `Symbol.toStringTag`s thaw-js's shape pass adds to what these preludes define
     let tags: String = thaw_js!("builtin_table_embed.tsv")
         .lines()
@@ -140,6 +145,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             "process_members.js",
             thaw_js!("web/process_members.js").to_string(),
         ),
+        ("module_load_list.js", load_list),
         ("websocket.js", wrapped(thaw_js!("web/websocket.js"))),
         ("async_hooks.js", thaw_js!("web/async_hooks.js").to_string()),
         // node:test `mock.timers`, over base.js's timers

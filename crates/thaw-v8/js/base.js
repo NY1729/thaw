@@ -239,6 +239,64 @@ globalThis.process = {
     report: { get: () => report, enumerable: true, configurable: true },
     sourceMapsEnabled: { get: () => sourceMaps, enumerable: true, configurable: true },
   });
+  // the rest of Node's members, as thaw-js's; the natives are process.rs
+  const nothing = () => {};
+  let capture = null;
+  Object.assign(process, {
+    title: 'node', debugPort: 9229, domain: null, mainModule: undefined, _preload_modules: [],
+    _fatalException: nothing, _debugProcess: nothing, _debugEnd: nothing, _startProfilerIdleNotifier: nothing,
+    _stopProfilerIdleNotifier: nothing,
+    _tickCallback: () => { __thaw_run_ticks(); },
+    binding: (name) => { throw new Error(`No such module: ${name}`); },
+    _linkedBinding: (name) => { throw invalid(Error, 'ERR_INVALID_MODULE', `No such binding was linked: ${name}`); },
+    _rawDebug: (...args) => { __write(2, `${args.map(String).join(' ')}\n`); },
+    abort: () => { __thaw_abort(); },
+    reallyExit: (code) => { __thaw_really_exit(code); },
+    _kill: (pid, signal) => -__thaw_kill(pid, signal),
+    kill: (pid, signal) => {
+      if (!Number.isInteger(pid)) throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.');
+      const signals = __thaw_signals();
+      const number = signal === undefined ? signals.SIGTERM : typeof signal === 'number' ? Math.trunc(signal) : signals[String(signal)];
+      if (number === undefined) throw invalid(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`);
+      // a signal to this process with a listener is delivered as the listener's event
+      const name = Object.keys(signals).find((key) => signals[key] === number);
+      if (name !== undefined && pid === process.pid && process.listenerCount(name) > 0) {
+        process.nextTick(() => process.emit(name, name));
+        return true;
+      }
+      const errno = __thaw_kill(pid, number);
+      if (errno) {
+        const code = errno === 3 ? 'ESRCH' : errno === 1 ? 'EPERM' : 'EINVAL';
+        throw Object.assign(new Error(`kill ${code}`), { errno: -(code === 'EINVAL' ? 22 : errno), code, syscall: 'kill' });
+      }
+      return true;
+    },
+    umask: (mask) => {
+      if (mask === undefined || typeof mask === 'number') return __thaw_umask(mask);
+      const text = String(mask).trim();
+      if (!/^[0-7]+$/.test(text)) throw invalid(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'mask' must be an octal string. Received '${mask}'`);
+      return __thaw_umask(parseInt(text, 8));
+    },
+    getgroups: () => __thaw_getgroups(),
+    setuid: (id) => { __thaw_setuid(id); },
+    seteuid: (id) => { __thaw_seteuid(id); },
+    setgid: (id) => { __thaw_setgid(id); },
+    setegid: (id) => { __thaw_setegid(id); },
+    setgroups: (groups) => { __thaw_setgroups(groups); },
+    initgroups: (user, group) => { __thaw_initgroups(user, group); },
+    loadEnvFile: (path) => {
+      if (path !== undefined && path !== null && typeof path !== 'string') throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', `The "path" argument must be of type string or an instance of Buffer or URL.${received(path)}`);
+      for (const [name, value] of __thaw_load_env_file(path ?? '.env')) process.env[name] = value;
+    },
+    hasUncaughtExceptionCaptureCallback: () => capture !== null,
+    setUncaughtExceptionCaptureCallback: (fn) => {
+      if (fn !== null && typeof fn !== 'function') throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', `The "fn" argument must be of type function or null.${received(fn)}`);
+      if (fn !== null && capture !== null) throw invalid(Error, 'ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', '`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active');
+      capture = fn;
+    },
+  });
+  // what takes an uncaught exception instead of the `uncaughtException` listeners
+  globalThis.__thaw_capture = () => capture;
   process.setSourceMapsEnabled = function setSourceMapsEnabled(value) {
     if (typeof value !== 'boolean') throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', `The "enabled" argument must be of type boolean.${received(value)}`);
     sourceMaps = value;
@@ -298,6 +356,8 @@ const listening = (target) => {
   }
   globalThis.__thaw_emit_uncaught = (error, origin) => {
     emit('uncaughtExceptionMonitor', error, origin);
+    const capture = __thaw_capture();
+    if (capture !== null) { capture(error); return true; }
     return emit('uncaughtException', error, origin);
   };
   // a script promise still unhandled after a drain (host.rs); gives back the error nothing took

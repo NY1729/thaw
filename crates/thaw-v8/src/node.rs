@@ -102,6 +102,10 @@ fn process(scope: Scope) {
         .collect();
     let argv = v8::Array::new_with_elements(scope, &argv);
     set(scope, process, "argv", argv.into());
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    let argv0 = string(scope, &argv0.to_string_lossy());
+    let argv0 = v8::Local::new(scope, argv0);
+    set(scope, process, "argv0", argv0);
     let exe = v8::String::new(scope, &exe).unwrap();
     set(scope, process, "execPath", exe.into());
     for (name, id) in [

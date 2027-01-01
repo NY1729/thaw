@@ -16,6 +16,7 @@ mod host;
 #[path = "../../thaw-js/src/layout.rs"]
 mod layout;
 mod preludes;
+mod process;
 mod vm;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod vmem;

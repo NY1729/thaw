@@ -573,3 +573,98 @@ pub(crate) fn fd_is_tty(fd: i32) -> bool {
         false
     }
 }
+
+/// Node's dotenv reading for `process.loadEnvFile`: `KEY=VALUE` lines with an optional `export ` prefix, `#`
+/// comments, quoted values (' " `) that may span lines (`\n` expands inside double quotes), and unquoted values
+/// cut at the first `#`. A line without `=` is skipped.
+/// ponytail: an unclosed quote falls back to the unquoted rule (what Node does); the `\\n` expansion is the only escape.
+pub(crate) fn parse_dotenv(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        pos += src[pos..].len() - src[pos..].trim_start().len();
+        if src[pos..].starts_with('#') {
+            pos = src[pos..].find('\n').map_or(src.len(), |i| pos + i + 1);
+            continue;
+        }
+        let line_end = src[pos..].find('\n').map_or(src.len(), |i| pos + i);
+        let Some(eq) = src[pos..line_end].find('=') else {
+            pos = line_end;
+            continue;
+        };
+        let raw_key = src[pos..pos + eq].trim();
+        let key = match raw_key.strip_prefix("export") {
+            Some(tail) if tail.starts_with(char::is_whitespace) => tail.trim(),
+            _ => raw_key,
+        };
+        let after_eq = pos + eq + 1;
+        let value_start = after_eq
+            + (src[after_eq..].len() - src[after_eq..].trim_start_matches([' ', '\t']).len());
+        let quote = src[value_start..]
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"' | '`'));
+        let closed = quote.and_then(|q| {
+            src[value_start + 1..]
+                .find(q)
+                .map(|i| (q, value_start + 1 + i))
+        });
+        let value = match closed {
+            Some((q, close)) => {
+                pos = src[close..].find('\n').map_or(src.len(), |i| close + i);
+                let body = &src[value_start + 1..close];
+                if q == '"' {
+                    body.replace("\\n", "\n")
+                } else {
+                    body.to_string()
+                }
+            }
+            None => {
+                pos = src[value_start..]
+                    .find('\n')
+                    .map_or(src.len(), |i| value_start + i);
+                let line = &src[value_start..pos];
+                line.split('#').next().unwrap_or("").trim().to_string()
+            }
+        };
+        if !key.is_empty() {
+            out.push((key.to_string(), value));
+        }
+    }
+    out
+}
+
+/// Node's `process.kill` signal names with their Linux numbers (the Node `process.kill` signal table).
+#[cfg(unix)]
+pub(crate) const PROCESS_SIGNALS: &[(&str, i32)] = &[
+    ("SIGHUP", libc::SIGHUP),
+    ("SIGINT", libc::SIGINT),
+    ("SIGQUIT", libc::SIGQUIT),
+    ("SIGABRT", libc::SIGABRT),
+    ("SIGKILL", libc::SIGKILL),
+    ("SIGUSR1", libc::SIGUSR1),
+    ("SIGSEGV", libc::SIGSEGV),
+    ("SIGUSR2", libc::SIGUSR2),
+    ("SIGPIPE", libc::SIGPIPE),
+    ("SIGALRM", libc::SIGALRM),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGCHLD", libc::SIGCHLD),
+    ("SIGCONT", libc::SIGCONT),
+    ("SIGSTOP", libc::SIGSTOP),
+    ("SIGTSTP", libc::SIGTSTP),
+];
+
+/// Windows (libuv) signal numbers; only SIGINT, SIGTERM, SIGABRT and SIGSEGV can be hooked through the CRT.
+#[cfg(windows)]
+pub(crate) const PROCESS_SIGNALS: &[(&str, i32)] = &[
+    ("SIGHUP", 1),
+    ("SIGINT", libc::SIGINT),
+    ("SIGQUIT", 3),
+    ("SIGILL", 4),
+    ("SIGABRT", libc::SIGABRT),
+    ("SIGFPE", 8),
+    ("SIGKILL", 9),
+    ("SIGSEGV", libc::SIGSEGV),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGBREAK", 21),
+];
