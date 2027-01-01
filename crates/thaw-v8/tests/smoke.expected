@@ -43,3 +43,4 @@ held listening
 resolve4 192.0.2.7
 beforeExit
 exit 0
+await=als,microtask=als,then=als,tick=als,timeout=als 2

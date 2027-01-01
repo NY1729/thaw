@@ -15,6 +15,8 @@ pub(crate) struct Watch {
     pub(crate) fd: i32,
     pub(crate) refed: bool,
     pub(crate) run: v8::Global<v8::Function>,
+    /// The async context the watch was made in.
+    pub(crate) frame: v8::Global<v8::Value>,
 }
 
 thread_local!(pub(crate) static WATCHES: RefCell<(u32, Vec<Watch>)> = RefCell::default());
@@ -114,11 +116,13 @@ pub(crate) fn install(scope: Scope) {
             let refed = a.get(3).boolean_value(s);
             let Ok(run) = v8::Local::<v8::Function>::try_from(a.get(2)) else { return };
             let run = v8::Global::new(s, run);
+            let frame = s.get_continuation_preserved_embedder_data();
+            let frame = v8::Global::new(s, frame);
             let id = watch_fd(&kind, handle).map_or(0, |fd| WATCHES.with(|w| {
                 let mut w = w.borrow_mut();
                 w.0 += 1;
                 let id = w.0;
-                w.1.push(Watch { id, fd, refed, run });
+                w.1.push(Watch { id, fd, refed, run, frame });
                 id
             }));
             r.set_double(f64::from(id));

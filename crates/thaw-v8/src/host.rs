@@ -573,7 +573,7 @@ fn global_function(scope: Scope, name: &str) -> Option<v8::Global<v8::Function>>
 
 /// Sleeps until a watched fd is readable or `timeout` passes (`None`: until an fd is), and returns the ready watches'
 /// callbacks. A watch runs once.
-fn wait_io(timeout: Option<Duration>) -> Vec<v8::Global<v8::Function>> {
+fn wait_io(timeout: Option<Duration>) -> Vec<(v8::Global<v8::Function>, v8::Global<v8::Value>)> {
     let mut fds: Vec<libc::pollfd> = WATCHES.with(|w| {
         w.borrow()
             .1
@@ -604,7 +604,7 @@ fn wait_io(timeout: Option<Duration>) -> Vec<v8::Global<v8::Function>> {
             .into_iter()
             .partition(|_| ready.next().is_some_and(|fd| fd.revents != 0));
         *watches = keep;
-        run.into_iter().map(|w| w.run).collect()
+        run.into_iter().map(|w| (w.run, w.frame)).collect()
     })
 }
 
@@ -655,8 +655,12 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
     }
-    for run in wait_io(wait) {
+    for (run, frame) in wait_io(wait) {
+        let frame = v8::Local::new(scope, &frame);
+        let previous = scope.get_continuation_preserved_embedder_data();
+        scope.set_continuation_preserved_embedder_data(frame);
         turn(scope, &run);
+        scope.set_continuation_preserved_embedder_data(previous);
     }
     if let Some(run) = due_timer() {
         turn(scope, &run);
