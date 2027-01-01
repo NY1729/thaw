@@ -2999,6 +2999,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(invoked) = self.lower_native_static_call_or_apply(call)? {
             return Ok(invoked);
         }
+        if let Some(invoked) = self.lower_math_extreme_apply(call)? {
+            return Ok(invoked);
+        }
         if let Some(invoked) = self.lower_this_parameter_call_or_apply(call)? {
             return Ok(invoked);
         }
