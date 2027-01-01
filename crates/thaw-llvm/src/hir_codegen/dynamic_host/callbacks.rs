@@ -2457,6 +2457,23 @@ impl<'ctx> HirCompiler<'ctx> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or("thaw_json_parse returned no value")?;
+            // Framed Errors inside an `any` result become Errors, as on a direct call's result.
+            let any = matches!(resolved, HirType::Json)
+                || matches!(resolved, HirType::Array(element) if **element == HirType::Json);
+            let json = if any && !from_handle {
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_json_adopt_handle_marker").unwrap(),
+                        &[json.into()],
+                        "tjs_settle_adopted",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_adopt_handle_marker returned no value")?
+            } else {
+                json
+            };
             let payload = if *resolved == HirType::Void {
                 self.compile_destroy_typed_input_if_detached(json, &HirType::Void, None)?;
                 ptr_type.const_null()
