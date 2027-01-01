@@ -352,3 +352,21 @@ fn math_extreme_apply_spreads_its_array_like_node() {
 "####;
     assert_eq!(compile_and_run(source, "math_extreme_apply_spreads_its_array_like_node"), "3 1 9 5\n");
 }
+
+#[test]
+fn an_any_catch_parameter_holds_the_rejected_value_like_node() {
+    let source = r####"async function main(): Promise<void> {
+  const o: any = { n: 1 };
+  await Promise.reject(o).catch((e: any) => { e.n = 2; console.log(e.n, o.n); });
+  await Promise.reject({ m: 3 }).catch((e: any) => console.log(typeof e, e.m, e));
+  await Promise.reject(new Error("x")).catch(function (e: any) { console.log(e.message, e instanceof Error); });
+  await Promise.reject("s").catch((e: any) => console.log(typeof e, e));
+  await Promise.reject(5).catch((e: any) => console.log(typeof e, e + 1));
+  await Promise.reject(o).catch((e: any) => { throw e; }).catch((f: any) => console.log(f.n));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_any_catch_parameter_holds_the_rejected_value_like_node"),
+        "2 2\nobject 3 { m: 3 }\nx true\nstring s\nnumber 6\n2\n"
+    );
+}
