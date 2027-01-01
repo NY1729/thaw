@@ -40,7 +40,8 @@ const observerData = new WeakMap(); // observer -> { callback, types, mode, buff
 const resultData = new WeakMap();   // PerformanceObserverEntryList -> entries
 const timeline = [];                // performance timeline, in creation order
 const observers = new Set();        // observers with a registration, in observe() order
-const timeOrigin = Date.now() - __thaw_perf_now();
+// read on first use: thaw-v8 runs this prelude into its snapshot, where there is no clock yet
+let origin;
 let flushScheduled = false;
 let performanceObject;
 
@@ -279,7 +280,7 @@ class Performance extends EventTarget {
     // EventTarget keeps its listener map as an own property; Node has no own keys here
     Object.defineProperty(this, '__thawListeners', { enumerable: false });
   }
-  get timeOrigin() { requirePerformance(this); return timeOrigin; }
+  get timeOrigin() { requirePerformance(this); return origin ??= Date.now() - __thaw_perf_now(); }
   now() { requirePerformance(this); return __thaw_perf_now(); }
   mark(name, options) {
     requirePerformance(this);
@@ -387,7 +388,7 @@ class Performance extends EventTarget {
   }
   toJSON() {
     requirePerformance(this);
-    return { nodeTiming: nodeTimingObject, timeOrigin, eventLoopUtilization: this.eventLoopUtilization() };
+    return { nodeTiming: nodeTimingObject, timeOrigin: this.timeOrigin, eventLoopUtilization: this.eventLoopUtilization() };
   }
 }
 Object.defineProperty(Performance.prototype, 'onresourcetimingbufferfull', { value: null, writable: true, enumerable: true, configurable: true });
