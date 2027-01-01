@@ -640,7 +640,59 @@ function main(): void {
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
 
-// A class instance pushed into an array of an interface is stored as the interface view, and stays live.
+// A full `fill` makes a holey array dense again (compiled code then keeps its inline element access).
+#[test]
+fn a_full_fill_of_a_holey_array_behaves_like_node() {
+    let source = r####"function main(): void {
+  const a = new Array<number>(4);
+  a.fill(0, 2);
+  console.log(a, 0 in a);
+  a.fill(7);
+  console.log(a, 0 in a, a.length);
+  const b = new Array<boolean>(3).fill(true);
+  b[1] = false;
+  b[4] = true;
+  console.log(b);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_full_fill_of_a_holey_array_behaves_like_node"),
+        "[ <2 empty items>, 0, 0 ] false\n[ 7, 7, 7, 7 ] true 4\n[ true, false, true, <1 empty item>, true ]\n"
+    );
+}
+
+#[test]
+fn strict_equality_against_an_element_read_behaves_like_node() {
+    let source = r####"function main(): void {
+  const xs = [1, 2, 3];
+  const log: string[] = [];
+  const at = (i: number): number => { log.push("i" + i); return i; };
+  console.log(xs[0] === 1, xs[at(5)] === 1, xs[1] !== 2, xs[9] !== 2, xs[at(1)] === xs[at(2)], xs[7] === xs[8]);
+  console.log(log);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "strict_equality_against_an_element_read_behaves_like_node"),
+        "true false false true false true\n[ 'i5', 'i1', 'i2' ]\n"
+    );
+}
+
+#[test]
+fn one_character_reads_behave_like_node() {
+    let source = r####"function main(): void {
+  const s = "ab\u0000é";
+  let t = s[0];
+  t += "z";
+  console.log(t, s[0], s.charAt(1) === "b", s[0] + s[1], String.fromCharCode(97, 98));
+  console.log(s[2].length, String.fromCharCode(0).length, s[3], s.at(-1));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "one_character_reads_behave_like_node"),
+        "az a true ab ab\n1 1 é é\n"
+    );
+}
+
 #[test]
 fn class_instances_push_into_an_interface_array_like_node() {
     let source = r####"interface Shape { name: string; area(): number }

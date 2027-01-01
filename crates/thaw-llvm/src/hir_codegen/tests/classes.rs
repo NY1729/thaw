@@ -956,7 +956,7 @@ fn compiles_utf16_string_search_methods() {
         }
     "#;
     assert_eq!(
-        compile_and_run(source, "string_search"),
+        compile_and_run(source, "utf16_string_search_methods"),
         "2\n3\ntrue\ntrue\ntrue\ntrue\n5\ntrue\ntrue\ntrue\nreceiver\nneedle\nposition\n4\n3\n0\n0\n5\n5\nreceiver\nawaited-needle\n4\nawaited-text\ntrue\n"
     );
 }
