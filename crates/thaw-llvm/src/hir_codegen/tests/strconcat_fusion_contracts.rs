@@ -639,3 +639,20 @@ function main(): void {
 "####;
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
+
+// `===` against a possibly absent element is inlined (both branches of its body return).
+#[test]
+fn strict_equality_against_an_element_read_behaves_like_node() {
+    let source = r####"function main(): void {
+  const xs = [1, 2, 3];
+  const log: string[] = [];
+  const at = (i: number): number => { log.push("i" + i); return i; };
+  console.log(xs[0] === 1, xs[at(5)] === 1, xs[1] !== 2, xs[9] !== 2, xs[at(1)] === xs[at(2)], xs[7] === xs[8]);
+  console.log(log);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "strict_equality_against_an_element_read_behaves_like_node"),
+        "true false false true false true\n[ 'i5', 'i1', 'i2' ]\n"
+    );
+}

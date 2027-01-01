@@ -408,8 +408,23 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
             value: body.clone(),
         });
     };
+    let mut last_guard = None;
     let (value, guards) = match statements.split_last()? {
         (HirStmt::Return(Some(value)), guards) => (value, guards),
+        // `if (c) return a; else return b;` (a lowered `===` against a possibly absent value) is a guard
+        // followed by `return b`.
+        (HirStmt::If(test, then, otherwise), guards) => {
+            let ([HirStmt::Return(Some(early))], [HirStmt::Return(Some(value))]) =
+                (then.as_slice(), otherwise.as_slice())
+            else {
+                return None;
+            };
+            last_guard = Some(IifeStep::Guard(
+                test.clone(),
+                IifeExit::Return(early.clone()),
+            ));
+            (value, guards)
+        }
         // the body of a `void` call's argument binding: one expression, nothing returned
         (HirStmt::Expr(value), []) => (value, &[][..]),
         _ => return None,
@@ -451,6 +466,7 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
         };
         plan.steps.push(IifeStep::Guard(test, exit));
     }
+    plan.steps.extend(last_guard);
     Some(plan)
 }
 
