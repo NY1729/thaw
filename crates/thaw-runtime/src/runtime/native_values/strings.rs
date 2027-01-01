@@ -1206,6 +1206,24 @@ pub unsafe extern "C" fn thaw_string_at(value: *const c_char, index: f64) -> *co
     let Some(unit) = (unsafe { unit_at(value, index as usize) }) else {
         return std::ptr::null();
     };
+    unit_string(unit)
+}
+
+/// The one-code-unit string. An ASCII one is a static, so reading `text[i]` in a loop allocates nothing.
+fn unit_string(unit: u16) -> *const c_char {
+    static ASCII: [[u8; 2]; 128] = {
+        let mut table = [[0; 2]; 128];
+        let mut byte = 0;
+        while byte < 128 {
+            table[byte][0] = byte as u8;
+            byte += 1;
+        }
+        table
+    };
+    // NUL stays an arena string: its length has to be registered.
+    if (1..128).contains(&unit) {
+        return ASCII[usize::from(unit)].as_ptr().cast();
+    }
     // WTF-8-encode the single unit so a lone surrogate is preserved.
     let text = wtf8_encode_utf16(&[unit]);
     arena_wtf8(&text).map_or(std::ptr::null(), |value| value.cast())
@@ -1249,9 +1267,7 @@ pub unsafe extern "C" fn thaw_string_code_point_at(value: *const c_char, index: 
 /// one code-unit position of `String.fromCharCode`.
 pub extern "C" fn thaw_string_from_char_code(code: f64) -> *const c_char {
     let unit = if code.is_finite() { code.trunc().rem_euclid(65536.0) as u16 } else { 0 };
-    // A lone surrogate is preserved (WTF-8), not replaced with U+FFFD.
-    let text = wtf8_encode_utf16(&[unit]);
-    arena_wtf8(&text).map_or(std::ptr::null(), |value| value.cast())
+    unit_string(unit)
 }
 
 #[no_mangle]

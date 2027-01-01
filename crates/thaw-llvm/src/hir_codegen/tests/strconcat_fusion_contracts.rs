@@ -660,3 +660,58 @@ fn a_full_fill_of_a_holey_array_behaves_like_node() {
         "[ <2 empty items>, 0, 0 ] false\n[ 7, 7, 7, 7 ] true 4\n[ true, false, true, <1 empty item>, true ]\n"
     );
 }
+
+#[test]
+fn strict_equality_against_an_element_read_behaves_like_node() {
+    let source = r####"function main(): void {
+  const xs = [1, 2, 3];
+  const log: string[] = [];
+  const at = (i: number): number => { log.push("i" + i); return i; };
+  console.log(xs[0] === 1, xs[at(5)] === 1, xs[1] !== 2, xs[9] !== 2, xs[at(1)] === xs[at(2)], xs[7] === xs[8]);
+  console.log(log);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "strict_equality_against_an_element_read_behaves_like_node"),
+        "true false false true false true\n[ 'i5', 'i1', 'i2' ]\n"
+    );
+}
+
+#[test]
+fn one_character_reads_behave_like_node() {
+    let source = r####"function main(): void {
+  const s = "ab\u0000é";
+  let t = s[0];
+  t += "z";
+  console.log(t, s[0], s.charAt(1) === "b", s[0] + s[1], String.fromCharCode(97, 98));
+  console.log(s[2].length, String.fromCharCode(0).length, s[3], s.at(-1));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "one_character_reads_behave_like_node"),
+        "az a true ab ab\n1 1 é é\n"
+    );
+}
+
+#[test]
+fn class_instances_push_into_an_interface_array_like_node() {
+    let source = r####"interface Shape { name: string; area(): number }
+class Sq implements Shape { name = "sq"; constructor(public s: number) {} area(): number { return this.s * this.s; } }
+class Ci implements Shape { name = "ci"; constructor(private r: number) {} area(): number { return 3 * this.r; } grow(): void { this.r++; } }
+function main(): void {
+  const xs: Shape[] = [];
+  const c = new Ci(1);
+  xs.push(new Sq(2));
+  xs.push(c);
+  xs.unshift(new Sq(3));
+  c.grow();
+  console.log(xs.map(x => x.area()), xs.map(x => x.name));
+  const n = xs.push(new Sq(4), new Ci(5));
+  console.log(n, xs[n - 1].area());
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "class_instances_push_into_an_interface_array_like_node"),
+        "[ 9, 4, 6 ] [ 'sq', 'sq', 'ci' ]\n5 15\n"
+    );
+}

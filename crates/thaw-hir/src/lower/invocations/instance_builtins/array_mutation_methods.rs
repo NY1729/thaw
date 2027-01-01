@@ -1409,15 +1409,23 @@ impl<'a> FnLowerer<'a> {
                     let mut bindings = vec![(receiver_name.clone(), receiver_type, receiver)];
                     bindings.extend(spread_bindings);
                     let mut value_names = Vec::with_capacity(arguments.len());
-                    for (position, value) in arguments.into_iter().enumerate() {
+                    for (position, mut value) in arguments.into_iter().enumerate() {
                         let name = format!("__thaw_{label}_value_{position}_{}", self.next_binding);
                         self.next_binding += 1;
                         // A byte buffer keeps its `Bytes` tag in the binding: normalized to `Array(F64)` it would be
                         // inserted into an `any[]` as a number array read through the wrong record layout.
-                        let value_type = match self.infer_expr_type_inner(&value) {
+                        let mut value_type = match self.infer_expr_type_inner(&value) {
                             Ok(HirType::Bytes) => HirType::Bytes,
                             _ => self.infer_expr_type(&value)?,
                         };
+                        // A class instance pushed into `Shape[]` is bound as the interface view it is stored as
+                        // (bound as the class, the view built at the insert did not type-check).
+                        if let [element @ HirType::Object(_)] = element_types.as_slice() {
+                            if matches!(value_type, HirType::Object(_)) && value_type != *element {
+                                value = self.coerce_array_insert_value(value, element)?;
+                                value_type = element.clone();
+                            }
+                        }
                         self.scope.insert(name.clone(), value_type.clone());
                         value_names.push(name.clone());
                         bindings.push((name, value_type, value));
