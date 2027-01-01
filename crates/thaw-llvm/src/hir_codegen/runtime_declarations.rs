@@ -669,6 +669,14 @@ impl<'ctx> HirCompiler<'ctx> {
             ),
             Some(Linkage::External),
         );
+        // only their addresses are taken
+        for name in ["thaw_tjs_get_property_primitive_result", "thaw_json_register_host_primitive_get"] {
+            self.module.add_function(
+                name,
+                self.context.void_type().fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+        }
         self.module.add_function(
             "thaw_json_set_js_engine",
             self.context

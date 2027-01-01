@@ -125,6 +125,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_primitive_read_runs_the_getter_or_trap_once() {
+        use crate::bridge::{get_primitive, Got};
+        let make = number("newFunction", &[Arg::Text(
+            r#"["let n = 0; const o = { get one() { return ++n }, t: true, z: null, s: 'x', get bad() { throw new RangeError('no ' + ++n) } }; return [o, new Proxy(o, { get: (t, k) => k === 'traps' ? n : (++n, t[k]) })]"]"#,
+        )])
+        .unwrap();
+        let list = number(
+            "callHandle",
+            &[
+                Arg::Num(make),
+                Arg::Text(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#),
+                Arg::Bool(false),
+            ],
+        )
+        .unwrap();
+        let item =
+            |key: &str| number("getPropertyKey", &[Arg::Num(list), Arg::Text(key)]).unwrap() as u64;
+        let (o, proxy) = (item(r#""0""#), item(r#""1""#));
+        let read = |id, key: &str| get_primitive(id, &format!("\"{key}\"")).unwrap();
+        assert_eq!(read(o, "one"), Got::Number(1.0));
+        assert_eq!(read(o, "t"), Got::Bool(true));
+        assert_eq!(read(o, "z"), Got::Null);
+        assert_eq!(read(o, "missing"), Got::Undefined);
+        assert!(matches!(read(o, "s"), Got::Handle(Ok(id)) if id > 0.0));
+        assert!(matches!(read(o, "bad"), Got::Handle(Err(text)) if text.contains("no 2")));
+        // one trap and one getter
+        assert_eq!(read(proxy, "one"), Got::Number(4.0));
+        assert_eq!(read(proxy, "traps"), Got::Number(4.0));
+        assert_eq!(get_primitive(0, r#""x""#), None);
+    }
+
     /// A dynamic `buffer[i]` loop: one object stored and released over and over while many others are live.
     #[test]
     fn restoring_one_object_in_a_large_table_stays_fast() {
