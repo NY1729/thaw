@@ -639,3 +639,27 @@ function main(): void {
 "####;
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
+
+// A class instance pushed into an array of an interface is stored as the interface view, and stays live.
+#[test]
+fn class_instances_push_into_an_interface_array_like_node() {
+    let source = r####"interface Shape { name: string; area(): number }
+class Sq implements Shape { name = "sq"; constructor(public s: number) {} area(): number { return this.s * this.s; } }
+class Ci implements Shape { name = "ci"; constructor(private r: number) {} area(): number { return 3 * this.r; } grow(): void { this.r++; } }
+function main(): void {
+  const xs: Shape[] = [];
+  const c = new Ci(1);
+  xs.push(new Sq(2));
+  xs.push(c);
+  xs.unshift(new Sq(3));
+  c.grow();
+  console.log(xs.map(x => x.area()), xs.map(x => x.name));
+  const n = xs.push(new Sq(4), new Ci(5));
+  console.log(n, xs[n - 1].area());
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "class_instances_push_into_an_interface_array_like_node"),
+        "[ 9, 4, 6 ] [ 'sq', 'sq', 'ci' ]\n5 15\n"
+    );
+}
