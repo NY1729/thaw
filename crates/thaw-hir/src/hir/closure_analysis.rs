@@ -408,8 +408,11 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
             value: body.clone(),
         });
     };
-    let (HirStmt::Return(Some(value)), guards) = statements.split_last()? else {
-        return None;
+    let (value, guards) = match statements.split_last()? {
+        (HirStmt::Return(Some(value)), guards) => (value, guards),
+        // the body of a `void` call's argument binding: one expression, nothing returned
+        (HirStmt::Expr(value), []) => (value, &[][..]),
+        _ => return None,
     };
     let mut plan = IifePlan {
         steps: Vec::new(),
@@ -468,8 +471,11 @@ pub fn is_inlinable_iife(callee: &HirExpr, args: &[HirExpr]) -> bool {
             .any(|member| matches!(member, HirType::Promise(_))),
         _ => false,
     };
+    // `void` only in the one-expression shape: a body that falls off after guards has no value to join on.
+    let void_statement = matches!(body.as_ref(), HirExpr::Block(statements)
+        if matches!(statements.as_slice(), [HirStmt::Expr(_)]));
     params.len() == args.len()
-        && *ret != HirType::Void
+        && (*ret == HirType::Void) == void_statement
         && !has_promise(ret)
         // Only compiler-generated argument bindings (`__thaw_*` parameters); a lambda the user
         // wrote keeps its closure. A parameterless one qualifies when it only captures compiler
@@ -618,5 +624,34 @@ mod iife_plan_tests {
         };
         assert_eq!(iife_body_plan(&body("__thaw_x")).unwrap().steps.len(), 1);
         assert!(iife_body_plan(&body("x")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod void_iife_tests {
+    use super::*;
+
+    // A `void` method call binds its receiver and arguments this way; as a closure it allocated on every call.
+    #[test]
+    fn a_void_call_binding_is_inlined() {
+        let name = || "__thaw_argument".to_string();
+        let lambda = |ret: HirType| {
+            let call = HirExpr::Call(
+                Box::new(HirExpr::Var("f".into())),
+                vec![HirExpr::Var(name())],
+            );
+            HirExpr::Lambda(
+                Vec::new(),
+                vec![HirParam {
+                    name: name(),
+                    ty: HirType::F64,
+                }],
+                ret,
+                Box::new(HirExpr::Block(vec![HirStmt::Expr(call)])),
+            )
+        };
+        let args = [HirExpr::Lit(HirLit::F64(1.0))];
+        assert!(is_inlinable_iife(&lambda(HirType::Void), &args));
+        assert!(!is_inlinable_iife(&lambda(HirType::F64), &args));
     }
 }
