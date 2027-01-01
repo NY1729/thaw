@@ -261,7 +261,7 @@ globalThis.process = {
       // a signal to this process with a listener is delivered as the listener's event
       const name = Object.keys(signals).find((key) => signals[key] === number);
       if (name !== undefined && pid === process.pid && process.listenerCount(name) > 0) {
-        process.nextTick(() => process.emit(name, name));
+        process.nextTick(() => process.emit(name, name, number));
         return true;
       }
       const errno = __thaw_kill(pid, number);
@@ -306,14 +306,18 @@ globalThis.process = {
 const listening = (target) => {
   const events = new Map();
   const list = (name) => events.get(name) ?? [];
+  // `process` hooks a signal while it has a listener
+  const changed = (name) => { if (target === process && typeof name === 'string' && name.startsWith('SIG')) __thaw_signal_listen(name, list(name).length > 0); };
   const add = (name, f, once, first) => {
     const added = { f, once };
     events.set(name, first ? [added, ...list(name)] : [...list(name), added]);
+    changed(name);
     return target;
   };
   const remove = (name, f) => {
     const at = list(name).findLastIndex((l) => l.f === f);
     if (at >= 0) events.set(name, list(name).filter((_, i) => i !== at));
+    changed(name);
     return target;
   };
   const emit = (name, ...args) => {
@@ -328,7 +332,10 @@ const listening = (target) => {
     on: (n, f) => add(n, f), addListener: (n, f) => add(n, f), once: (n, f) => add(n, f, true),
     prependListener: (n, f) => add(n, f, false, true), prependOnceListener: (n, f) => add(n, f, true, true),
     off: remove, removeListener: remove,
-    removeAllListeners: (n) => { if (n === undefined) events.clear(); else events.delete(n); return target; },
+    removeAllListeners: (n) => {
+      for (const name of n === undefined ? [...events.keys()] : [n]) { events.delete(name); changed(name); }
+      return target;
+    },
     emit, listeners: (n) => list(n).map((l) => l.f), listenerCount: (n) => list(n).length,
   });
   return emit;
@@ -354,6 +361,8 @@ const listening = (target) => {
     };
     stream.destroy = (error) => { nextTick(() => { if (error) emitted('error', error); emitted('close'); }); return stream; };
   }
+  // a signal from outside (host.rs)
+  globalThis.__thaw_signal_event = (name, number) => { emit(name, name, number); };
   globalThis.__thaw_emit_uncaught = (error, origin) => {
     emit('uncaughtExceptionMonitor', error, origin);
     const capture = __thaw_capture();

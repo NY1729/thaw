@@ -1,10 +1,80 @@
 //! The `process` members that reach the operating system (signals, ids, umask, `.env` files), under the JavaScript
 //! in base.js. Messages and codes are thaw-js's (process_members.rs).
 
-use std::io::{Error, Write};
+use std::cell::Cell;
+use std::io::{Error, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::OnceLock;
 
 use crate::host::{num, Scope};
-use crate::os_native::{parse_dotenv, PROCESS_SIGNALS};
+use crate::os_native::{
+    parse_dotenv, record_signal, signal_not_hookable, PENDING_SIGNALS, PROCESS_SIGNALS,
+    SIGNAL_WAKE_FD,
+};
+
+thread_local! {
+    /// The signals this thread's `process` has listeners for, one bit per number.
+    static LISTENED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The read end of the pipe the signal handler writes to.
+static WAKE: OnceLock<std::io::PipeReader> = OnceLock::new();
+
+/// The fd that turns readable when a hooked signal arrives, once any signal has been hooked.
+pub(crate) fn wake_fd() -> Option<i32> {
+    WAKE.get().map(AsRawFd::as_raw_fd)
+}
+
+fn nonblocking(fd: i32) {
+    // SAFETY: setting a flag on an fd this module owns.
+    unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+}
+
+/// `process` gained its first (`on`) or lost its last listener of `name`: hooks the signal, or gives it back its
+/// default action. Names that are no hookable signal do nothing.
+fn listen(name: &str, on: bool) {
+    let Some(&(_, sig)) = PROCESS_SIGNALS.iter().find(|(n, _)| *n == name) else {
+        return;
+    };
+    if signal_not_hookable(sig) || (LISTENED.get() & (1 << sig) != 0) == on {
+        return;
+    }
+    if on {
+        WAKE.get_or_init(|| {
+            let (read, write) = std::io::pipe().expect("signal pipe");
+            nonblocking(read.as_raw_fd());
+            let write = write.into_raw_fd();
+            nonblocking(write);
+            SIGNAL_WAKE_FD.store(write, Relaxed);
+            read
+        });
+    }
+    LISTENED.set(LISTENED.get() ^ (1 << sig));
+    let handler = if on {
+        record_signal as *const () as libc::sighandler_t
+    } else {
+        libc::SIG_DFL
+    };
+    // SAFETY: `record_signal` only does async-signal-safe work.
+    unsafe { libc::signal(sig, handler) };
+    if !on {
+        PENDING_SIGNALS.fetch_and(!(1 << sig), Relaxed);
+    }
+}
+
+/// The signals that arrived since the last call and this thread listens for.
+pub(crate) fn take_signals() -> Vec<(&'static str, i32)> {
+    if let Some(mut pipe) = WAKE.get() {
+        while matches!(pipe.read(&mut [0; 64]), Ok(1..)) {}
+    }
+    let arrived = PENDING_SIGNALS.fetch_and(!LISTENED.get(), Relaxed) & LISTENED.get();
+    PROCESS_SIGNALS
+        .iter()
+        .copied()
+        .filter(|&(_, sig)| arrived & (1 << sig) != 0)
+        .collect()
+}
 
 /// Throws an `Error` with `code` and, for a file error, `errno`/`syscall`/`path`.
 fn throw(scope: Scope, message: &str, fields: &[(&str, &str)], errno: Option<i32>) {
@@ -52,6 +122,9 @@ pub(crate) fn install(scope: Scope) {
                 table.set(s, name.into(), number.into());
             }
             r.set(table.into());
+        }
+        "__thaw_signal_listen" => |s, a, r| {
+            listen(&a.get(0).to_rust_string_lossy(s), a.get(1).boolean_value(s));
         }
         // 0, or the errno
         "__thaw_kill" => |s, a, r| {
