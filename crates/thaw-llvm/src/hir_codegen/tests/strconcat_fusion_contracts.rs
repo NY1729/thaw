@@ -515,3 +515,18 @@ async function main(): Promise<void> {
         "true false true 404 a\ntrue false true 404 a\ntrue false true 404 s\n"
     );
 }
+
+#[test]
+fn json_stringify_of_an_error_held_in_any_prints_its_own_properties_like_node() {
+    let source = r####"class NotFound extends Error { code = 404; }
+function show(e: any): void { console.log(JSON.stringify(e), JSON.stringify([e]), JSON.stringify(e, null, 1)); }
+function main(): void {
+  show(new NotFound("n"));
+  show(new Error("q"));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "json_stringify_of_an_error_held_in_any_prints_its_own_properties_like_node"),
+        "{\"code\":404} [{\"code\":404}] {\n \"code\": 404\n}\n{} [{}] {}\n"
+    );
+}
