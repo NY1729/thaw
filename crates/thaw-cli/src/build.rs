@@ -711,14 +711,13 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
     })
 }
 
-/// A global or `process` member `text` names that thaw-js has and thaw-v8 lacks (or that cannot work there:
-/// `fetch`/`WebSocket` have no TLS).
+/// A global or `process` member `text` names that thaw-js has and thaw-v8 lacks (or that cannot work there).
 // ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 10] = [
+    const WORDS: [&str; 9] = [
         "atob", "btoa", "performance", "Performance", "PerformanceObserver",
-        "navigator", "Navigator", "ShadowRealm", "fetch", "WebSocket",
+        "navigator", "Navigator", "ShadowRealm", "WebSocket",
     ];
     const PROCESS: [&str; 29] = [
         "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
@@ -1609,8 +1608,8 @@ fn build_with_native_mode_routed(
     let needs_intl = runtime_features.contains("intl") || compiler.uses_intl();
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
     let forced = forced_engine()?;
-    // What of the program thaw-v8 cannot run. It always has zlib, brotli and zstd.
-    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd", "wasm"].contains(f)).collect();
+    // What of the program thaw-v8 cannot run. It always has zlib, brotli, zstd and TLS.
+    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd", "wasm", "tls"].contains(f)).collect();
     let v8 = match forced {
         Some(v8) => v8,
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
@@ -1655,7 +1654,7 @@ fn build_with_native_mode_routed(
             }
         }
     };
-    // Asked for by name: V8 has none of thaw-js's optional groups (TLS, ...) yet; a program that only carries the
+    // Asked for by name: V8 lacks some of thaw-js's optional groups (sqlite, ...); a program that only carries the
     // code, as most servers do, still runs, and one that calls it fails there.
     if v8 && compiler.uses_thaw_js() {
         if !v8_lacks.is_empty() {

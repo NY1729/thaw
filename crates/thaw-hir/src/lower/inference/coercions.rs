@@ -28,6 +28,8 @@ fn promise_resolve_value_fits(actual: &HirType, resolved: &HirType) -> bool {
             HirType::Union(source) => source.iter().all(|member| members.contains(member)),
             _ => members.iter().any(|member| promise_resolve_value_fits(actual, member)),
         },
+        // `new Promise<any[]>(r => r(["a"]))`: the resolver call boxes each element.
+        HirType::Array(element) if **element == HirType::Json => matches!(actual, HirType::Array(_) | HirType::Tuple(_) | HirType::Json),
         _ => false,
     }
 }

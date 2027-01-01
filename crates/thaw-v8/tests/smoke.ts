@@ -5,7 +5,11 @@ import dgram from "node:dgram";
 import vm from "node:vm";
 import { Resolver } from "node:dns";
 import * as osNamespace from "node:os";
+import { createServer as createTlsServer, request as tlsRequest } from "node:https";
+import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
+import { createServer as createNetServer, connect } from "node:net";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -115,6 +119,66 @@ function resolveOverUdp() {
     resolver.resolve4("thaw.test", (error: any, addresses: any) => {
       console.log("resolve4 " + String(addresses));
       nameServer.close();
+      fetchOverHttp();
+    });
+  });
+}
+// the script realm's `fetch` over node:http and node:https, trusted by the repository's certificates (run from
+// its root)
+const pem = (name: string) => readFileSync("crates/thaw-js/tests/fixtures/tls/" + name + ".pem", "utf8");
+loadScript(`globalThis.realmFetch = async (base, secureBase, ca) => {
+  const posted = await fetch(base + "/", { method: "POST", body: "hi" });
+  const moved = await fetch(base + "/moved");
+  const lines = [
+    [posted.status, posted.headers.get("x-a"), await posted.text()].join(" "),
+    [moved.status, moved.redirected, await moved.text()].join(" "),
+    // a certificate no default root signed is refused
+    await fetch(secureBase + "/").catch((e) => e.message),
+  ];
+  // \`fetch\` takes no CA: hand it to the transport
+  const load = globalThis.__thaw_fetch_transport;
+  globalThis.__thaw_fetch_transport = (name) => {
+    const client = load(name);
+    return { request: (url, options, done) => client.request(url, { ...options, ca }, done) };
+  };
+  const trusted = await fetch(secureBase + "/fetch");
+  globalThis.__thaw_fetch_transport = load;
+  lines.push(trusted.status + " " + await trusted.text());
+  return lines.join("; ");
+};`);
+function fetchOverHttp() {
+  const web = createServer((req, res) => {
+    if (req.url === "/moved") {
+      res.writeHead(302, { location: "/packed" });
+      res.end();
+    } else if (req.url === "/packed") {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.end(gzipSync("unpacked"));
+    } else {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => { res.writeHead(201, { "x-a": "b" }); res.end(req.method + " " + body); });
+    }
+  });
+  const secure = createTlsServer({ cert: pem("cert"), key: pem("key") }, (req, res) => res.end("secret " + req.url));
+  web.listen(0, () => {
+    secure.listen(0, () => {
+      const port = secure.address().port;
+      tlsRequest({ host: "localhost", port, path: "/request", ca: pem("ca") }, (res) => {
+        let body = "";
+        res.on("data", (chunk) => { body += chunk; });
+        res.on("end", async () => {
+          console.log(res.statusCode, body);
+          const realm: any = getDynamicValue("realmFetch");
+          const base = "http://127.0.0.1:" + web.address().port;
+          console.log(String(await realm(base, "https://localhost:" + port, pem("ca"))));
+          // compiled code's own `fetch`
+          const packed = await fetch(base + "/moved");
+          console.log(packed.status, await packed.text());
+          web.close();
+          secure.close();
+        });
+      }).end();
     });
   });
 }
@@ -226,6 +290,12 @@ als.run("als", () => {
   queueMicrotask(() => note("microtask"));
   Promise.resolve().then(() => note("then"));
   traced();
+  // an accepted socket's events have no store, as in Node; the connecting side keeps its own
+  const server = createNetServer((socket) => { socket.on("data", () => { note("accepted"); socket.end("pong"); server.close(); }); });
+  server.listen(0, () => {
+    const client = connect((server.address() as any).port, "127.0.0.1", () => { client.write("ping"); });
+    client.on("data", () => note("client"));
+  });
 });
 hook.disable();
 process.on("exit", () => { console.log(stores.sort().join(), timeouts); });

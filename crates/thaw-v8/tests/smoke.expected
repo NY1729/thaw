@@ -41,6 +41,9 @@ server connect a:1
 client connect 200
 held listening
 resolve4 192.0.2.7
+200 secret /request
+201 b POST hi; 200 true unpacked; fetch failed; 200 secret /fetch
+200 unpacked
 beforeExit
 exit 0
-await=als,microtask=als,then=als,tick=als,timeout=als 2
+accepted=undefined,await=als,client=als,microtask=als,then=als,tick=als,timeout=als 2
