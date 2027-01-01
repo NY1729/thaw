@@ -612,3 +612,15 @@ function main(): void {
         "2 1 9 7\n"
     );
 }
+
+#[test]
+fn top_level_annotated_generic_arrows_work_like_node() {
+    let source = r####"const id = <T,>(x: T): T => x;
+const pick = <T, K extends keyof T>(o: T, k: K): T[K] => o[k];
+function use(): number { return pick({ a: 5 }, "a"); }
+function main(): void {
+  console.log(id(1), id("a"), use());
+}
+"####;
+    assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
+}

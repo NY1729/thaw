@@ -4060,7 +4060,9 @@ pub fn const_object_typeof_types(module: &Module) -> Module {
 /// `function f(a, b) { ... }`, so its parameters are inferred from call sites like any function
 /// declaration (a closure parameter is otherwise `any`, which copies records passed to it).
 /// Arrows that use `this`/`arguments`/`new.target` (lexical in an arrow) are left alone.
-pub fn hoist_top_level_const_arrows(module: &Module) -> Module {
+/// Also, with `untyped_too` false, only the annotated generic arrows: a top-level `const f = <T>(x: T): T => x`
+/// is the generic function declaration (arrow templates exist only inside function bodies).
+pub fn hoist_top_level_const_arrows(module: &Module, untyped_too: bool) -> Module {
     use swc_ecma_ast::*;
     use swc_ecma_visit::{Visit, VisitWith};
     struct Lexical(bool);
@@ -4103,10 +4105,10 @@ pub fn hoist_top_level_const_arrows(module: &Module) -> Module {
         let Pat::Ident(binding) = &declarator.name else { continue };
         let Some(Expr::Arrow(arrow)) = declarator.init.as_deref() else { continue };
         let untyped = |pat: &Pat| matches!(pat, Pat::Ident(b) if b.type_ann.is_none());
+        let generic = arrow.type_params.is_some() && arrow.return_type.is_some();
         if binding.type_ann.is_some()
             || arrow.is_generator
-            || arrow.type_params.is_some()
-            || !arrow.params.iter().any(untyped)
+            || (!generic && (!untyped_too || arrow.type_params.is_some() || !arrow.params.iter().any(untyped)))
         {
             continue;
         }
@@ -4120,7 +4122,7 @@ pub fn hoist_top_level_const_arrows(module: &Module) -> Module {
         }
         let mut calls = LiteralCalls { name: binding.id.sym.as_ref(), count: 0 };
         original.visit_with(&mut calls);
-        if calls.count > 1 {
+        if !generic && calls.count > 1 {
             continue;
         }
         let Some(function) = rhs_function(&Expr::Arrow(arrow.clone())) else { continue };
