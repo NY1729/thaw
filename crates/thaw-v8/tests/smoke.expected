@@ -35,6 +35,8 @@ named,false,WritableStream,true,function
 { c: Named { v: 1 } }
 s 0
 object function object true
+aP9p,hÿi,InvalidCharacterError,1,true,en-US,true,function,1
+perf_hooks number 1
 6 7 undefinedx,y,z
 ERR_SCRIPT_EXECUTION_TIMEOUT
 tick

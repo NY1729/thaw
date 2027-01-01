@@ -302,7 +302,6 @@ mod tests {
 
     /// Names a builtin only uses behind a `typeof` / existence check, or that travel with one that does route to thaw-js.
     const V8_MAY_LACK: &[&str] = &[
-        "__thaw_loop_stats",
         "__thaw_process_write_bytes",
         "__thaw_run_main_file",
         "__thaw_tty_set_raw_mode",

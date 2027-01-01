@@ -640,7 +640,27 @@ function main(): void {
     assert_eq!(compile_and_run(source, "top_level_annotated_generic_arrows_work_like_node"), "1 a 5\n");
 }
 
-// `===` against a possibly absent element is inlined (both branches of its body return).
+// A full `fill` makes a holey array dense again (compiled code then keeps its inline element access).
+#[test]
+fn a_full_fill_of_a_holey_array_behaves_like_node() {
+    let source = r####"function main(): void {
+  const a = new Array<number>(4);
+  a.fill(0, 2);
+  console.log(a, 0 in a);
+  a.fill(7);
+  console.log(a, 0 in a, a.length);
+  const b = new Array<boolean>(3).fill(true);
+  b[1] = false;
+  b[4] = true;
+  console.log(b);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_full_fill_of_a_holey_array_behaves_like_node"),
+        "[ <2 empty items>, 0, 0 ] false\n[ 7, 7, 7, 7 ] true 4\n[ true, false, true, <1 empty item>, true ]\n"
+    );
+}
+
 #[test]
 fn strict_equality_against_an_element_read_behaves_like_node() {
     let source = r####"function main(): void {

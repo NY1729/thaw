@@ -239,56 +239,15 @@ impl Interp {
             Ok(Value::Number(order as i8 as f64))
         });
         g.declare("__thaw_bytes_cmp", f, true);
-        // btoa: `undefined` when a character is above U+00FF
+        // btoa / atob: `undefined` for text they reject
         let f = self.native(|it, _, a| {
             let s = it.to_str(&arg(a, 0));
-            if s.chars().any(|c| c as u32 > 255) {
-                return Ok(Value::Undefined);
-            }
-            let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
-            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-            for c in bytes.chunks(3) {
-                let n = u32::from(c[0]) << 16
-                    | u32::from(*c.get(1).unwrap_or(&0)) << 8
-                    | u32::from(*c.get(2).unwrap_or(&0));
-                let ch = |sh: u32| B64[(n >> sh & 63) as usize] as char;
-                out.push(ch(18));
-                out.push(ch(12));
-                out.push(if c.len() > 1 { ch(6) } else { '=' });
-                out.push(if c.len() > 2 { ch(0) } else { '=' });
-            }
-            Ok(Value::str(&out))
+            Ok(crate::hexcodec::btoa(&s).map_or(Value::Undefined, |out| Value::str(&out)))
         });
         g.declare("__thaw_btoa", f, true);
-        // atob (forgiving-base64 decode): `undefined` when the text is not correctly encoded
         let f = self.native(|it, _, a| {
             let s = it.to_str(&arg(a, 0));
-            let mut t: Vec<char> = s.chars().filter(|c| !"\t\n\x0c\r ".contains(*c)).collect();
-            if t.len().is_multiple_of(4) {
-                for _ in 0..2 {
-                    if t.last() == Some(&'=') {
-                        t.pop();
-                    }
-                }
-            }
-            if t.len() % 4 == 1
-                || t.iter()
-                    .any(|c| !(c.is_ascii_alphanumeric() || *c == '+' || *c == '/'))
-            {
-                return Ok(Value::Undefined);
-            }
-            let (mut acc, mut bits) = (0u32, 0u32);
-            let mut out = String::with_capacity(t.len() * 3 / 4);
-            for c in t {
-                let v = B64.iter().position(|&b| b as char == c).unwrap_or(0) as u32;
-                acc = acc << 6 | v;
-                bits += 6;
-                if bits >= 8 {
-                    bits -= 8;
-                    out.push(char::from((acc >> bits & 255) as u8));
-                }
-            }
-            Ok(Value::str(&out))
+            Ok(crate::hexcodec::atob(&s).map_or(Value::Undefined, |out| Value::str(&out)))
         });
         g.declare("__thaw_atob", f, true);
         self.run_prelude(BUFFER_PRELUDE)

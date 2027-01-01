@@ -94,5 +94,9 @@ fn main() {
     ] {
         std::env::var(name).unwrap_or_default().hash(&mut hasher);
     }
+    println!(
+        "cargo:rustc-env=THAW_HOST_TARGET={}",
+        std::env::var("TARGET").unwrap_or_default()
+    );
     println!("cargo:rustc-env=THAW_COMPILER_ID={:016x}", hasher.finish());
 }

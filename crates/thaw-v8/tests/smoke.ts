@@ -11,6 +11,7 @@ import { gzipSync } from "node:zlib";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { createServer as createNetServer, connect } from "node:net";
 import * as asyncHooks from "node:async_hooks";
+import { performance as hooksPerformance, createHistogram } from "node:perf_hooks";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -278,6 +279,20 @@ console.log(String(callDynamic("causeOf", causeArgs)));
 // a builtin's namespace used as a value
 const osValue: any = osNamespace;
 console.log(typeof osNamespace, typeof osValue.platform, typeof osValue.default, Object.keys(osValue).includes("platform"));
+// the web globals: atob / btoa, performance, navigator, WebSocket
+loadScript(`
+  globalThis.webGlobals = () => {
+    let refused; try { atob("a"); } catch (error) { refused = error.name; }
+    performance.mark("a"); performance.measure("m", "a");
+    return [btoa("h\\xffi"), atob(" aP9p "), refused, performance.getEntriesByName("m").length,
+      Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1000, navigator.language,
+      navigator.hardwareConcurrency > 0, typeof PerformanceObserver, WebSocket.OPEN].join();
+  };
+`);
+console.log(String(callDynamic("webGlobals", JSON.parse("[]"))));
+const histogram = createHistogram();
+histogram.record(5);
+console.log(atob(btoa("perf_hooks")), typeof hooksPerformance.now(), histogram.count);
 // node:vm: a sandbox is its context's global object, and a run can be limited
 const sandbox: any = JSON.parse('{"x": 2}');
 vm.createContext(sandbox);

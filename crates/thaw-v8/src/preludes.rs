@@ -66,6 +66,10 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
     let hide = format!(
         "for (const n of [{hidden}]) if (Object.getOwnPropertyDescriptor(globalThis, n)?.enumerable) Object.defineProperty(globalThis, n, {{ enumerable: false }});"
     );
+    // thaw-js's `atob` and `btoa`, over the natives
+    let b64 = &extras[extras.find("  function b64error(").expect("atob")..];
+    let b64 = &b64[..b64.find("  // WeakMap / WeakSet").expect("atob")];
+    let b64 = format!("(function () {{\n{}\n}})();", b64);
     // the `Symbol.toStringTag`s thaw-js's shape pass adds to what these preludes define
     let tags: String = thaw_js!("builtin_table_embed.tsv")
         .lines()
@@ -105,7 +109,10 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         // over buffer.js's stand-ins, as thaw-js installs it
         ("text_codec.js", wrapped(thaw_js!("web/text_codec.js"))),
         ("event_target.js", wrapped(thaw_js!("web/event_target.js"))),
+        ("atob.js", b64),
         ("structured_clone.js", clone),
+        ("performance.js", wrapped(thaw_js!("web/performance.js"))),
+        ("navigator.js", wrapped(thaw_js!("web/navigator.js"))),
         ("messaging.js", wrapped(thaw_js!("web/messaging.js"))),
         ("abort.js", thaw_js!("web/abort.js").to_string()),
         ("blob.js", thaw_js!("web/blob.js").to_string()),
