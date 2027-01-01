@@ -376,6 +376,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn process_hrtime() {
+        crate::load(r#"
+          const t = process.hrtime(), a = process.hrtime.bigint(), d = process.hrtime(t);
+          const code = (f) => { try { f(); } catch (e) { return e.code; } };
+          if (!(a > 0n && process.hrtime.bigint() >= a && d[0] >= 0 && d[1] >= 0 && d[1] < 1e9)) throw new Error(`hrtime ${d}`);
+          if (code(() => process.hrtime(1)) !== 'ERR_INVALID_ARG_TYPE' || code(() => process.hrtime([1])) !== 'ERR_OUT_OF_RANGE') throw new Error('hrtime arguments');
+        "#)
+        .unwrap();
+    }
+
     /// Every native thaw-js has and a builtin names must exist on V8, send the program to thaw-js, or be listed above.
     #[test]
     fn thaw_js_only_natives_fall_back() {
