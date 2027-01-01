@@ -635,7 +635,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     param.ty.clone()
                 };
-                if let Some(reason) = lowerer.any_catch_reason_parameter(&param.name, pattern) {
+                if let Some(reason) = lowerer.any_catch_reason_parameter(&param.name, pattern, &arrow.body) {
                     any_reason = Some((param.name.clone(), reason.name.clone()));
                     params.push(reason);
                     continue;
@@ -1689,7 +1689,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     ty
                 };
-                if let Some(reason) = lowerer.any_catch_reason_parameter(&source_name, pat) {
+                if let Some(reason) = lowerer.any_catch_reason_parameter(&source_name, pat, &arrow.body) {
                     any_reason = Some((source_name.clone(), reason.name.clone()));
                     params.push(reason);
                     continue;
@@ -2221,11 +2221,18 @@ fn parameter_annotation_mut(pattern: &mut Pat) -> Option<&mut Option<Box<swc_ecm
 impl FnLowerer<'_> {
     /// `.catch((e: any) => ..)` receives the rejection as text with its value in side channels.
     /// The text becomes a hidden parameter, and `e` is the value as `any`.
-    fn any_catch_reason_parameter(&mut self, source: &str, pattern: &Pat) -> Option<HirParam> {
+    fn any_catch_reason_parameter(
+        &mut self,
+        source: &str,
+        pattern: &Pat,
+        body: &ArrowFunctionBody,
+    ) -> Option<HirParam> {
         if self.promise_catch_parameter.as_deref() != Some(source)
             // Unannotated ones keep the text binding, whose `throw e` forwards every side channel.
             || !matches!(pattern, Pat::Ident(binding) if binding.type_ann.is_some())
             || !parameter_is_any_annotated(pattern)
+            // An `AggregateError`'s entries are complete only in the text binding.
+            || reads_errors_member(body, source)
         {
             return None;
         }
@@ -2242,6 +2249,21 @@ impl FnLowerer<'_> {
         let name = self.bind_local(source, HirType::Json);
         Ok(HirStmt::Let(name, HirType::Json, value))
     }
+}
+
+/// Whether the body reads `name.errors`.
+fn reads_errors_member(body: &ArrowFunctionBody, name: &str) -> bool {
+    struct Errors<'a>(&'a str, bool);
+    impl Visit for Errors<'_> {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            self.1 |= matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *self.0)
+                && matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"errors");
+            member.visit_children_with(self);
+        }
+    }
+    let mut errors = Errors(name, false);
+    body.visit_with(&mut errors);
+    errors.1
 }
 
 /// Whether an arrow/function parameter's own annotation is `any`/`unknown`
