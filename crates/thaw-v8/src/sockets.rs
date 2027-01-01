@@ -1,6 +1,6 @@
 //! The `__thaw_net_*`, `__thaw_dns_*` and `__thaw_udp_*` natives over thaw-js's `net.rs`, `dns.rs` and `udp.rs` (shared: no engine types), and the fd watches the
 //! event loop polls.
-//! ponytail: no TLS sockets yet.
+//! The `__thaw_tls_*` natives are in `tls_natives.rs`.
 
 use std::cell::RefCell;
 
@@ -24,6 +24,7 @@ fn text(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
 }
 
 pub(crate) fn install(scope: Scope) {
+    crate::tls_natives::install(scope);
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
         "__thaw_dns_lookup" => |s, a, r| { let out = dns_lookup_json(text(s, &a, 0)); ret(s, &mut r, &out); }
