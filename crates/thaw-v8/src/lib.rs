@@ -126,6 +126,8 @@ impl Runtime {
                 v8::Context::from_snapshot(handles, 0, Default::default()).expect("prelude context")
             };
             let scope = &mut v8::ContextScope::new(handles, context);
+            // V8 adds `WebAssembly` to a context after the snapshot restore: a prelude's additions would be lost
+            run(scope, include_str!("../js/wasm_streaming.js")).expect("wasm_streaming.js");
             host::install(scope);
             crypto::install(scope);
             bridge::install(scope);
@@ -276,6 +278,21 @@ mod tests {
         let out = super::call("report", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
         let expected = include_str!("../tests/crypto.expected").trim_end();
         assert_eq!(serde_free::root_string(&out).0, expected);
+    }
+
+    #[test]
+    fn async_webassembly_settles_and_keeps_the_program_alive() {
+        super::load(
+            "const bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+             const res = () => new Response(bytes, { headers: { 'content-type': 'application/wasm' } });
+             globalThis.seen = [];
+             WebAssembly.compile(bytes).then(() => seen.push('compile'))
+               .then(() => WebAssembly.instantiateStreaming(res())).then(() => seen.push('streaming'));",
+        )
+        .unwrap();
+        assert_eq!(super::run_event_loop(), 0);
+        super::load("if (seen.join() !== 'compile,streaming') throw new Error(seen.join());")
+            .unwrap();
     }
 
     #[test]
