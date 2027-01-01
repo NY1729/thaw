@@ -567,6 +567,38 @@ function main(): void {
 }
 
 #[test]
+fn an_unannotated_setter_parameter_takes_the_getter_type_like_node() {
+    let source = r####"class A { #x = 1; get x() { return this.#x; } set x(v) { this.#x = v; } }
+class B { private label = "a"; get name(): string { return this.label; } set name(v) { this.label = v.toUpperCase(); } }
+class C { total = 0; set add(v) { this.total += v; } }
+function main(): void {
+  const a = new A(); a.x += 4; console.log(a.x);
+  const b = new B(); b.name = "zed"; console.log(b.name);
+  const c = new C(); c.add = 5; console.log(c.total);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_unannotated_setter_parameter_takes_the_getter_type_like_node"),
+        "5\nZED\n5\n"
+    );
+}
+
+#[test]
+fn an_async_arrow_takes_an_any_result_from_its_context_like_node() {
+    let source = r####"function f(): () => Promise<any> { return async () => 1; }
+async function main(): Promise<void> {
+  const g: () => Promise<any> = async () => "a";
+  const h = (): (() => Promise<any>) => async () => { await 0; return true; };
+  console.log(await f()(), await g(), await h()());
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_async_arrow_takes_an_any_result_from_its_context_like_node"),
+        "1 a true\n"
+    );
+}
+
+#[test]
 fn math_min_max_accept_a_spread_iterator_like_node() {
     let source = r####"function* g(): Generator<number> { yield 4; yield 9; }
 function main(): void {

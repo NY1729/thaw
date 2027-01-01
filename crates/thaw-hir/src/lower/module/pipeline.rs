@@ -292,6 +292,7 @@ fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     let mut normalized = normalize_module_for_lowering(module)?;
     hoist_class_base_values(&mut normalized);
     native_typed_parameters(&mut normalized);
+    normalized.visit_mut_with(&mut SetterTypes);
     delay_top_level_closures(&mut normalized);
     let mut program = lower_normalized_module(&normalized)?;
     program.fn_locs = FnLocs(FN_LOCS.with(|locs| std::mem::take(&mut *locs.borrow_mut())));
@@ -299,6 +300,88 @@ fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     // here knows it, so collapse it to its physical `Array(F64)`.
     erase_bytes(&mut program);
     Ok(program)
+}
+
+/// `set x(v)` without an annotation takes the type TypeScript infers for it: the getter's return
+/// annotation, else that of the field the getter returns, else `any`.
+struct SetterTypes;
+
+impl swc_ecma_visit::VisitMut for SetterTypes {
+    fn visit_mut_class(&mut self, class: &mut swc_ecma_ast::Class) {
+        use swc_ecma_ast::{ClassMember, Expr, Lit, MemberProp, MethodKind, Stmt, TsKeywordTypeKind, TsType};
+        class.visit_mut_children_with(self);
+        let keyword = |kind| {
+            Box::new(swc_ecma_ast::TsTypeAnn {
+                span: swc_common::DUMMY_SP,
+                type_ann: Box::new(TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                    span: swc_common::DUMMY_SP,
+                    kind,
+                })),
+            })
+        };
+        let field_type = |wanted: &MemberProp| {
+            class.body.iter().find_map(|member| {
+                let (annotation, value) = match (member, wanted) {
+                    (ClassMember::PrivateProp(field), MemberProp::PrivateName(name))
+                        if field.key.name == name.name => (&field.type_ann, &field.value),
+                    (ClassMember::ClassProp(field), MemberProp::Ident(name))
+                        if class_property_name(&field.key).ok().as_deref() == Some(&*name.sym) =>
+                    {
+                        (&field.type_ann, &field.value)
+                    }
+                    _ => return None,
+                };
+                annotation.clone().or_else(|| match value.as_deref()? {
+                    Expr::Lit(Lit::Num(_)) => Some(keyword(TsKeywordTypeKind::TsNumberKeyword)),
+                    Expr::Lit(Lit::Str(_)) => Some(keyword(TsKeywordTypeKind::TsStringKeyword)),
+                    Expr::Lit(Lit::Bool(_)) => Some(keyword(TsKeywordTypeKind::TsBooleanKeyword)),
+                    _ => None,
+                })
+            })
+        };
+        let getter_type = |name: &str, is_static: bool| {
+            let getter = class.body.iter().find_map(|member| match member {
+                ClassMember::Method(method)
+                    if method.kind == MethodKind::Getter
+                        && method.is_static == is_static
+                        && class_property_name(&method.key).ok().as_deref() == Some(name) =>
+                {
+                    Some(&method.function)
+                }
+                _ => None,
+            })?;
+            getter.return_type.clone().or_else(|| match getter.body.as_ref()?.stmts.as_slice() {
+                [Stmt::Return(statement)] => match statement.arg.as_deref()? {
+                    Expr::Member(member) if member.obj.is_this() => field_type(&member.prop),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let inferred = class
+            .body
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| match member {
+                ClassMember::Method(method) if method.kind == MethodKind::Setter => {
+                    let name = class_property_name(&method.key).ok()?;
+                    let annotation = getter_type(&name, method.is_static)
+                        .unwrap_or_else(|| keyword(TsKeywordTypeKind::TsAnyKeyword));
+                    Some((index, annotation))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (index, annotation) in inferred {
+            if let ClassMember::Method(method) = &mut class.body[index] {
+                if let Some(swc_ecma_ast::Pat::Ident(binding)) =
+                    method.function.params.first_mut().map(|parameter| &mut parameter.pat)
+                {
+                    binding.type_ann.get_or_insert(annotation);
+                }
+            }
+        }
+    }
 }
 
 /// A top-level closure that mentions a later-declared binding (`const f = () => y; let y = 2;`)
