@@ -5,11 +5,22 @@ globalThis.__thaw_extras_pin = () => {};
 globalThis.__thaw_eval_link_on = () => {};
 globalThis.__thaw_symbol_by_wire = () => undefined;
 globalThis.global = globalThis;
+// what async_hooks.js takes as its context bridge; the natives under it are registered after the snapshot restore
+globalThis.__thaw_async_context_bootstrap = { get: () => __thaw_context_get(), swap: (frame) => __thaw_context_swap(frame) };
+const inContext = (frame, f, self, args) => {
+  const previous = __thaw_context_swap(frame);
+  try { return Reflect.apply(f, self, args); } finally { __thaw_context_swap(previous); }
+};
+// async_hooks.js's dispatcher, while a hook is enabled
+const hookBus = () => (globalThis.__thaw_async_hook_bus?.enabled ? globalThis.__thaw_async_hook_bus : undefined);
 // live timers, for `getActiveResourcesInfo`
 const timers = new Set();
 class Timeout {
+  // the async context it was made in, and its async_hooks id
+  #frame = __thaw_context_get();
+  #asyncId;
   // `_idleTimeout`, `_onTimeout` and `_repeat` are Node's: programs write them to stop or repeat a timer
-  constructor(f, ms, every) {
+  constructor(f, ms, every, internal) {
     // as Node: anything outside 1..2^31-1 is 1 ms
     ms *= 1;
     this._idleTimeout = ms >= 1 && ms <= 2147483647 ? ms : 1;
@@ -19,15 +30,19 @@ class Timeout {
       this.armed = false;
       if (this.constructor === Immediate) timers.delete(this);
       if (this._idleTimeout === -1 || typeof this._onTimeout !== 'function') return this.destroy();
-      try { Reflect.apply(this._onTimeout, this, []); } finally {
+      const id = this.#asyncId, bus = id === undefined ? undefined : hookBus();
+      bus?.before(id);
+      try { inContext(this.#frame, this._onTimeout, this, []); } finally {
+        bus?.after(id);
         if (this.armed) { /* refreshed by the callback */ } else if (this._repeat && this._idleTimeout !== -1 && !this._destroyed) this.arm(this._repeat);
         else this.destroy();
       }
     };
+    if (!internal) this.#asyncId = hookBus()?.init(this.constructor.name, this);
     this.arm();
   }
   arm(ms = this._idleTimeout) { this.armed = true; this.id = __timer_add(this.run, ms); if (!this.refed) __timer_ref(this.id, false); timers.add(this); }
-  destroy() { this._destroyed = true; __timer_remove(this.id); timers.delete(this); }
+  destroy() { if (this.#asyncId !== undefined) globalThis.__thaw_async_hook_bus.destroy(this.#asyncId); this._destroyed = true; __timer_remove(this.id); timers.delete(this); }
   refresh() { if (!this._destroyed) { __timer_remove(this.id); this.arm(); } return this; }
   close() { this.destroy(); return this; }
   ref() { this.refed = true; __timer_ref(this.id, true); return this; }
@@ -42,6 +57,8 @@ const timer = (name, every, Type = Timeout) => (f, ms, ...args) => {
   return new Type(args.length ? function () { Reflect.apply(f, this, args); } : f, ms, every);
 };
 globalThis.setTimeout = timer('setTimeout', false);
+// async_hooks' deferred `destroy` flush: no hook sees it
+globalThis.__thaw_set_timeout_internal = (f, ms) => new Timeout(f, ms, false, true);
 // V8 posts a `waitAsync` timeout as a delayed task, which wakes no `poll`: an unref'd timer for the same instant
 // bounds the loop's sleep without keeping the program alive (Node's does not).
 {
@@ -66,7 +83,11 @@ globalThis.clearTimeout = globalThis.clearInterval = globalThis.clearImmediate =
   if (t instanceof Timeout) t.destroy();
   else if (t) __timer_remove(+t);
 };
-globalThis.queueMicrotask = (f) => { Promise.resolve().then(f); };
+globalThis.queueMicrotask = (f) => {
+  const muted = hookBus() !== undefined;
+  if (muted) __thaw_async_hook_mute(true);
+  try { Promise.resolve().then(f); } finally { if (muted) __thaw_async_hook_mute(false); }
+};
 
 // ponytail: a small stand-in for thaw-js's native inspect (no line breaking, no depth limit, no format specifiers)
 const inspect = (v, seen, top) => {
@@ -113,13 +134,13 @@ globalThis.__thaw_console_format = (...args) => {
 const ticks = [];
 globalThis.__thaw_run_ticks = () => {
   let ran = false;
-  while (ticks.length) { const [f, args] = ticks.shift(); ran = true; f(...args); }
+  while (ticks.length) { const [f, args, frame] = ticks.shift(); ran = true; inContext(frame, f, undefined, args); }
   return ran;
 };
 // drained by the host only (never from inside a microtask), after the pending microtasks
 const nextTick = (f, ...args) => {
   if (typeof f !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
-  ticks.push([f, args]);
+  ticks.push([f, args, __thaw_context_get()]);
 };
 globalThis.process = {
   // as Node's: values are stored as strings, symbols are refused, and writes reach the real environment, which
@@ -293,6 +314,8 @@ const listening = (target) => {
   // the natural end of the program: emits `exit` once and gives the status
   globalThis.__thaw_exit_event = () => {
     if (!process._exiting) {
+      // `destroy` for the promises still live, as thaw-js
+      if (globalThis.__thaw_async_hook_bus?.enabled) __thaw_async_hooks_promise(4);
       process._exiting = true;
       emit('exit', Number(process.exitCode ?? 0));
     }

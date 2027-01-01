@@ -148,8 +148,8 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_tls_server_listen" => |s, a, r| { let out = listen(s, &a, 4); ret(s, &mut r, &out); }
         "__thaw_tls_server_listen_with_ca" => |s, a, r| { let out = listen(s, &a, 6); ret(s, &mut r, &out); }
         "__thaw_tls_server_listen_with_options" => |s, a, r| { let out = listen(s, &a, 7); ret(s, &mut r, &out); }
-        "__thaw_tls_server_accept" => |s, a, r| { let out = tls_server_accept(num(s, &a, 0)); ret(s, &mut r, &out); }
-        "__thaw_tls_server_poll_accept" => |s, a, r| { let out = tls_server_poll_accept(num(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_tls_server_accept" => |s, a, r| { let out = tls_server_accept(num(s, &a, 0)); crate::sockets::accepted(true, &out); ret(s, &mut r, &out); }
+        "__thaw_tls_server_poll_accept" => |s, a, r| { let out = tls_server_poll_accept(num(s, &a, 0)); crate::sockets::accepted(true, &out); ret(s, &mut r, &out); }
         "__thaw_tls_server_read" => |s, a, r| { let out = tls_server_read(num(s, &a, 0)); ret(s, &mut r, &out); }
         "__thaw_tls_server_close" => |s, a, r| { tls_server_close_listener(num(s, &a, 0)); }
     );

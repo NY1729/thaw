@@ -3,6 +3,7 @@
 //! The `__thaw_tls_*` natives are in `tls_natives.rs`.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use crate::dns::*;
 use crate::host::{num, ret, Scope};
@@ -15,9 +16,24 @@ pub(crate) struct Watch {
     pub(crate) fd: i32,
     pub(crate) refed: bool,
     pub(crate) run: v8::Global<v8::Function>,
+    /// The async context the watch was made in.
+    pub(crate) frame: v8::Global<v8::Value>,
 }
 
 thread_local!(pub(crate) static WATCHES: RefCell<(u32, Vec<Watch>)> = RefCell::default());
+// (is TLS, handle) of accepted sockets. As Node, whose handle for one is made outside any JavaScript context,
+// their callbacks get none, whatever context the server accepted them in.
+thread_local!(static ACCEPTED: RefCell<HashSet<(bool, u32)>> = RefCell::default());
+
+/// Notes the socket of an accept's `ok:<handle>:..` answer.
+pub(crate) fn accepted(tls: bool, answer: &str) {
+    if let Some(handle) = answer
+        .strip_prefix("ok:")
+        .and_then(|a| a.split(':').next()?.parse().ok())
+    {
+        ACCEPTED.with(|a| a.borrow_mut().insert((tls, handle)));
+    }
+}
 
 fn text(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
@@ -83,8 +99,8 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_net_connect_path_start" => |s, a, r| { r.set_double(f64::from(net_connect_path_start(&text(s, &a, 0)))); }
         "__thaw_async_poll" => |s, a, r| { let out = async_op_poll(num(s, &a, 0)); ret(s, &mut r, &out); }
         "__thaw_async_cancel" => |s, a, r| { async_op_cancel(num(s, &a, 0)); }
-        "__thaw_net_accept" => |s, a, r| { let out = net_accept(num(s, &a, 0)); ret(s, &mut r, &out); }
-        "__thaw_net_poll_accept" => |s, a, r| { let out = net_poll_accept(num(s, &a, 0)); ret(s, &mut r, &out); }
+        "__thaw_net_accept" => |s, a, r| { let out = net_accept(num(s, &a, 0)); accepted(false, &out); ret(s, &mut r, &out); }
+        "__thaw_net_poll_accept" => |s, a, r| { let out = net_poll_accept(num(s, &a, 0)); accepted(false, &out); ret(s, &mut r, &out); }
         "__thaw_net_adopt_fd" => |s, a, r| { let out = net_adopt_fd(num(s, &a, 0) as i32); ret(s, &mut r, &out); }
         "__thaw_net_poll_read" => |s, a, r| {
             let handle = num(s, &a, 0);
@@ -115,11 +131,17 @@ pub(crate) fn install(scope: Scope) {
             let refed = a.get(3).boolean_value(s);
             let Ok(run) = v8::Local::<v8::Function>::try_from(a.get(2)) else { return };
             let run = v8::Global::new(s, run);
+            let frame = if ACCEPTED.with(|a| a.borrow().contains(&(kind == "tls", handle))) {
+                v8::undefined(s).into()
+            } else {
+                s.get_continuation_preserved_embedder_data()
+            };
+            let frame = v8::Global::new(s, frame);
             let id = watch_fd(&kind, handle).map_or(0, |fd| WATCHES.with(|w| {
                 let mut w = w.borrow_mut();
                 w.0 += 1;
                 let id = w.0;
-                w.1.push(Watch { id, fd, refed, run });
+                w.1.push(Watch { id, fd, refed, run, frame });
                 id
             }));
             r.set_double(f64::from(id));

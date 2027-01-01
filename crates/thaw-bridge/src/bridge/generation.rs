@@ -522,7 +522,7 @@ pub fn gated_natives(source: &str) -> Vec<&'static str> {
     // (`recordableBrand`: `node:perf_hooks` reads the `performance` global, which V8 lacks, while loading)
     let thaw_js_only = [
         "__thaw_hpack_", "__thaw_worker_spawn",
-        "__thaw_async_hooks_exports", "__thaw_heap_snapshot", "__thaw_register_native_bundle", "recordableBrand",
+        "__thaw_heap_snapshot", "__thaw_register_native_bundle", "recordableBrand",
     ]
     .iter()
     .any(|m| source.contains(m));

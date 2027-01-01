@@ -3,6 +3,7 @@
 
 mod abi;
 mod aot;
+mod async_hooks;
 mod bridge;
 #[path = "../../thaw-js/src/child.rs"]
 #[allow(dead_code)]
@@ -128,6 +129,7 @@ impl Runtime {
             run(scope, include_str!("../js/wasm_streaming.js")).expect("wasm_streaming.js");
             host::install(scope);
             crypto::install(scope);
+            async_hooks::install(scope);
             bridge::install(scope);
             vm::install(scope);
             if SNAPSHOT.is_empty() {

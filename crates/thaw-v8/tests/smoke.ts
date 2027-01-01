@@ -8,6 +8,9 @@ import * as osNamespace from "node:os";
 import { createServer as createTlsServer, request as tlsRequest } from "node:https";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
+import { AsyncLocalStorage, createHook } from "node:async_hooks";
+import { createServer as createNetServer, connect } from "node:net";
+import * as asyncHooks from "node:async_hooks";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -285,3 +288,29 @@ try {
 } catch (error: any) {
   console.log(String(error.code));
 }
+// node:async_hooks: the store follows timers, ticks, microtasks, reactions and compiled await
+const als = new AsyncLocalStorage<string>();
+const stores: string[] = [];
+const note = (what: string): void => { stores.push(what + "=" + String(als.getStore())); };
+async function traced(): Promise<void> {
+  await new Promise<void>((resolve) => { setTimeout(() => resolve(), 1); });
+  note("await");
+}
+let timeouts = 0;
+const hook = createHook({ init(_id: number, type: string) { if (type === "Timeout") timeouts++; } }).enable();
+als.run("als", () => {
+  setTimeout(() => note("timeout"), 1);
+  process.nextTick(() => note("tick"));
+  queueMicrotask(() => note("microtask"));
+  Promise.resolve().then(() => note("then"));
+  traced();
+  // an accepted socket's events have no store, as in Node; the connecting side keeps its own
+  const server = createNetServer((socket) => { socket.on("data", () => { note("accepted"); socket.end("pong"); server.close(); }); });
+  server.listen(0, () => {
+    const client = connect((server.address() as any).port, "127.0.0.1", () => { client.write("ping"); });
+    client.on("data", () => note("client"));
+  });
+});
+hook.disable();
+const namespaced: any = asyncHooks;
+process.on("exit", () => { console.log(stores.sort().join(), timeouts, typeof namespaced.executionAsyncId, Number(namespaced.asyncWrapProviders.NONE)); });

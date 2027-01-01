@@ -134,6 +134,7 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             thaw_js!("web/process_members.js").to_string(),
         ),
         ("websocket.js", wrapped(thaw_js!("web/websocket.js"))),
+        ("async_hooks.js", thaw_js!("web/async_hooks.js").to_string()),
         // node:test `mock.timers`, over base.js's timers
         (
             "test_mock_timers.js",
