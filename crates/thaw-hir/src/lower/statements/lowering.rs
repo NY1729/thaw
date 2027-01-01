@@ -389,6 +389,19 @@ impl<'a> FnLowerer<'a> {
                         && name.rsplit('\u{1f}').next().is_some_and(is_error_family_name)) => {
                 let HirExpr::Var(owner) = &value else { unreachable!() };
                 let snapshot = self.coerce_to_declared(&HirType::Json, value.clone())?;
+                // `catch (e: any)` reads the snapshot: tell it which class it stands for.
+                let frame = self.coerce_primitive_to_string(value.clone())?;
+                let view = format!("__thaw_error_view_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(view.clone(), HirType::Json);
+                let snapshot = HirExpr::Block(vec![
+                    HirStmt::Let(view.clone(), HirType::Json, snapshot),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_mark_error_projection".into())),
+                        vec![HirExpr::Var(view.clone()), frame],
+                    )),
+                    HirStmt::Return(Some(HirExpr::Var(view))),
+                ]);
                 let describer = HirExpr::Lambda(
                     vec![HirParam { name: owner.clone(), ty: ty.clone() }],
                     Vec::new(), HirType::Json, Box::new(snapshot),

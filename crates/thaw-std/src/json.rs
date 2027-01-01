@@ -81,6 +81,8 @@ type SharedObject = Rc<SharedValue<Fields>>;
 pub(crate) struct HostLease {
     handle: u64,
     release: extern "C" fn(u64) -> u8,
+    /// Framed text of the native Error this lease projects: a caught class instance held in `any`.
+    error_frame: std::cell::OnceCell<CString>,
 }
 
 // A decoded N-API instance graph node owns one positive native reference.
@@ -663,6 +665,7 @@ fn host_value_from_owned_handle(handle: u64) -> Option<Value> {
     let lease = HostLease {
         handle,
         release: ops.release,
+        error_frame: Default::default(),
     };
     // A property read may return a primitive. Materialize those as native
     // scalars so strict equality, Object.is and SameValueZero retain their
@@ -733,6 +736,7 @@ fn host_value_from_borrowed_handle_kind(handle: u64, known_object: bool) -> Opti
     let lease = HostLease {
         handle,
         release: ops.release,
+        error_frame: Default::default(),
     };
     if known_object {
         return Some(Value::Host(Rc::new(lease)));
@@ -904,6 +908,7 @@ pub unsafe extern "C" fn thaw_non_arrow_receiver_new(kind: u8, word: u64) -> *mu
             let lease = Rc::new(HostLease {
                 handle: word,
                 release: ops.release,
+                error_frame: Default::default(),
             });
             match host_query(&lease, 5) {
                 Some(undefined) if undefined == "1" => {
@@ -10901,6 +10906,9 @@ unsafe extern "C" fn thaw_json_capture_stack_trace_at(
 #[no_mangle]
 pub extern "C" fn thaw_json_is_error_instance(value: *const Value, class: *const c_char) -> u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
+        if let Some(frame) = lease.error_frame.get() {
+            return u8::from(unsafe { thaw_error_is_instance(frame.as_ptr(), class) });
+        }
         // A lease standing for a native Error answers from that Error's ancestry (user subclasses).
         if let Some(error) = native_error_for_lease(lease) {
             return u8::from(unsafe { thaw_error_is_instance(error, class) });
@@ -10929,6 +10937,21 @@ fn host_error_instance(lease: &HostLease, class: *const c_char) -> bool {
         return true;
     }
     matches!(host_get_property(lease, b"name"), Value::String(name) if name.as_str() == class)
+}
+
+/// Records on the live projection of a caught Error which Error it stands for, so `instanceof`
+/// answers from that Error's class chain.
+#[no_mangle]
+pub extern "C" fn thaw_json_mark_error_projection(value: *const Value, frame: *const c_char) -> u8 {
+    let Some(Value::Host(lease)) = (unsafe { value.as_ref() }) else {
+        return 0;
+    };
+    u8::from(
+        lease
+            .error_frame
+            .set(unsafe { std::ffi::CStr::from_ptr(frame) }.to_owned())
+            .is_ok(),
+    )
 }
 
 #[no_mangle]
@@ -15150,6 +15173,7 @@ mod tests {
         let lease = HostLease {
             handle: 5,
             release: factory_test_release,
+            error_frame: Default::default(),
         };
         let before = arena_owned_roots(|roots| roots.borrow().len());
         let items = host_enumerate_values(&lease, 4);
@@ -15306,6 +15330,7 @@ mod tests {
             let lease = Value::Host(Rc::new(HostLease {
                 handle: 3,
                 release: factory_test_release,
+                error_frame: Default::default(),
             }));
             let text = crate::inspect::inspect(
                 &inspect_node(&lease, &mut Vec::new()),
@@ -15539,6 +15564,7 @@ mod tests {
             let lease = leak(Value::Host(Rc::new(HostLease {
                 handle: 5,
                 release: factory_test_release,
+                error_frame: Default::default(),
             })));
             // Without the Error factory (no JS engine) the text stays as it was.
             let unfactored = thaw_json_as_string_value(lease);
@@ -15658,6 +15684,7 @@ mod tests {
             let cause = Value::Host(Rc::new(HostLease {
                 handle: 3,
                 release: factory_test_release,
+                error_frame: Default::default(),
             }));
             set_error_prop(error, b"cause", &cause);
             assert_eq!(RETAIN_CALLS.with(Cell::get), 1);
@@ -15691,6 +15718,7 @@ mod tests {
             let mut cause = Value::Host(Rc::new(HostLease {
                 handle: 3,
                 release: factory_test_release,
+                error_frame: Default::default(),
             }));
             assert!(thaw_error_set_prop_value(
                 error,
@@ -15748,6 +15776,7 @@ mod tests {
             let cause = Value::Host(Rc::new(HostLease {
                 handle: 3,
                 release: factory_test_release,
+                error_frame: Default::default(),
             }));
             set_error_prop(error, b"cause", &cause);
             assert_eq!(RETAIN_CALLS.with(Cell::get), 0);
@@ -15881,6 +15910,7 @@ mod tests {
                 leak(Value::Host(Rc::new(HostLease {
                     handle,
                     release: factory_test_release,
+                    error_frame: Default::default(),
                 })))
             };
             let (error, type_error, plain) = (lease(5), lease(6), lease(9));
@@ -15928,6 +15958,7 @@ mod tests {
             let root = leak(Value::Host(Rc::new(HostLease {
                 handle: 7,
                 release: factory_test_release,
+                error_frame: Default::default(),
             })));
             let text =
                 |ptr: *const c_char| unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
@@ -16093,6 +16124,7 @@ mod tests {
             let source = leak(Value::Host(Rc::new(HostLease {
                 handle: 199,
                 release: raw_receiver_test_release,
+                error_frame: Default::default(),
             })));
             let payload = unsafe { thaw_non_arrow_receiver_new(7, source as u64) };
             let correctly_failed = payload.is_null();
@@ -16459,10 +16491,12 @@ mod tests {
             let key = leak(Value::Host(Rc::new(HostLease {
                 handle: 920,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             let value = leak(Value::Host(Rc::new(HostLease {
                 handle: 921,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             assert_eq!(thaw_json_track_arena_owned_root(key), key);
             assert_eq!(thaw_json_track_arena_owned_root(value), value);
@@ -16698,6 +16732,7 @@ mod tests {
             let old = leak(Value::Host(Rc::new(HostLease {
                 handle: 73,
                 release: release_and_overwrite_same_json_binding,
+                error_frame: Default::default(),
             })));
             let old_result = unsafe { store_json_binding(key, slot, edge_owner, old, 1) };
             assert!(old_result.error.is_null());
@@ -16959,6 +16994,7 @@ mod tests {
                     *holder.borrow_mut() = Some(Rc::new(HostLease {
                         handle: 1,
                         release: tls_drop_host_release,
+                        error_frame: Default::default(),
                     }));
                 });
                 TYPED_DECODE_SCOPES.with(|scopes| scopes.borrow_mut().push(None));
@@ -17148,6 +17184,7 @@ mod tests {
         leak(Value::Host(Rc::new(HostLease {
             handle,
             release: host_array_test_release,
+            error_frame: Default::default(),
         })))
     }
 
@@ -17521,6 +17558,7 @@ mod tests {
                 leak(Value::Host(Rc::new(HostLease {
                     handle,
                     release: host_array_test_release,
+                    error_frame: Default::default(),
                 })))
             };
             thaw_json_set_js_engine(1);
@@ -18821,10 +18859,12 @@ mod tests {
             let live = leak(Value::Host(Rc::new(HostLease {
                 handle: 7,
                 release: host_array_test_release,
+                error_frame: Default::default(),
             })));
             let copied = leak(Value::Host(Rc::new(HostLease {
                 handle: 8,
                 release: host_array_test_release,
+                error_frame: Default::default(),
             })));
             let root = thaw_json_object_new();
             thaw_json_object_set_json(root, CString::new("live").unwrap().as_ptr(), live);
@@ -18874,10 +18914,12 @@ mod tests {
             let plain = leak(Value::Host(Rc::new(HostLease {
                 handle: 9,
                 release: host_array_test_release,
+                error_frame: Default::default(),
             })));
             let copied = leak(Value::Host(Rc::new(HostLease {
                 handle: 7,
                 release: host_array_test_release,
+                error_frame: Default::default(),
             })));
             let root = thaw_json_object_new();
             thaw_json_object_set_json(root, CString::new("plain").unwrap().as_ptr(), plain);
@@ -18941,6 +18983,7 @@ mod tests {
                 leak(Value::Host(Rc::new(HostLease {
                     handle: 21,
                     release: host_array_test_release,
+                    error_frame: Default::default(),
                 })))
             };
             let array = thaw_json_array_new();
@@ -18967,6 +19010,7 @@ mod tests {
             let lease = leak(Value::Host(Rc::new(HostLease {
                 handle: 21,
                 release: host_array_test_release,
+                error_frame: Default::default(),
             })));
             assert_eq!(read_c_string(thaw_json_as_string(lease)), "[object Math]");
         })
@@ -19273,6 +19317,7 @@ mod tests {
         leak(Value::Host(Rc::new(HostLease {
             handle: id,
             release: no_release,
+            error_frame: Default::default(),
         })))
     }
 
@@ -19518,6 +19563,7 @@ mod tests {
             (Value::Host(Rc::new(HostLease {
                 handle: 47,
                 release: count_host_release,
+                error_frame: Default::default(),
             })))
             .into(),
         );
@@ -19556,6 +19602,7 @@ mod tests {
             (Value::Host(Rc::new(HostLease {
                 handle: 48,
                 release: release_and_destroy_nested,
+                error_frame: Default::default(),
             })))
             .into(),
         );
@@ -19702,6 +19749,7 @@ mod tests {
             let first = leak(Value::Host(Rc::new(HostLease {
                 handle: 11,
                 release: release_with_cleanup_host_error,
+                error_frame: Default::default(),
             })));
             unsafe { thaw_json_destroy(first) };
             CLEANUP_HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
@@ -19710,6 +19758,7 @@ mod tests {
             let second = leak(Value::Host(Rc::new(HostLease {
                 handle: 12,
                 release: release_with_cleanup_host_error,
+                error_frame: Default::default(),
             })));
             assert_eq!(
                 unsafe { CStr::from_ptr(thaw_json_typeof(second)) }.to_bytes(),
@@ -19723,6 +19772,7 @@ mod tests {
             let third = leak(Value::Host(Rc::new(HostLease {
                 handle: 13,
                 release: release_with_cleanup_host_error,
+                error_frame: Default::default(),
             })));
             unsafe { thaw_json_destroy(third) };
             CLEANUP_HOST_RELEASES.with(|count| assert_eq!(count.get(), 3));
@@ -19752,6 +19802,7 @@ mod tests {
             let host = Value::Host(Rc::new(HostLease {
                 handle: 12,
                 release: release_with_cleanup_host_error,
+                error_frame: Default::default(),
             }));
             let array = leak(Value::shared_array(vec![(host).into()]));
             set_host_error("original conversion error".into());
@@ -19877,6 +19928,7 @@ mod tests {
             let host = Value::Host(Rc::new(HostLease {
                 handle: 7,
                 release: count_host_release,
+                error_frame: Default::default(),
             }));
             let array = leak(Value::shared_array(vec![
                 (host.clone()).into(),
@@ -19917,6 +19969,7 @@ mod tests {
             let host_root = leak(Value::Host(Rc::new(HostLease {
                 handle: 9,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             thaw_json_typed_decode_scope_begin();
             let _outer = thaw_json_get(host_root, c"reenter".as_ptr());
@@ -19959,6 +20012,7 @@ mod tests {
             let host = leak(Value::Host(Rc::new(HostLease {
                 handle: 42,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             thaw_json_typed_decode_scope_begin();
             assert_eq!(unsafe { thaw_json_callback_origin_acquire(host) }, 42);
@@ -20018,6 +20072,7 @@ mod tests {
             let host = leak(Value::Host(Rc::new(HostLease {
                 handle: 42,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             thaw_json_typed_decode_scope_begin();
             assert_eq!(unsafe { thaw_json_callback_origin_acquire(host) }, 42);
@@ -20059,6 +20114,7 @@ mod tests {
             let invalid = leak(Value::Host(Rc::new(HostLease {
                 handle: 43,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             thaw_json_typed_decode_scope_begin();
             assert_eq!(unsafe { thaw_json_callback_origin_acquire(invalid) }, 0);
@@ -20070,6 +20126,7 @@ mod tests {
             let valid = leak(Value::Host(Rc::new(HostLease {
                 handle: 42,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             thaw_json_typed_decode_scope_begin();
             thaw_json_typed_decode_scope_begin();
@@ -20101,6 +20158,7 @@ mod tests {
             let receiver = leak(Value::Host(Rc::new(HostLease {
                 handle: 29,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             assert_eq!(thaw_json_track_arena_owned_root(receiver), receiver);
             let cell = thaw_arena::thaw_arena_alloc(
@@ -20135,6 +20193,7 @@ mod tests {
             let old = leak(Value::Host(Rc::new(HostLease {
                 handle: 50,
                 release: release_host_with_nested_reset,
+                error_frame: Default::default(),
             })));
             assert_eq!(thaw_json_track_arena_owned_root(old), old);
 
@@ -20289,6 +20348,7 @@ mod tests {
             let host = leak(Value::Host(Rc::new(HostLease {
                 handle: 903,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             assert!(unsafe { thaw_json_host_collection_snapshot(host, 1) }.is_null());
             let error = thaw_json_take_host_error();
@@ -20320,10 +20380,12 @@ mod tests {
             let receiver = leak(Value::Host(Rc::new(HostLease {
                 handle: 901,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             let source = leak(Value::Host(Rc::new(HostLease {
                 handle: 902,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
 
             unsafe { thaw_json_object_set_json_owned(receiver, c"value".as_ptr(), source) };
@@ -20364,6 +20426,7 @@ mod tests {
             let receiver = leak(Value::Host(Rc::new(HostLease {
                 handle: 30,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             assert_eq!(thaw_json_track_arena_owned_root(receiver), receiver);
             let object = thaw_json_object_new();
@@ -20389,6 +20452,7 @@ mod tests {
             let receiver = leak(Value::Host(Rc::new(HostLease {
                 handle: 31,
                 release: count_host_release,
+                error_frame: Default::default(),
             })));
             assert_eq!(thaw_json_track_arena_owned_root(receiver), receiver);
             // A settled Promise is also a non-arena Box with a registered
@@ -20475,10 +20539,12 @@ mod tests {
             let first = leak(Value::Host(Rc::new(HostLease {
                 handle: 41,
                 release: release_and_destroy_other_tracked_root,
+                error_frame: Default::default(),
             })));
             let second = leak(Value::Host(Rc::new(HostLease {
                 handle: 42,
                 release: release_and_destroy_other_tracked_root,
+                error_frame: Default::default(),
             })));
             TRACKED_REENTRANT_ROOTS.with(|roots| roots.set((first as usize, second as usize)));
             assert_eq!(thaw_json_track_arena_owned_root(first), first);
@@ -20797,6 +20863,7 @@ mod fused_destroy_tests {
         Value::Host(Rc::new(HostLease {
             handle,
             release: count_host,
+            error_frame: Default::default(),
         }))
     }
 
@@ -21280,6 +21347,7 @@ mod lazy_walk_tests {
                         Value::Host(Rc::new(HostLease {
                             handle: 1,
                             release: no_release,
+                            error_frame: Default::default(),
                         })),
                     ),
                     1 => add(parent, 98, Value::String("s".into())),
