@@ -1,0 +1,5 @@
+{
+  "name": "child_process sync output stays a Buffer and inherited or ignored stdio is null",
+  "expect": "matched",
+  "source": "import { spawnSync } from 'node:child_process';\nfunction main(): void {\n  const r = spawnSync('printf', ['hi']);\n  console.log(r.stdout.toString('hex'), r.stdout.toString(), r.stdout.toString('base64'));\n  const inherit = spawnSync('printf', ['out\\n'], { stdio: 'inherit' });\n  console.log(inherit.status, inherit.stdout, inherit.stderr);\n  const mixed = spawnSync('sh', ['-c', 'cat; echo err >&2'], { stdio: ['pipe', 'pipe', 'ignore'], input: 'in' });\n  console.log(mixed.stdout.toString(), mixed.stderr);\n}\n"
+}

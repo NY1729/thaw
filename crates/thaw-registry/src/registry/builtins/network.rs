@@ -115,10 +115,11 @@ Socket.prototype.off = Socket.prototype.removeListener = function(name, listener
 Socket.prototype.emit = function(name) { var key = String(name), list = (this._events[key] || []).slice(), args = Array.prototype.slice.call(arguments, 1); list.forEach(function(entry) { if (entry.once) this.off(key, entry.listener); entry.listener.apply(this, args); }, this); return list.length > 0; };
 function portNumber(value, allowZero) {
   var port = Number(value);
-  if (!Number.isInteger(port) || port < (allowZero ? 0 : 1) || port > 65535) throw new RangeError('Invalid UDP port');
+  if (!Number.isInteger(port) || port < (allowZero ? 0 : 1) || port > 65535) { var error = new RangeError('Port should be ' + (allowZero ? '>=' : '>') + ' 0 and < 65536. Received ' + (typeof value === 'string' ? "type string ('" + value + "')" : typeof value === 'number' ? 'type number (' + value + ')' : String(value)) + '.'); error.code = 'ERR_SOCKET_BAD_PORT'; throw error; }
   return port;
 }
-Socket.prototype._checkOpen = function() { if (this._closed) throw new Error('Socket is closed'); };
+function dgramError(code, message) { var error = new Error(message); error.code = code; return error; }
+Socket.prototype._checkOpen = function() { if (this._closed) throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running'); };
 function nativeError(outcome) {
   var separator = outcome.indexOf('|', 4);
   var error = new Error(outcome.substring(separator + 1));
@@ -223,7 +224,7 @@ Socket.prototype.connect = function(port, address, callback) {
   if (typeof address === 'function') { callback = address; address = undefined; }
   var number = portNumber(port, false);
   address = String(address || (this.type === 'udp6' ? '::1' : '127.0.0.1'));
-  if (this._remote) throw new Error('Socket is already connected');
+  if (this._remote) throw dgramError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
   var socket = this;
   function fail(outcome) {
     var error = nativeError(outcome);
@@ -242,16 +243,16 @@ Socket.prototype.connect = function(port, address, callback) {
 };
 Socket.prototype.disconnect = function() {
   this._checkOpen();
-  if (!this._remote) throw new Error('Socket is not connected');
+  if (!this._remote) throw dgramError('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
   var outcome = __thaw_udp_disconnect(this._handle);
   if (outcome !== 'ok') throw nativeError(outcome);
   this._remote = null;
   return this;
 };
 Socket.prototype.address = function() { if (!this._address || this._closed) throw new Error('Socket is not running'); return this._address; };
-Socket.prototype.remoteAddress = function() { if (!this._remote || this._closed) throw new Error('Socket is not connected'); return this._remote; };
+Socket.prototype.remoteAddress = function() { if (!this._remote || this._closed) throw dgramError('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected'); return this._remote; };
 Socket.prototype.close = function(callback) {
-  if (this._closed) throw new Error('Socket is closed');
+  this._checkOpen();
   this._closed = true;
   if (typeof callback === 'function') this.once('close', callback);
   if (this._receiveTimer !== null) { clearTimeout(this._receiveTimer); this._receiveTimer = null; }
@@ -318,17 +319,14 @@ function applyOrder(found, order) {
   var first = order === 'ipv4first' ? 4 : 6;
   return found.filter(function(entry) { return entry.family === first; }).concat(found.filter(function(entry) { return entry.family !== first; }));
 }
+// `localhost` asks getaddrinfo too: whether `::1` exists and comes first is the machine's hosts file's choice, as in Node.
 function hostAddresses(hostname, family) {
-  if (String(hostname).toLowerCase() === 'localhost') {
-    if (family === 4) return [{ address: '127.0.0.1', family: 4 }];
-    if (family === 6) return [{ address: '::1', family: 6 }];
-    return [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }];
-  }
   if (typeof __thaw_dns_lookup === 'function') {
     var resolved = JSON.parse(__thaw_dns_lookup(String(hostname)));
     if (resolved.ok) return resolved.addresses.filter(function(entry) { return !family || family === entry.family; });
   }
-  return [];
+  if (String(hostname).toLowerCase() !== 'localhost') return [];
+  return [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }].filter(function(entry) { return !family || family === entry.family; });
 }
 // An IP literal bypasses resolution and the family filter, exactly like getaddrinfo with AI_NUMERICHOST.
 function addresses(hostname, family) {

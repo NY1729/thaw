@@ -1,0 +1,5 @@
+{
+  "name": "dns lookup with all true and lookupService on the loopback address",
+  "expect": "matched",
+  "source": "import dns from 'node:dns';\nfunction main(): void {\n  dns.lookup('localhost', { all: true }, (error, addresses): void => {\n    console.log(error, addresses);\n    dns.lookup('localhost', (e, address, family): void => {\n      console.log(e, address, family);\n      dns.lookupService('127.0.0.1', 22, (failed, hostname, service): void => console.log(failed, hostname, service));\n    });\n  });\n}\n"
+}

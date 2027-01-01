@@ -182,6 +182,19 @@ fn stdio_for(mode: &str) -> Stdio {
     }
 }
 
+fn stdio_modes(o: &Native) -> Vec<String> {
+    match opt(o, "stdio") {
+        Some(Native::Array(a)) => a
+            .iter()
+            .map(|m| match m {
+                Native::Str(s) => s.clone(),
+                _ => "pipe".into(),
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
 /// One child output pipe: its read end, its fd for `poll(2)`, and whether it is stderr.
 #[cfg(unix)]
 struct Pipe {
@@ -326,16 +339,7 @@ pub(crate) fn spawn(cmd: &str, args: &str, options: &str) -> Result<u32, std::io
         t.next += 1;
         t.next
     });
-    let modes: Vec<String> = match opt(&o, "stdio") {
-        Some(Native::Array(a)) => a
-            .iter()
-            .map(|m| match m {
-                Native::Str(s) => s.clone(),
-                _ => "pipe".into(),
-            })
-            .collect(),
-        _ => vec![],
-    };
+    let modes = stdio_modes(&o);
     let mode = |i: usize| modes.get(i).map_or("pipe", String::as_str);
     let mut c = command(cmd, &args, &o);
     c.stdin(stdio_for(mode(0)))
@@ -589,9 +593,17 @@ pub(crate) fn sync(cmd: &str, args: &str, options: &str) -> String {
         return fail(&std::io::Error::from_raw_os_error(libc::EINVAL), "EINVAL");
     }
     let mut c = command(cmd, &args, &o);
-    c.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let modes = stdio_modes(&o);
+    let mode = |i: usize| modes.get(i).map_or("pipe", String::as_str);
+    // `input` needs a pipe whatever `stdio[0]` says.
+    let stdin_mode = if opt_str(&o, "input").is_some() {
+        "pipe"
+    } else {
+        mode(0)
+    };
+    c.stdin(stdio_for(stdin_mode))
+        .stdout(stdio_for(mode(1)))
+        .stderr(stdio_for(mode(2)));
     let sig = opt_num(&o, "killSignal").map_or(15, |n| n as i32);
     let timeout = opt_num(&o, "timeout")
         .filter(|n| *n > 0.0)
@@ -606,26 +618,36 @@ pub(crate) fn sync(cmd: &str, args: &str, options: &str) -> String {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     );
-    let out = capture(
-        child.stdout.take().expect("piped"),
-        total.clone(),
-        max,
-        over.clone(),
-    );
-    let err = capture(
-        child.stderr.take().expect("piped"),
-        total,
-        max,
-        over.clone(),
-    );
+    // A stream that is not piped has nothing to read: it is finished from the start and reported as null.
+    let inherited = || {
+        let cap = Arc::new(Capture::default());
+        cap.finished.store(true, Ordering::SeqCst);
+        cap
+    };
+    let (mut out_piped, mut err_piped) = (true, true);
+    let out = match child.stdout.take() {
+        Some(pipe) => capture(pipe, total.clone(), max, over.clone()),
+        None => {
+            out_piped = false;
+            inherited()
+        }
+    };
+    let err = match child.stderr.take() {
+        Some(pipe) => capture(pipe, total, max, over.clone()),
+        None => {
+            err_piped = false;
+            inherited()
+        }
+    };
     let input = opt_str(&o, "input").map(unhex).unwrap_or_default();
-    let mut stdin = child.stdin.take().expect("piped");
+    let stdin = child.stdin.take();
     // 0 = writing, 1 = done, 2 = the write failed (EPIPE: the child stopped reading its input)
     let writer = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let w = writer.clone();
     std::thread::spawn(move || {
+        // no pipe: nothing to write, the writer is done
         w.store(
-            if stdin.write_all(&input).is_ok() {
+            if stdin.is_none_or(|mut pipe| pipe.write_all(&input).is_ok()) {
                 1
             } else {
                 2
@@ -672,17 +694,19 @@ pub(crate) fn sync(cmd: &str, args: &str, options: &str) -> String {
         std::thread::sleep(Duration::from_millis(2));
     };
     let (code, signal) = status_parts(&status);
-    let take = |c: &Capture| {
-        hex(&std::mem::take(
-            &mut *c.data.lock().unwrap_or_else(|p| p.into_inner()),
-        ))
+    let take = |c: &Capture, piped: bool| {
+        if !piped {
+            return "null".to_string();
+        }
+        let data = std::mem::take(&mut *c.data.lock().unwrap_or_else(|p| p.into_inner()));
+        format!("\"{}\"", hex(&data))
     };
     format!(
-        "{{\"pid\":{pid},\"status\":{},\"signal\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"timedOut\":{timed_out},\"maxBufferExceeded\":{}}}",
+        "{{\"pid\":{pid},\"status\":{},\"signal\":{},\"stdout\":{},\"stderr\":{},\"timedOut\":{timed_out},\"maxBufferExceeded\":{}}}",
         num(code),
         num(signal),
-        take(&out),
-        take(&err),
+        take(&out, out_piped),
+        take(&err, err_piped),
         over.load(Ordering::SeqCst)
     )
 }
