@@ -543,6 +543,44 @@ impl<'a> FnLowerer<'a> {
         !self.scope.contains_key(&self.resolve_binding(class))
     }
 
+    /// `Math.max.apply(null, values)` is `Math.max(...values)`: `Math` functions ignore their
+    /// `this`, so a side-effect-free receiver can be dropped.
+    fn lower_math_extreme_apply(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else {
+            return Ok(None);
+        };
+        let Expr::Member(apply) = callee.as_ref() else {
+            return Ok(None);
+        };
+        let Expr::Member(function) = apply.obj.as_ref() else {
+            return Ok(None);
+        };
+        let Expr::Ident(math) = function.obj.as_ref() else {
+            return Ok(None);
+        };
+        let [this_argument, values] = call.args.as_slice() else {
+            return Ok(None);
+        };
+        if member_property_name(&apply.prop).as_deref() != Some("apply")
+            || !matches!(member_property_name(&function.prop).as_deref(), Some("min" | "max"))
+            || math.sym != *"Math"
+            || !self.is_unshadowed_class_identifier("Math")
+            || this_argument.spread.is_some()
+            || values.spread.is_some()
+            || !matches!(this_argument.expr.as_ref(), Expr::Lit(_) | Expr::Ident(_))
+        {
+            return Ok(None);
+        }
+        self.lower_call(&CallExpr {
+            span: call.span,
+            ctxt: call.ctxt,
+            callee: Callee::Expr(apply.obj.clone()),
+            args: vec![swc_ecma_ast::ExprOrSpread { spread: Some(call.span), expr: values.expr.clone() }],
+            type_args: None,
+        })
+        .map(Some)
+    }
+
     fn lower_this_parameter_call_or_apply(
         &mut self,
         call: &CallExpr,

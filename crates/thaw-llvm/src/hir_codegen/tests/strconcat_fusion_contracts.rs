@@ -342,3 +342,13 @@ fn for_of_over_an_any_array_sees_the_body_changes_like_node() {
         "12312\n12 [ 1 ]\n1\nundefined\n3\n"
     );
 }
+
+#[test]
+fn math_extreme_apply_spreads_its_array_like_node() {
+    let source = r####"function main(): void {
+  const a: any = [3, 1, 2]; const b: number[] = [4, 9];
+  console.log(Math.max.apply(null, a), Math.min.apply(Math, a), Math.max.apply(null, b), Math.min.apply(null, [7, 5]));
+}
+"####;
+    assert_eq!(compile_and_run(source, "math_extreme_apply_spreads_its_array_like_node"), "3 1 9 5\n");
+}
