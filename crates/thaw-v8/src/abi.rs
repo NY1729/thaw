@@ -171,6 +171,9 @@ pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_all_handles() -> u64 {
+    if !crate::started() {
+        return 0;
+    }
     bridge::number("releaseAll", &[]).unwrap_or(0.0) as u64
 }
 
@@ -992,6 +995,9 @@ pub extern "C" fn thaw_tjs_handle_to_console_string(value: u64) -> *const c_char
 /// A routed entry calls this before the compiled promise queue: ticks run before promise jobs, as in Node.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_drain_next_ticks() {
+    if !crate::started() {
+        return;
+    }
     crate::enter(|scope, _| {
         crate::host::run_ticks(scope);
     });

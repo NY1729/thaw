@@ -249,6 +249,8 @@ pub(crate) fn triple(name: &str, args: &[Arg]) -> Result<[u64; 3], String> {
 /// The compiled program's table of runtime functions (`thaw_tjs_register_host_symbols`).
 pub(crate) fn register_host_symbols(table: *const c_void, count: usize) {
     HOST.set((table, count));
+    // `process.uptime()` counts from here, not from the runtime's first use
+    crate::host::mark_start();
     install_hooks();
 }
 
@@ -331,6 +333,9 @@ pub(crate) fn host_symbol(name: &CStr) -> Option<*mut c_void> {
 
 /// The runtime calls this when native code waits and has nothing of its own left to run.
 extern "C" fn turn() -> u8 {
+    if crate::idle_without_runtime() {
+        return 0;
+    }
     u8::from(crate::enter(|scope, _| crate::host::loop_turn(scope)))
 }
 
