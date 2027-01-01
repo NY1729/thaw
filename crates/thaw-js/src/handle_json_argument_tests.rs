@@ -67,6 +67,7 @@ const TABLE: &[(&str, Wire)] = &[
     ("thaw_tjs_set_property_json_graph_result", Wire::Graph),
     ("thaw_tjs_set_property_graph_result", Wire::Graph),
     ("thaw_tjs_get_property_json_key_result", Wire::NativeScalar),
+    ("thaw_tjs_get_property_primitive_result", Wire::NativeScalar),
     (
         "thaw_tjs_property_predicate_json_key_result",
         Wire::NativeScalar,

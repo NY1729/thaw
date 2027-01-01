@@ -3588,6 +3588,30 @@ pub extern "C" fn thaw_tjs_get_property_result(handle: u64, name: *const c_char)
     })())
 }
 
+/// `tag` 0 is a `handle` or an `error`; the other tags (primitives, no handle) are thaw-v8's.
+#[repr(C)]
+pub struct PrimitiveResult {
+    pub tag: u8,
+    pub handle: u64,
+    pub number: f64,
+    pub error: *mut c_char,
+}
+
+/// The Json bridge's primitive read; thaw-js always answers with a handle.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_get_property_primitive_result(
+    handle: u64,
+    key_json: *const c_char,
+) -> PrimitiveResult {
+    let result = thaw_tjs_get_property_json_key_result(handle, key_json);
+    PrimitiveResult {
+        tag: 0,
+        handle: result.value,
+        number: 0.0,
+        error: result.error,
+    }
+}
+
 /// As [`thaw_tjs_get_property_result`], the key being a JSON string literal.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_get_property_json_key_result(

@@ -136,7 +136,12 @@
     const error = dom ? new DOMException(message, name) : new Type(message);
     if (error.name !== name) Object.defineProperty(error, 'name', { value: name, writable: true, configurable: true });
     if (code !== undefined) error.code = code;
-    for (const [k, v] of Object.entries(fields)) if (k[0] !== '\0') error[k] = v;
+    for (const [k, v] of Object.entries(fields)) {
+      if (k[0] === '\0') continue;
+      // `cause` crosses under a hidden key: a non-enumerable own property, as the constructor makes it
+      if (k === '\u0002cause') Object.defineProperty(error, 'cause', { value: fromJson(v, new Map()), writable: true, configurable: true });
+      else error[k] = v;
+    }
     if (fields['\0node']) __thaw_node_code(error, error.code);
     if (id >= 1) {
       natives.set(id, new WeakRef(error));

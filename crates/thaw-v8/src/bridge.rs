@@ -98,6 +98,20 @@ fn function<'s>(
     v8::Local::try_from(found).unwrap_or_else(|_| panic!("thaw-v8: the bridge has no `{name}`"))
 }
 
+/// The framed text of the exception the try-catch scope `$tc` holds.
+macro_rules! thrown {
+    ($tc:ident, $runtime:ident) => {{
+        let exception = $tc.exception().unwrap_or_else(|| v8::undefined($tc).into());
+        $tc.reset();
+        let describe = function($tc, &$runtime.bridge, "describe");
+        let this = v8::undefined($tc).into();
+        let text = describe
+            .call($tc, this, &[exception])
+            .map(|t| t.to_rust_string_lossy($tc));
+        text.unwrap_or_else(|| "JavaScript execution failed".into())
+    }};
+}
+
 /// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs and ticks
 /// the call queued wait for the event loop: compiled code still running (the main module above all) comes first.
 pub(crate) fn call<T>(
@@ -113,15 +127,7 @@ pub(crate) fn call<T>(
         let this = v8::undefined(tc).into();
         let out = match f.call(tc, this, &args) {
             Some(value) => Ok(read(tc, value)),
-            None => {
-                let exception = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
-                let describe = function(tc, &runtime.bridge, "describe");
-                let text = describe
-                    .call(tc, this, &[exception])
-                    .map(|t| t.to_rust_string_lossy(tc));
-                Err(text.unwrap_or_else(|| "JavaScript execution failed".into()))
-            }
+            None => Err(thrown!(tc, runtime)),
         };
         DEPTH.set(DEPTH.get() - 1);
         out
@@ -136,6 +142,59 @@ pub(crate) fn text(name: &str, args: &[Arg]) -> Result<String, String> {
     call(name, args, |s, v| v.to_rust_string_lossy(s))
 }
 
+/// The value a live non-zero `id` holds.
+fn handle_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    runtime: &crate::Runtime,
+    id: u64,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let index = crate::handles::slot(id)?;
+    let slots = v8::Local::new(scope, &runtime.slots);
+    let slot = v8::Local::<v8::Object>::try_from(slots.get_index(scope, index)?).ok()?;
+    let key = v8::String::new(scope, "value")?;
+    slot.get(scope, key.into())
+}
+
+/// A property read: a number, boolean, null or undefined as itself, anything else stored as a handle.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Got {
+    Number(f64),
+    Bool(bool),
+    Null,
+    Undefined,
+    Handle(Result<f64, String>),
+}
+
+/// `getPropertyKey` (bridge.js) in one entry that makes no handle for a primitive: one [[Get]], the same error
+/// text. `None` (no object behind `id`, or no string key): script reads it, and nothing has run yet.
+pub(crate) fn get_primitive(id: u64, key_json: &str) -> Option<Got> {
+    crate::enter(|scope, runtime| {
+        let value = handle_value(scope, runtime, id)?;
+        let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+        let json = v8::String::new(scope, key_json)?;
+        let key = v8::Local::<v8::String>::try_from(v8::json::parse(scope, json)?).ok()?;
+        DEPTH.set(DEPTH.get() + 1);
+        v8::tc_scope!(let tc, scope);
+        let got = match object.get(tc, key.into()) {
+            Some(v) if v.is_number() => Got::Number(v.number_value(tc).unwrap_or(f64::NAN)),
+            Some(v) if v.is_boolean() => Got::Bool(v.is_true()),
+            Some(v) if v.is_null() => Got::Null,
+            Some(v) if v.is_undefined() => Got::Undefined,
+            Some(v) => {
+                let store = function(tc, &runtime.bridge, "store");
+                let this = v8::undefined(tc).into();
+                Got::Handle(match store.call(tc, this, &[v]) {
+                    Some(id) => Ok(id.number_value(tc).unwrap_or(0.0)),
+                    None => Err(thrown!(tc, runtime)),
+                })
+            }
+            None => Got::Handle(Err(thrown!(tc, runtime))),
+        };
+        DEPTH.set(DEPTH.get() - 1);
+        Some(got)
+    })
+}
+
 /// `query` (bridge.js) for the operations that run no script, read straight off the value: compiled code asks
 /// several of them per element of an `any`. `None`: script answers.
 pub(crate) fn query_fast(id: u64, operation: u8) -> Option<String> {
@@ -146,11 +205,7 @@ pub(crate) fn query_fast(id: u64, operation: u8) -> Option<String> {
         let value: v8::Local<v8::Value> = if id == 0 {
             v8::undefined(scope).into()
         } else {
-            let index = crate::handles::slot(id)?;
-            let slots = v8::Local::new(scope, &runtime.slots);
-            let slot = v8::Local::<v8::Object>::try_from(slots.get_index(scope, index)?).ok()?;
-            let key = v8::String::new(scope, "value")?;
-            slot.get(scope, key.into())?
+            handle_value(scope, runtime, id)?
         };
         let flag = |b: bool| Some(if b { "1" } else { "0" }.to_string());
         match operation {

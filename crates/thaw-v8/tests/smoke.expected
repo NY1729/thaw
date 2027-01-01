@@ -31,6 +31,7 @@ named,false,WritableStream,true,function
 36
 [object Array] a 2
 { c: Named { v: 1 } }
+s 0
 object function object true
 6 7 undefinedx,y,z
 ERR_SCRIPT_EXECUTION_TIMEOUT

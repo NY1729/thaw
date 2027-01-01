@@ -80,6 +80,7 @@ const TABLE: &[(&str, Policy)] = &[
     ("thaw_tjs_exception_native_token", Policy::Lenient),
     ("thaw_tjs_get_property_exact_result", Policy::Lenient),
     ("thaw_tjs_get_property_json_key_result", Policy::Lenient),
+    ("thaw_tjs_get_property_primitive_result", Policy::Lenient),
     ("thaw_tjs_get_property_result", Policy::Lenient),
     ("thaw_tjs_handle_is_plain_data", Policy::Lenient),
     ("thaw_tjs_handle_to_console_string", Policy::Lenient),

@@ -1,7 +1,7 @@
 //! The exported C ABI. Layouts match thaw-js (`thaw_tjs_*` in its `host.rs`); the behaviour is in `bridge.rs`
 //! and `js/bridge.js`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -243,6 +243,47 @@ pub unsafe extern "C" fn thaw_tjs_get_property_json_key_result(
         "getPropertyKey",
         &[id(value), Arg::Text(&key)],
     ))
+}
+
+/// `tag`: 0 an owned `handle` (or `error`), 1 number, 2 boolean (`number` is 0 or 1), 3 null, 4 undefined.
+#[repr(C)]
+pub struct PrimitiveResult {
+    pub tag: u8,
+    pub handle: u64,
+    pub number: f64,
+    pub error: *mut c_char,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_get_property_primitive_result(
+    value: u64,
+    key: *const c_char,
+) -> PrimitiveResult {
+    let primitive = |tag, number| PrimitiveResult {
+        tag,
+        handle: 0,
+        number,
+        error: ptr::null_mut(),
+    };
+    let stored = |result: HandleResult| PrimitiveResult {
+        tag: 0,
+        handle: result.value,
+        number: 0.0,
+        error: result.error,
+    };
+    // SAFETY: null or NUL-terminated.
+    let fast = (!key.is_null())
+        .then(|| unsafe { CStr::from_ptr(key) }.to_str().ok())
+        .flatten()
+        .and_then(|key| bridge::get_primitive(value, key));
+    match fast {
+        Some(bridge::Got::Number(number)) => primitive(1, number),
+        Some(bridge::Got::Bool(flag)) => primitive(2, f64::from(u8::from(flag))),
+        Some(bridge::Got::Null) => primitive(3, 0.0),
+        Some(bridge::Got::Undefined) => primitive(4, 0.0),
+        Some(bridge::Got::Handle(result)) => stored(handle(result)),
+        None => stored(unsafe { thaw_tjs_get_property_json_key_result(value, key) }),
+    }
 }
 
 #[no_mangle]
