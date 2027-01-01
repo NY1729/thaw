@@ -528,11 +528,11 @@ impl<'a> FnLowerer<'a> {
                     let mut call = call.clone();
                     if let (Some(types), [_, initial]) = (&call.type_args, call.args.as_mut_slice()) {
                         if let ([accumulator], None) = (types.params.as_slice(), initial.spread) {
-                            initial.expr = Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                            *initial.expr = Expr::TsAs(swc_ecma_ast::TsAsExpr {
                                 span: call.span,
                                 expr: initial.expr.clone(),
                                 type_ann: accumulator.clone(),
-                            }));
+                            });
                         }
                     }
                     let call = &call;
