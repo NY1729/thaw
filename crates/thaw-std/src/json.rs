@@ -13947,6 +13947,18 @@ pub extern "C" fn thaw_json_map_or_set_entries(value: *mut Value) -> *mut Value 
     leak((**entries).clone())
 }
 
+/// What a `for...of` loop indexes: a live engine array stays itself, so the loop reads `length` and each
+/// element as its body changes them; anything else is as `thaw_json_map_or_set_entries`.
+#[no_mangle]
+pub extern "C" fn thaw_json_for_of_values(value: *mut Value) -> *mut Value {
+    if let Value::Host(lease) = unsafe { &*value } {
+        if host_query(lease, 4).as_deref() == Some("1") {
+            return leak(unsafe { &*value }.clone());
+        }
+    }
+    thaw_json_map_or_set_entries(value)
+}
+
 /// `Map.prototype.get`/`.has` (and `Set.prototype.has`) on an `any`-
 /// typed receiver -- a linear scan over the unwrapped entries/values
 /// array, comparing keys with `thaw_json_object_is`'s own SameValue
