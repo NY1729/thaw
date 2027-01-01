@@ -26,6 +26,8 @@ n=2,node,true,SIGUSR2,string
 true InvalidCharacterError
 TypeError
 object
+1060 1060 1060
+true
 named,false,WritableStream,true,function
 147e82faca64a021f4af180c2acbeaa8be6a43478105110702869e353cda8c46
 36

@@ -134,6 +134,11 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
             thaw_js!("web/process_members.js").to_string(),
         ),
         ("websocket.js", wrapped(thaw_js!("web/websocket.js"))),
+        // node:test `mock.timers`, over base.js's timers
+        (
+            "test_mock_timers.js",
+            wrapped(thaw_js!("web/test_mock_timers.js")),
+        ),
         ("iterators.js", iterators),
         ("iterator_from.js", from.to_string()),
         ("util_types.js", types),
