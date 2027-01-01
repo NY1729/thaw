@@ -296,6 +296,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_async_timeout_fires_while_the_loop_polls_a_socket() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        super::load(&format!(
+            "globalThis.seen = [];
+             const server = +__thaw_net_listen('127.0.0.1', {port}).split(':')[1];
+             const watch = __thaw_net_watch('listener', server, () => seen.push('socket'), true);
+             const cell = new Int32Array(new SharedArrayBuffer(4));
+             Atomics.waitAsync(cell, 0, 0, 50).value.then((v) => {{ seen.push(v); __thaw_net_unwatch(watch); }});"
+        ))
+        .unwrap();
+        // wakes the poll should the timeout not: a failure instead of a hang
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        });
+        assert_eq!(super::run_event_loop(), 0);
+        super::load("if (seen.join() !== 'timed-out') throw new Error(seen.join());").unwrap();
+    }
+
+    #[test]
     fn websocket_handshake_hash_is_sha1() {
         super::load(
             "const out = new Uint8Array(20); __thaw_hash('sha1', new TextEncoder().encode('a'.repeat(64) + 'bc'), out);

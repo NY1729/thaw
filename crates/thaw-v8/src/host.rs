@@ -627,7 +627,6 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
     // script jobs queue native continuations and those settle script promises: until all queues are empty
     let servers = loop {
         // what V8 posted to this thread (a finished compile, a notified `Atomics.waitAsync`) settles its promise here
-        // ponytail: a `waitAsync` timeout is only seen when the loop next wakes; bound the sleep if that matters
         while v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), scope, false) {}
         drain(scope);
         // compiled `http` servers are served here too: the client they answer may be a script socket
