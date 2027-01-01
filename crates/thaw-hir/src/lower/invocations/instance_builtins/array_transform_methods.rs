@@ -524,6 +524,18 @@ impl<'a> FnLowerer<'a> {
                     );
                 }
                 if matches!(property.sym.as_ref(), "reduce" | "reduceRight") {
+                    // `reduce<T>(f, init)` types the initial value too, not only the callback: read it as `init as T`.
+                    let mut call = call.clone();
+                    if let (Some(types), [_, initial]) = (&call.type_args, call.args.as_mut_slice()) {
+                        if let ([accumulator], None) = (types.params.as_slice(), initial.spread) {
+                            *initial.expr = Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                                span: call.span,
+                                expr: initial.expr.clone(),
+                                type_ann: accumulator.clone(),
+                            });
+                        }
+                    }
+                    let call = &call;
                     let sparse_callback = self.expression_may_be_sparse_array(&member.obj);
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
                     let array_type = self.infer_expr_type(&receiver)?;
