@@ -715,10 +715,7 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 // ponytail: a text scan, so comments count and computed names (`globalThis["cry" + "pto"]`) do not; drop entries as
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 9] = [
-        "atob", "btoa", "performance", "Performance", "PerformanceObserver",
-        "navigator", "Navigator", "ShadowRealm", "WebSocket",
-    ];
+    const WORDS: [&str; 1] = ["ShadowRealm"];
     const PROCESS: [&str; 29] = [
         "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
         "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "initgroups", "kill",
@@ -785,6 +782,8 @@ fn default_engine_needs_to_see_every_script() {
     assert_eq!(v8_gap_name("process.umask()"), Some("umask"));
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
     assert_eq!(v8_gap_name("await WebAssembly.compileStreaming(response)"), None);
+    assert_eq!(v8_gap_name("atob(a); performance.now(); navigator.language; new WebSocket(u)"), None);
+    assert_eq!(v8_gap_name("new ShadowRealm()"), Some("ShadowRealm"));
 }
 
 /// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
