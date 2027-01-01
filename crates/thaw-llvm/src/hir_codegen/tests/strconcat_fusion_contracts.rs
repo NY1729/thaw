@@ -478,3 +478,21 @@ fn a_rejected_error_keeps_its_identity_and_properties_like_node() {
         "true 5 m\ntrue 5\n5\n7 E1\n"
     );
 }
+
+#[test]
+fn an_unannotated_catch_parameter_keeps_the_thrown_class_like_node() {
+    let source = r####"class NotFound extends Error { code = 404; }
+class Other extends Error { other = 1; }
+async function h(): Promise<void> { throw new NotFound("n"); }
+async function main(): Promise<void> {
+  await h().catch((x) => console.log(x instanceof NotFound, x instanceof Other, x instanceof Error));
+  await Promise.reject(new TypeError("t")).catch((x) => console.log(x instanceof NotFound, x instanceof TypeError));
+  await h().then(() => {}, (x) => console.log(x instanceof NotFound));
+  await Promise.reject("text").catch((x) => console.log(x instanceof Error));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "an_unannotated_catch_parameter_keeps_the_thrown_class_like_node"),
+        "true false true\nfalse true\ntrue\nfalse\n"
+    );
+}

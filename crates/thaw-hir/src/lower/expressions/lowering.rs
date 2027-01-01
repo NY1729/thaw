@@ -2346,8 +2346,22 @@ impl<'a> FnLowerer<'a> {
                             }
                             _ => {}
                         }
-                    let value = self.lower_expr(&bin.left)?;
-                    let value_type = self.infer_expr_type(&value)?;
+                    let mut value = self.lower_expr(&bin.left)?;
+                    let mut value_type = self.infer_expr_type(&value)?;
+                    // A `.catch` parameter reads as text; a thrown class instance travels beside it, so
+                    // test the same carrier `catch (e)` does.
+                    if extends_error_family && value_type == HirType::Str {
+                        if let HirExpr::Var(name) = &value {
+                            if self.promise_catch_bindings.contains(name)
+                                || self.promise_catch_parameter.as_deref().is_some_and(
+                                    |parameter| self.resolve_binding(parameter) == *name,
+                                )
+                            {
+                                value = self.promise_rejection_carrier(&name.clone());
+                                value_type = crate::caught_exception_carrier_type();
+                            }
+                        }
+                    }
                     // `x instanceof C` on an optional / nullable value: absent is never an instance;
                     // a present one is tested through its payload.
                     if let HirType::Optional(inner) | HirType::Nullable(inner) | HirType::Nullish(inner) = &value_type {
