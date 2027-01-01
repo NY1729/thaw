@@ -27,6 +27,36 @@ fn process_builtin_polyfill_actually_runs_through_thaw_js() {
 }
 
 #[test]
+fn a_failing_test_is_reported_and_sets_the_exit_code() {
+    let dir = temp_registry("builtin_test_failure_report");
+    fs::write(
+        dir.join("index.js"),
+        r#"var test = require('node:test');
+module.exports = async function () {
+  var log = console.log, output = [];
+  console.log = function (text) { output.push(text); };
+  test('passes', function () {});
+  await test('fails', function () { throw new Error('boom'); });
+  await new Promise(function (resolve) { setTimeout(resolve, 20); });
+  console.log = log;
+  var code = process.exitCode;
+  process.exitCode = 0;
+  return [code, output.join('\n')];
+};"#,
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_test_failure_report_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    assert_eq!(
+        run_js(&bundle),
+        r#"[1,"TAP version 13\nok 1 - passes\nnot ok 2 - fails\n  ---\n  error: |-\n    boom\n  ...\n1..2\n# pass 1\n# fail 1\n# skipped 0\n# todo 0"]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn async_describe_keeps_declaration_scope_across_await() {
     let dir = temp_registry("builtin_test_async_describe");
     fs::write(
