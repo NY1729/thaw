@@ -370,3 +370,17 @@ function main(): void { console.log(find([1, 2, 3])); }
         "closed\nclosed\nclosed\nclosed\n11!\n"
     );
 }
+
+#[test]
+fn nested_functions_returning_any_closures_build_like_node() {
+    let source = r####"function main(): void {
+  function memo(f: (n: number) => any): (n: number) => any { const c: any = {}; return (n: number): any => { if (!(n in c)) c[n] = f(n); return c[n]; }; }
+  const sq = memo((n) => n * n); console.log(sq(3), sq(3));
+  function make(): () => any { return (): any => ({ a: 1 }); }
+  console.log(make()());
+  function pick(x: any): (y: any) => any { return (y: any): any => [x, y]; }
+  console.log(pick(1)("b"));
+}
+"####;
+    assert_eq!(compile_and_run(source, "nested_functions_returning_any_closures_build_like_node"), "9 9\n{ a: 1 }\n[ 1, 'b' ]\n");
+}
