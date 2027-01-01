@@ -372,6 +372,22 @@ function main(): void { console.log(find([1, 2, 3])); }
 }
 
 #[test]
+fn promise_all_takes_any_elements_like_node() {
+    let source = r####"async function main(): Promise<void> {
+  const o: any = { n: 1 }; const p: any = Promise.resolve(7); const q: Promise<number> = Promise.resolve(3);
+  const r: any = await Promise.all([o, 2, Promise.resolve(o)]); console.log(r, r[0] === r[2], r[0] === o);
+  console.log(await Promise.all([p, q, o.n]), await Promise.all([o.n, o]));
+  console.log(await Promise.allSettled([o, p]));
+  await Promise.all([o, Promise.reject(new Error("x"))]).catch((e: any) => console.log(e.message));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "promise_all_takes_any_elements_like_node"),
+        "[ { n: 1 }, 2, { n: 1 } ] true true\n[ 7, 3, 1 ] [ 1, { n: 1 } ]\n[\n  { status: 'fulfilled', value: { n: 1 } },\n  { status: 'fulfilled', value: 7 }\n]\nx\n"
+    );
+}
+
+#[test]
 fn nested_functions_returning_any_closures_build_like_node() {
     let source = r####"function main(): void {
   function memo(f: (n: number) => any): (n: number) => any { const c: any = {}; return (n: number): any => { if (!(n in c)) c[n] = f(n); return c[n]; }; }
