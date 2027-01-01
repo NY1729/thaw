@@ -532,6 +532,24 @@ function main(): void {
 }
 
 #[test]
+fn a_promise_of_any_array_resolves_with_an_array_like_node() {
+    let source = r####"async function main(): Promise<void> {
+  const a: any[] = await new Promise<any[]>((resolve) => { resolve(["a", "b"]); });
+  console.log(a.length, a[0]);
+  const c = await new Promise<any[]>((resolve) => { const x: any = 7; resolve([x]); });
+  console.log(c);
+  const d = await new Promise<any[]>((resolve) => { const list: any[] = []; list.push(1); resolve(list); });
+  console.log(await new Promise<any[]>((resolve) => { resolve([{ k: 1 }, [true]]); }));
+  console.log(d);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "a_promise_of_any_array_resolves_with_an_array_like_node"),
+        "2 a\n[ 7 ]\n[ { k: 1 }, [ true ] ]\n[ 1 ]\n"
+    );
+}
+
+#[test]
 fn a_caught_error_passed_as_any_has_the_shape_of_an_error_like_node() {
     let source = r####"class NotFound extends Error { code = 404; }
 function show(e: any): void {

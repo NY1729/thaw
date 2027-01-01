@@ -58,12 +58,10 @@ mod sys {
         unsafe { libc::kill(pid as libc::pid_t, sig) }
     }
 }
-/// What `net.rs` asks of TLS when the build has none.
-mod tls {
-    pub(crate) fn socket_option(_: u32, _: &str, _: bool, _: u32) -> Option<std::io::Result<()>> {
-        None
-    }
-}
+#[path = "../../thaw-js/src/tls.rs"]
+#[allow(dead_code)]
+mod tls;
+mod tls_natives;
 
 use std::sync::Once;
 

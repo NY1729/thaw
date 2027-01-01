@@ -124,6 +124,8 @@ mod tls;
 #[cfg(not(feature = "tls"))]
 #[path = "tls_off.rs"]
 mod tls;
+#[cfg(feature = "tls")]
+mod tls_bindings;
 mod typed;
 mod weak;
 pub(crate) use typed::TypedKey;
@@ -2573,7 +2575,8 @@ impl Interp {
             crate::mem_trace::mem_trace_report("zlib");
             #[cfg(feature = "sqlite")]
             sqlite::install(&mut it);
-            tls::install(&mut it);
+            #[cfg(feature = "tls")]
+            tls_bindings::install(&mut it);
             crate::mem_trace::mem_trace_report("tls");
             it.install_fs_host();
             web_dom_exception::install(&mut it);
