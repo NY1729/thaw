@@ -444,6 +444,11 @@ pub unsafe extern "C" fn thaw_array_presence_fill(
     if end <= start {
         return presence;
     }
+    // Every element now holds a value, so the array is dense again: no mask, and compiled code keeps
+    // its inline element access (`new Array(n).fill(x)`).
+    if state == 1 && start == 0 && end >= length {
+        return std::ptr::null_mut();
+    }
     if presence.is_null() {
         presence = unsafe { thaw_array_presence_set_state(presence, length, start, state) };
     }
