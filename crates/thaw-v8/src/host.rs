@@ -400,6 +400,7 @@ pub(crate) fn install(scope: Scope) {
             r.set_bool(os::fd_is_tty(fd));
         }
     );
+    crate::process::install(scope);
     crate::sockets::install(scope);
     crate::node::install(scope);
 }

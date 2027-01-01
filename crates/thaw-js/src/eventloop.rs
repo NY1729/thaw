@@ -299,40 +299,7 @@ impl Rt {
     }
 }
 
-/// Node's `process.kill` signal names with their Linux numbers (the Node `process.kill` signal table).
-#[cfg(unix)]
-const PROCESS_SIGNALS: &[(&str, i32)] = &[
-    ("SIGHUP", libc::SIGHUP),
-    ("SIGINT", libc::SIGINT),
-    ("SIGQUIT", libc::SIGQUIT),
-    ("SIGABRT", libc::SIGABRT),
-    ("SIGKILL", libc::SIGKILL),
-    ("SIGUSR1", libc::SIGUSR1),
-    ("SIGSEGV", libc::SIGSEGV),
-    ("SIGUSR2", libc::SIGUSR2),
-    ("SIGPIPE", libc::SIGPIPE),
-    ("SIGALRM", libc::SIGALRM),
-    ("SIGTERM", libc::SIGTERM),
-    ("SIGCHLD", libc::SIGCHLD),
-    ("SIGCONT", libc::SIGCONT),
-    ("SIGSTOP", libc::SIGSTOP),
-    ("SIGTSTP", libc::SIGTSTP),
-];
-
-/// Windows (libuv) signal numbers; only SIGINT, SIGTERM, SIGABRT and SIGSEGV can be hooked through the CRT.
-#[cfg(windows)]
-const PROCESS_SIGNALS: &[(&str, i32)] = &[
-    ("SIGHUP", 1),
-    ("SIGINT", libc::SIGINT),
-    ("SIGQUIT", 3),
-    ("SIGILL", 4),
-    ("SIGABRT", libc::SIGABRT),
-    ("SIGFPE", 8),
-    ("SIGKILL", 9),
-    ("SIGSEGV", libc::SIGSEGV),
-    ("SIGTERM", libc::SIGTERM),
-    ("SIGBREAK", 21),
-];
+use crate::os_native::PROCESS_SIGNALS;
 
 /// Signals whose default action cannot (or must not) be replaced by a listener.
 fn signal_not_hookable(sig: i32) -> bool {

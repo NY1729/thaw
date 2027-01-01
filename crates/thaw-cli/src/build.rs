@@ -716,12 +716,7 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
     const WORDS: [&str; 1] = ["ShadowRealm"];
-    const PROCESS: [&str; 29] = [
-        "_debugProcess", "_linkedBinding", "_rawDebug", "_tickCallback", "abort", "argv0", "binding", "debugPort", "dlopen",
-        "domain", "execve", "finalization", "getgroups", "hasUncaughtExceptionCaptureCallback", "initgroups", "kill",
-        "loadEnvFile", "mainModule", "moduleLoadList", "reallyExit", "setUncaughtExceptionCaptureCallback", "setegid",
-        "seteuid", "setgid", "setgroups", "setuid", "stdin", "title", "umask",
-    ];
+    const PROCESS: [&str; 4] = ["dlopen", "execve", "finalization", "stdin"];
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let words: std::collections::HashSet<&str> = text.split(|c| !ident(c)).collect();
     WORDS.into_iter().find(|word| words.contains(word)).or_else(|| {
@@ -779,7 +774,8 @@ fn default_engine_needs_to_see_every_script() {
         assert!(v8_unseen_script(unseen), "{unseen}");
     }
     assert_eq!(v8_gap_name("loadScript(`crypto.randomUUID()`)"), None);
-    assert_eq!(v8_gap_name("process.umask()"), Some("umask"));
+    assert_eq!(v8_gap_name("process.stdin.on()"), Some("stdin"));
+    assert_eq!(v8_gap_name("process.umask()"), None);
     assert_eq!(v8_gap_name("process.env.A; cryptography()"), None);
     assert_eq!(v8_gap_name("await WebAssembly.compileStreaming(response)"), None);
     assert_eq!(v8_gap_name("atob(a); performance.now(); navigator.language; new WebSocket(u)"), None);

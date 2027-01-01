@@ -293,6 +293,20 @@ console.log(String(callDynamic("webGlobals", JSON.parse("[]"))));
 const histogram = createHistogram();
 histogram.record(5);
 console.log(atob(btoa("perf_hooks")), typeof hooksPerformance.now(), histogram.count);
+// process members that reach the operating system
+loadScript(`
+  globalThis.members = () => {
+    const code = (f) => { try { f(); } catch (e) { return e.code; } };
+    const mask = process.umask(), old = process.umask("027"), now = process.umask(mask);
+    process.on("SIGUSR2", (name) => console.log("signal", name));
+    process.kill(process.pid, "SIGUSR2");
+    return [old === mask, now === 0o27, process.kill(process.pid, 0), code(() => process.kill(process.pid, "NOPE")),
+      process.getgroups().length > 0, code(() => process.setuid(0)) ?? "root", process.title, process.argv0.length > 0,
+      process.moduleLoadList.length > 0, process.hasUncaughtExceptionCaptureCallback(),
+      code(() => process.loadEnvFile("/nonexistent/.env")), code(() => process.binding("fs")) ?? "threw"].join();
+  };
+`);
+console.log(String(callDynamic("members", JSON.parse("[]"))));
 // node:vm: a sandbox is its context's global object, and a run can be limited
 const sandbox: any = JSON.parse('{"x": 2}');
 vm.createContext(sandbox);
