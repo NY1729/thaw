@@ -70,6 +70,10 @@ impl<'ctx> HirCompiler<'ctx> {
             .any(|block| {
                 std::iter::successors(block.get_first_instruction(), |i| i.get_next_instruction())
                     .any(|instruction| {
+                        // the `length` of a null string only throws
+                        if block.get_name().to_bytes().starts_with(b"string_length_type_error") {
+                            return false;
+                        }
                         if instruction.get_opcode() != InstructionOpcode::Call {
                             return false;
                         }
@@ -82,9 +86,12 @@ impl<'ctx> HirCompiler<'ctx> {
                         };
                         callee.is_none_or(|callee| {
                             let name = callee.get_name().to_string_lossy();
-                            // these only read: the out-of-range arm of an inline `number[]` read
+                            // these only read and allocate nothing in the arena: the out-of-range arm
+                            // of an inline `number[]` read, `s.length` and `s.charCodeAt(i)`
                             name != "thaw_arena_poll"
                                 && name != "thaw_array_read_ptr_num"
+                                && name != "thaw_string_length"
+                                && name != "thaw_string_char_code_at"
                                 && !name.starts_with("llvm.")
                         })
                     })

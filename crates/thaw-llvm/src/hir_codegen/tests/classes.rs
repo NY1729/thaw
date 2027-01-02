@@ -4022,8 +4022,9 @@ fn arena_polls_stay_only_where_no_runtime_frame_can_sit_below() {
     let source = r#"
         function fill(n: number): number { const a: number[] = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }
         function spin(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i % 7; return s; }
+        function scan(s: string): number { let c = 0; for (let i = 0; i < s.length; i++) if (s[i] === "e" || s.charCodeAt(i) === 111) c++; return c; }
         function main(): void {
-            console.log(fill(3) + spin(4));
+            console.log(fill(3) + spin(4) + scan("one"));
             const cb = (n: number): number => { const a: number[] = []; for (let i = 0; i < n; i++) a.push(i); return a.length; };
             console.log([1, 2].map(cb).length);
         }
@@ -4043,6 +4044,7 @@ fn arena_polls_stay_only_where_no_runtime_frame_can_sit_below() {
     };
     assert_eq!(polls("fill("), 1, "{ir}");
     assert_eq!(polls("spin("), 0, "no call in the loop: nothing to reclaim");
+    assert_eq!(polls("scan("), 0, "reading a string allocates nothing");
     assert_eq!(ir.matches("call void @thaw_arena_poll()").count(), 1, "a callback can sit below a runtime frame:\n{ir}");
     assert!(ir.contains("call void @thaw_arena_enable_safepoints()"));
 }
