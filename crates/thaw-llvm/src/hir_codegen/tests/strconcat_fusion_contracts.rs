@@ -814,3 +814,27 @@ fn an_enum_declared_inside_a_function_works() {
     "#;
     assert_eq!(compile_and_run(source, "local_enum"), "Red:0 Blue:6 off true\n");
 }
+
+#[test]
+fn a_for_of_item_of_an_array_parameter_fills_a_number_slot() {
+    let source = r#"
+        function* each(xs: number[]): Generator<number> {
+            for (const x of xs) { yield x; }
+        }
+        function f(xs: number[]): number[] {
+            const out: number[] = [];
+            for (const x of xs) {
+                const y: number = x;
+                const o: { v: number } = { v: x };
+                let z = 0;
+                z = x;
+                out.push(y, o.v, z);
+            }
+            return out;
+        }
+        function main(): void {
+            console.log(f([5]), [...each([6, 7])]);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "for_of_param_item_into_number"), "[ 5, 5, 5 ] [ 6, 7 ]\n");
+}
