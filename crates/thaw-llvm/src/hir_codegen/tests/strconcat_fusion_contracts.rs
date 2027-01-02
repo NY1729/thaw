@@ -797,3 +797,22 @@ fn a_generic_function_declared_inside_a_function_is_specialized() {
     "#;
     assert_eq!(compile_and_run(source, "nested_generic_function"), "5 b\n3 1 5\n");
 }
+
+#[test]
+fn a_throw_nested_in_an_async_function_without_await_rejects() {
+    let source = r#"
+        async function load(s: string): Promise<number> {
+            if (s === "x") { throw new Error("bad " + s); }
+            for (let i = 0; i < 2; i++) { if (s === "y") throw new Error("loop"); }
+            return 1;
+        }
+        async function main(): Promise<void> {
+            const a = load("x"), b = load("y"), c = load("z");
+            console.log("made");
+            try { await a; } catch (e) { console.log((e as Error).message); }
+            try { await b; } catch (e) { console.log((e as Error).message); }
+            console.log(await c);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "async_nested_throw_rejects"), "made\nbad x\nloop\n1\n");
+}

@@ -1232,9 +1232,14 @@ impl<'ctx> HirCompiler<'ctx> {
                 )?;
                 return Ok(AsyncBlockExit::Rejected);
             }
-            // A native `try` (no await inside) in a resumed segment has no enclosing catch target: a
-            // throw out of its catch/finally body must reject the completion, not escape the resume.
-            let try_escape = if synchronous_catch.is_none() && matches!(stmt, HirStmt::Try(..)) {
+            // A compound statement (no await inside) has no enclosing catch target here: a throw out
+            // of an `if`/loop body or a native `try`'s catch/finally must reject the completion, not
+            // reach the caller or escape the resume.
+            let try_escape = if synchronous_catch.is_none()
+                && matches!(
+                    stmt,
+                    HirStmt::If(..) | HirStmt::While(..) | HirStmt::Finally(..) | HirStmt::Try(..)
+                ) {
                 let block = self.context.append_basic_block(self.current_function(), "async_try_escape");
                 self.push_catch_target(block);
                 Some(block)
