@@ -574,6 +574,17 @@ async function main(): Promise<void> {
 }
 
 #[test]
+fn arrows_in_typed_map_entries_take_their_parameter_types() {
+    let source = r#"
+        function main(): void {
+            const m = new Map<string, (n: number) => number>([["d", (n) => n * 2], ["s", (n) => n * n]]);
+            console.log(m.get("d")!(3), m.get("s")!(3));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "typed_map_entry_arrows"), "6 9\n");
+}
+
+#[test]
 fn a_caught_error_passed_as_any_keeps_its_class_like_node() {
     let source = r####"class NotFound extends Error { code = 404; }
 class Other extends Error { other = 1; }
