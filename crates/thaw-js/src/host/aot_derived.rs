@@ -9,7 +9,8 @@
 //!    - `name`, `layout`: C strings; `layout` is the layout text of the MOST DERIVED AOT class `C` (the string
 //!      `thaw_tjs_intern_native_object` takes), used as the interning key of `(aot_ptr, layout)`.
 //!    - `names[i]` (C string), `kinds[i]` (u8), `fns[i]` (handle of a JS function) for `i < count`. Kinds: 0 method,
-//!      1 getter, 2 setter (on `C'.prototype`); 3 static method, 4 static getter, 5 static setter (own on `C'`).
+//!      1 getter, 2 setter (on `C'.prototype`); 3 static method, 4 static getter, 5 static setter (own on `C'`);
+//!      6 / 7 the constructor `new C'(..)` written in JS runs (7: arguments packed into one array).
 //!      A getter and a setter of one name merge into one accessor. Each `fns[i]` is a callback made by
 //!      `thaw_tjs_register_native_method_callback_graph` (receiver = declared parameter 0); the handles are not
 //!      consumed (release them after the call).
@@ -307,9 +308,16 @@ fn type_error(it: &mut Interp, message: &str) -> HostError {
 }
 
 const FACTORY: &str = r#"(function (Base, name, members) {
-  const C = class extends Base {};
+  const ctor = members.find((member) => member[0] >= 6);
+  const C = ctor === undefined ? class extends Base {} : class extends Base {
+    constructor(...args) {
+      if (new.target !== C) { super(...args); return; }
+      return ctor[0] === 7 ? ctor[2](args) : ctor[2](...args);
+    }
+  };
   Object.defineProperty(C, 'name', { value: name, configurable: true });
   for (const [kind, key, fn] of members) {
+    if (kind >= 6) continue;
     const target = kind >= 3 ? C : C.prototype;
     const k = kind % 3;
     if (k === 0) {
@@ -353,7 +361,7 @@ pub unsafe extern "C" fn thaw_tjs_register_aot_class(
         let layout = cstr(layout).ok_or("register_aot_class requires a layout")?;
         let mut callables = Vec::new();
         for (kind, key, handle) in members {
-            if kind > 5 {
+            if kind > 7 {
                 return Err(format!("register_aot_class: bad member kind {kind}"));
             }
             let (_, f) = slot(handle).ok_or_else(|| stale_handle(handle))?;
