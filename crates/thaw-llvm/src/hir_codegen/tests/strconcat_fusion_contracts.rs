@@ -799,6 +799,23 @@ fn a_generic_function_declared_inside_a_function_is_specialized() {
 }
 
 #[test]
+fn an_enum_declared_inside_a_function_works() {
+    let source = r#"
+        function pick(n: number): string {
+            enum Color { Red, Green = 5, Blue }
+            const c: Color = n === 0 ? Color.Red : Color.Blue;
+            return Color[c] + ":" + c;
+        }
+        function main(): void {
+            enum Mode { On = "on", Off = "off" }
+            const m: Mode = Mode.Off;
+            console.log(pick(0), pick(1), m, m === Mode.Off);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "local_enum"), "Red:0 Blue:6 off true\n");
+}
+
+#[test]
 fn a_throw_nested_in_an_async_function_without_await_rejects() {
     let source = r#"
         async function load(s: string): Promise<number> {
