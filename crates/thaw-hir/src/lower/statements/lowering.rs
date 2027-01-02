@@ -1906,6 +1906,22 @@ impl<'a> FnLowerer<'a> {
                     ident: Some(fn_decl.ident.clone()),
                     function: fn_decl.function.clone(),
                 };
+                // A generic one is a template specialized at each call, like `const f = function <T>..`.
+                if fn_decl.function.type_params.is_some() {
+                    let sp = fn_decl.function.span;
+                    return self.lower_var_decl(&VarDecl {
+                        span: sp,
+                        ctxt: swc_common::SyntaxContext::empty(),
+                        kind: VarDeclKind::Const,
+                        declare: false,
+                        decls: vec![swc_ecma_ast::VarDeclarator {
+                            span: sp,
+                            name: Pat::Ident(swc_ecma_ast::BindingIdent { id: fn_decl.ident.clone(), type_ann: None }),
+                            init: Some(Box::new(Expr::Fn(expression))),
+                            definite: false,
+                        }],
+                    });
+                }
                 if let Some((hir_name, ty, value)) =
                     self.lower_recursive_function_expression(&name, &expression, None, false)?
                 {
