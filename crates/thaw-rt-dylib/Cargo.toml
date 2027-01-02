@@ -29,5 +29,7 @@ default = []
 thaw-js = ["dep:thaw-js"]
 # The same image with V8 as the engine instead (`--engine=v8`); never together with `thaw-js` (same C ABI).
 v8 = ["dep:thaw-v8"]
+# The V8 image for a program that uses node:sqlite.
+v8-sqlite = ["v8", "thaw-v8/sqlite"]
 # The `intl` variant (`libthaw_rt_intl.so.1`): adds the thaw-intl natives and the baked CLDR data.
 intl = ["dep:thaw-intl", "thaw-js?/intl"]

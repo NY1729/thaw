@@ -36,6 +36,8 @@ mod net;
 #[allow(dead_code)]
 mod os_native;
 mod sockets;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 #[path = "../../thaw-js/src/stdin_native.rs"]
 #[allow(dead_code)]
 mod stdin_native;
@@ -164,6 +166,8 @@ impl Runtime {
             run(scope, include_str!("../js/wasm_streaming.js")).expect("wasm_streaming.js");
             host::install(scope);
             crypto::install(scope);
+            #[cfg(feature = "sqlite")]
+            sqlite::install(scope);
             async_hooks::install(scope);
             bridge::install(scope);
             vm::install(scope);

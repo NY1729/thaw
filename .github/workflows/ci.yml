@@ -229,8 +229,8 @@ jobs:
           echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
       - name: Clippy and unit tests
         run: |
-          cargo clippy --release -p thaw-v8 --all-targets -- -D warnings
-          cargo test --release -p thaw-v8
+          cargo clippy --release -p thaw-v8 --all-targets --features sqlite -- -D warnings
+          cargo test --release -p thaw-v8 --features sqlite
       - name: Build and run a program on V8
         run: |
           cargo build --release -p thaw-cli
@@ -263,6 +263,8 @@ jobs:
           $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/bundle/smoke" --engine=v8 --bundle
           test -f "$RUNNER_TEMP/bundle/libthaw_rt_v8.so.1"
           "$RUNNER_TEMP/bundle/smoke" | diff crates/thaw-v8/tests/smoke.expected -
+          # node:sqlite on V8
+          cargo test --release -p thaw-cli --test node_sqlite_v8
           # unsupported combinations are refused, not silently built on another engine
           if THAW_ENGINE=nope $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
           grep -F -e 'unknown engine' "$RUNNER_TEMP/rejected.log"

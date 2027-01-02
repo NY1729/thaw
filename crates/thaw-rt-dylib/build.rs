@@ -36,6 +36,9 @@ fn main() {
         hasher.update(std::fs::read(manifest_dir.join("exports-js.txt")).unwrap());
     } else if std::env::var_os("CARGO_FEATURE_V8").is_some() {
         hasher.update(b"variant=js;engine=v8\n");
+        if std::env::var_os("CARGO_FEATURE_V8_SQLITE").is_some() {
+            hasher.update(b"sqlite=1\n");
+        }
     } else {
         hasher.update(b"variant=core;engine=none\n");
     }
@@ -52,7 +55,7 @@ fn main() {
     }
     if std::env::var_os("CARGO_FEATURE_V8").is_some() {
         // thaw-v8 includes thaw-js's preludes
-        dirs.extend(["thaw-v8", "thaw-js"]);
+        dirs.extend(["thaw-v8", "thaw-js", "thaw-sqlite"]);
     }
     if intl {
         dirs.extend(["thaw-intl", "thaw-icu-data"]);

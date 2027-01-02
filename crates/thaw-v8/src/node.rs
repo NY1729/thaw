@@ -330,6 +330,7 @@ mod tests {
         // not natives: the builtins and bundles define these themselves (globals, locals, method names, markers);
         // thaw-js only names them too
         "__thaw_",
+        "__thaw_sqlite_",
         "__thaw_adopt_socket",
         "__thaw_bundle_builtin_names",
         "__thaw_bundle_cjs_export_names",
@@ -405,13 +406,16 @@ mod tests {
         names(&crates.join("thaw-js/src"), &mut thaw_js);
         names(&crates.join("thaw-registry/src/registry"), &mut builtins);
         names(&crates.join("thaw-node-builtins/src"), &mut builtins);
+        // `sqlite` is a cargo feature: its natives are checked when it is on
+        let mut elsewhere = vec!["needs-thaw-js", "tls"];
+        if !cfg!(feature = "sqlite") {
+            elsewhere.push("sqlite");
+        }
         let uncovered: Vec<&String> = builtins
             .intersection(&thaw_js)
             .filter(|name| {
                 let features = thaw_bridge::required_runtime_features(name);
-                !["needs-thaw-js", "sqlite", "tls"]
-                    .iter()
-                    .any(|f| features.contains(f))
+                !elsewhere.iter().any(|f| features.contains(f))
                     && !V8_MAY_LACK.contains(&name.as_str())
             })
             .collect();
