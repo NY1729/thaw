@@ -72,6 +72,7 @@ mod heap_limit;
 mod heapsnap;
 mod hexcodec;
 mod hints;
+mod hpack;
 mod lazy_body;
 use lazy_body::{
     lazy_bodies_on, lazy_body_in, lazy_stmts, lazy_verify_on, parse_lazy_body, verify_lazy_body,

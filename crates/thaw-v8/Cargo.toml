@@ -52,6 +52,8 @@ signature = { version = "2" }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 pbkdf2 = { version = "0.12" }
 base64 = "0.22"
+# thaw-js's hpack.rs
+httlib-huffman = "0.3.4"
 # thaw-js's tls.rs
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0"
