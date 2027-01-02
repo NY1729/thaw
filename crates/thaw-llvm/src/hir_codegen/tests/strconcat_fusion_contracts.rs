@@ -437,6 +437,16 @@ fn group_by_takes_any_items_and_keys_like_node() {
 }
 
 #[test]
+fn a_record_constraint_accepts_a_plain_object() {
+    let source = r#"
+        function size<E extends Record<string, unknown>>(e: E): number { return Object.keys(e).length; }
+        function sum<N extends Record<string, number>>(n: N): number { return Object.values(n).length; }
+        function main(): void { console.log(size({ a: 1, b: "x" }), sum({ c: 2 })); }
+    "#;
+    assert_eq!(compile_and_run(source, "record_constraint_object"), "2 1\n");
+}
+
+#[test]
 fn borrowed_array_mutators_and_rest_apply_match_node() {
     let source = r####"function all(...xs: any[]) { return xs.length + ":" + xs.join("|"); }
 function first(a: number, ...rest: number[]) { return a * 100 + rest.length; }
