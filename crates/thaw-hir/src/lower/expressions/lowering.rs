@@ -7232,6 +7232,19 @@ impl<'a> FnLowerer<'a> {
                 return self.lower_expr(expr);
             }
         }
+        // `const fs: ((n: number) => number)[] = [(n) => n + 1]`: the element type types the arrows.
+        if let (Expr::Array(array), Some(HirType::Array(element))) = (expr, expected) {
+            if matches!(element.as_ref(), HirType::Function(..) | HirType::CallableFunction(..))
+                && array.elems.iter().all(|item| item.as_ref().is_some_and(|item| item.spread.is_none()))
+            {
+                let mut elements = Vec::with_capacity(array.elems.len());
+                for item in array.elems.iter().flatten() {
+                    let value = self.lower_expr_with_expected_type(&item.expr, Some(element))?;
+                    elements.push(self.coerce_to_declared(element, value)?);
+                }
+                return Ok(HirExpr::ArrayLit(elements));
+            }
+        }
         if matches!(expected, Some(HirType::Json | HirType::JsValue | HirType::Dynamic)) {
             if let Some(lowered) = self.lower_implicit_any_callback(expr) {
                 return lowered;
