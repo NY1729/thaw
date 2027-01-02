@@ -1972,6 +1972,9 @@ impl<'a> FnLowerer<'a> {
             }
 
             Expr::Bin(bin) => {
+                if let Some(compared) = self.lower_character_comparison(bin)? {
+                    return Ok(compared);
+                }
                 // `instance.constructor === Class`: the instance's exact class.
                 if matches!(
                     bin.op,
