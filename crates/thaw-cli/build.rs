@@ -54,6 +54,7 @@ fn main() {
         "crates/thaw-jit",
         "crates/thaw-js",
         "crates/thaw-v8",
+        "crates/thaw-sqlite",
         "crates/thaw-parser",
         "crates/thaw-rt-dylib",
         "crates/thaw-napi",

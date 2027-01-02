@@ -1715,8 +1715,8 @@ fn build_with_native_mode_routed(
     let needs_intl = runtime_features.contains("intl") || compiler.uses_intl();
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
     let forced = forced_engine()?;
-    // What of the program thaw-v8 cannot run. It always has zlib, brotli, zstd and TLS.
-    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd", "wasm", "tls"].contains(f)).collect();
+    // What of the program thaw-v8 cannot run. It always has zlib, brotli, zstd and TLS, and SQLite when asked for.
+    let mut v8_lacks: Vec<&str> = runtime_features.iter().copied().filter(|f| !["intl", "zlib", "brotli", "zstd", "wasm", "tls", "sqlite"].contains(f)).collect();
     let v8 = match forced {
         Some(v8) => v8,
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
@@ -1776,15 +1776,17 @@ fn build_with_native_mode_routed(
             }
         }
     };
-    // Asked for by name: V8 lacks some of thaw-js's optional groups (sqlite, ...); a program that only carries the
+    // Asked for by name: V8 lacks some of thaw-js's features; a program that only carries the
     // code, as most servers do, still runs, and one that calls it fails there.
     if v8 && compiler.uses_thaw_js() {
         if !v8_lacks.is_empty() {
             eprintln!("thaw: --engine=v8: not available yet, calls into them will fail: {}", v8_lacks.join(", "));
         }
-        runtime_features.retain(|f| *f == "intl");
+        runtime_features.retain(|f| *f == "intl" || *f == "sqlite");
     }
-    let other_features = runtime_features.iter().any(|f| *f != "intl");
+    // `node:sqlite` on V8 has its own image and archive (thaw-v8's `sqlite` feature).
+    let v8_sqlite = v8 && compiler.uses_thaw_js() && runtime_features.contains("sqlite");
+    let other_features = runtime_features.iter().any(|f| *f != "intl" && !(v8_sqlite && *f == "sqlite"));
     // V8 is ~50 MB: a V8 program links it as a shared library unless `--static` asks otherwise.
     let shared_rt = shared_rt || (v8 && compiler.uses_thaw_js() && !static_link);
     let rt_variant = if shared_rt && !static_link && !uses_napi && lib_mode.is_none() {
@@ -1856,7 +1858,11 @@ fn build_with_native_mode_routed(
     // thaw-js backs `loadScript`/`callDynamic` (docs/design/bridge.md
     // section 7). It is built and
     // linked only when LLVM found a call into that host.
-    let shared_rt_lib = rt_variant.map(|variant| build_rt_shared_library(shared_rt_js.then_some(if v8 { "v8" } else { "thaw-js" }), variant)).transpose()?;
+    let shared_rt_lib = rt_variant.map(|variant| build_rt_shared_library(shared_rt_js.then_some(match (v8, v8_sqlite) {
+        (true, true) => "v8-sqlite",
+        (true, false) => "v8",
+        _ => "thaw-js",
+    }), variant)).transpose()?;
     let static_rt_libs = match shared_rt_lib {
         Some(_) => None,
         None => {
@@ -1898,7 +1904,9 @@ fn build_with_native_mode_routed(
     thaw_js_features.extend(gates);
     let thaw_js_lib = (compiler.uses_thaw_js() && !shared_rt_js)
         .then(|| {
-            if v8 {
+            if v8_sqlite {
+                build_staticlib_with_features("thaw-v8", &["zstd", "tls", "sqlite"])
+            } else if v8 {
                 build_staticlib("thaw-v8")
             } else if default_build {
                 build_staticlib("thaw-js")
@@ -3195,7 +3203,7 @@ fn build_rt_shared_library(engine: Option<&str>, variant: RtVariant) -> Result<P
     }
     // the V8 image has the same C ABI but must never be picked up in place of the thaw-js one
     let soname = match engine {
-        Some("v8") => variant.soname().replacen("libthaw_rt", "libthaw_rt_v8", 1),
+        Some("v8" | "v8-sqlite") => variant.soname().replacen("libthaw_rt", "libthaw_rt_v8", 1),
         _ => variant.soname().to_string(),
     };
     let soname = soname.as_str();

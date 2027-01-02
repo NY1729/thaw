@@ -102,7 +102,8 @@ function cellOf(value, label) {
     case 'string':
       // SQLite binds text up to its first NUL (node:sqlite does the same)
       var nul = value.indexOf('\u0000');
-      return nul === -1 ? value : value.slice(0, nul);
+      // a lone surrogate is U+FFFD in UTF-8, as Node binds it (and the wire's JSON parser needs whole pairs)
+      return (nul === -1 ? value : value.slice(0, nul)).toWellFormed();
     case 'bigint':
       if (value < MIN_I64 || value > MAX_I64) throw fail(TypeError, 'ERR_INVALID_ARG_VALUE', 'BigInt value is too large to bind.');
       return { i: value.toString() };
