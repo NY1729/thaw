@@ -530,7 +530,7 @@ fn tls_client_verifies_custom_ca_and_exchanges_encrypted_bytes() {
     );
     assert_eq!(
         result,
-        r#"[["connect","secureConnect","data:pong","end","close:false"],true,null,true,"h2","TLSv1.3","TLSv1.3",4,4,3,"TLSv1.2",true,true,true,"localhost","localhost","thaw-client",true,true,true,"accepted",false,"UNABLE_TO_VERIFY_LEAF_SIGNATURE"]"#
+        r#"[["connect","secureConnect","data:pong","end","close:false"],true,null,true,"h2","TLSv1.3","TLSv1.3",4,4,3,"TLSv1.2",true,true,true,"localhost","localhost","thaw-client",true,true,true,"accepted",false,"DEPTH_ZERO_SELF_SIGNED_CERT"]"#
     );
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
