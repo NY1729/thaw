@@ -14,6 +14,7 @@ import * as asyncHooks from "node:async_hooks";
 import v8 from "node:v8";
 import { createServer as createHttp2Server, connect as connectHttp2 } from "node:http2";
 import { performance as hooksPerformance, createHistogram } from "node:perf_hooks";
+import { Worker, MessageChannel } from "node:worker_threads";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
@@ -181,9 +182,29 @@ function fetchOverHttp() {
           console.log(packed.status, await packed.text());
           web.close();
           secure.close();
+          runWorker();
         });
       }).end();
     });
+  });
+}
+// node:worker_threads: an eval worker on its own isolate shares memory, takes a port and is terminated
+function runWorker() {
+  const shared = new SharedArrayBuffer(8);
+  const channel = new MessageChannel();
+  const worker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    Atomics.store(new Int32Array(workerData.shared), 0, 42);
+    console.log('in worker', require('node:path').join('a', 'b'));
+    workerData.port.postMessage('via port');
+    parentPort.on('message', () => {});
+  `, { eval: true, stdout: true, workerData: { shared, port: channel.port2 }, transferList: [channel.port2] });
+  let captured = "";
+  worker.stdout.on("data", (chunk) => { captured += String(chunk); });
+  channel.port1.on("message", async (message) => {
+    const code = await worker.terminate();
+    console.log(String(message), Atomics.load(new Int32Array(shared), 0), String(code), captured.trim());
+    channel.port1.close();
   });
 }
 // sockets: a server and a client in one program, served by the event loop

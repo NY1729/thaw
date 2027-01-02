@@ -108,6 +108,14 @@ macro_rules! natives {
 
 pub(crate) use natives;
 
+/// Drops what the loop holds of a worker's isolate, while that isolate is alive.
+pub(crate) fn forget() {
+    TIMERS.take();
+    WATCHES.take();
+    REJECTED.take();
+    HANDLED.take();
+}
+
 pub(crate) fn mark_start() {
     STARTED.with(|_| {});
 }
@@ -333,8 +341,12 @@ pub(crate) fn install(scope: Scope) {
         }
         "__write" => |s, a, r| {
             let text = a.get(1).to_rust_string_lossy(s);
+            let fd = num(s, &a, 0);
+            if crate::workers::capture(if fd == 2 { 2 } else { 1 }, text.as_bytes()) {
+                return;
+            }
             // flushed per call: compiled code writes to the same descriptors
-            if num(s, &a, 0) == 2 {
+            if fd == 2 {
                 let _ = std::io::stderr().write_all(text.as_bytes());
             } else {
                 let mut out = std::io::stdout();
@@ -343,6 +355,9 @@ pub(crate) fn install(scope: Scope) {
         }
         "__exit" => |s, a, r| {
             let code = a.get(0).number_value(s).unwrap_or(0.0) as i32;
+            if crate::workers::exit(s, code) {
+                return;
+            }
             let _ = std::io::stdout().flush();
             std::process::exit(code);
         }
@@ -407,6 +422,7 @@ pub(crate) fn install(scope: Scope) {
     crate::process::install(scope);
     crate::sockets::install(scope);
     crate::node::install(scope);
+    crate::workers::install(scope);
 }
 
 /// Whether a ref'd timer or socket is still waiting.
@@ -414,8 +430,9 @@ pub(crate) fn pending() -> bool {
     TIMERS.with(|t| t.borrow().by_id.values().any(|t| t.refed))
         || WATCHES.with(|w| w.borrow().1.iter().any(|w| w.refed))
         || crate::bridge::pending_native()
-        || crate::zlib::active_for(crate::node::REALM)
+        || crate::zlib::active_for(crate::node::realm())
         || crate::child::active()
+        || crate::workers::active()
         || v8_tasks()
 }
 
@@ -424,10 +441,17 @@ fn v8_tasks() -> bool {
     crate::started() && crate::enter(|scope, _| scope.has_pending_background_tasks())
 }
 
-/// Records an uncaught error: it is printed and ends the loop with status 1.
-fn uncaught(text: &str) {
-    eprintln!("Uncaught {text}");
+/// Records an uncaught error: it is printed (a worker's goes to its parent) and ends the loop with status 1.
+fn uncaught(scope: Scope, value: v8::Local<v8::Value>, text: &str) {
+    if !crate::workers::uncaught(scope, value) {
+        eprintln!("Uncaught {text}");
+    }
     EXIT.set(Some(1));
+}
+
+/// The status `process.exit` or an uncaught error set.
+pub(crate) fn exit_code() -> Option<i32> {
+    EXIT.get()
 }
 
 /// Runs the queued `process.nextTick` callbacks; whether there were any.
@@ -451,7 +475,12 @@ pub(crate) fn run_ticks(scope: Scope) -> bool {
 }
 
 /// A throw out of a loop callback: `uncaughtException` listeners take it, else it ends the program.
-fn thrown_in_loop(tc: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>) {
+pub(crate) fn thrown_in_loop(tc: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>) {
+    // a terminated worker unwinding is not an error
+    if crate::workers::interrupted() {
+        tc.reset();
+        return;
+    }
     let why = tc
         .stack_trace()
         .or_else(|| tc.exception())
@@ -467,11 +496,13 @@ fn thrown_in_loop(tc: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>) {
     let origin = v8::String::new(tc, "uncaughtException").unwrap();
     match emit.and_then(|f| f.call(tc, global.into(), &[exception, origin.into()])) {
         Some(handled) if handled.boolean_value(tc) => {}
-        Some(_) => uncaught(&why),
+        Some(_) => uncaught(tc, exception, &why),
         // the listener threw
         None => {
             let why = tc.exception().map(|e| e.to_rust_string_lossy(tc));
-            uncaught(&why.unwrap_or_default());
+            let exception = tc.exception().unwrap_or(exception);
+            tc.reset();
+            uncaught(tc, exception, &why.unwrap_or_default());
             EXIT.set(Some(7));
         }
     }
@@ -580,7 +611,7 @@ fn report_rejections(scope: Scope) -> bool {
                     .filter(|s| s.is_string())
                     .unwrap_or(left);
                 let text = stack.to_rust_string_lossy(tc);
-                uncaught(&text);
+                uncaught(tc, left, &text);
             }
             Some(_) => {}
             // a listener threw
@@ -613,7 +644,7 @@ fn turn(scope: Scope, run: &v8::Global<v8::Function>) {
 }
 
 /// The global `name`, when it is a function.
-fn global_function(scope: Scope, name: &str) -> Option<v8::Global<v8::Function>> {
+pub(crate) fn global_function(scope: Scope, name: &str) -> Option<v8::Global<v8::Function>> {
     v8::scope!(let inner, scope);
     let global = inner.get_current_context().global(inner);
     let key = v8::String::new(inner, name)?;
@@ -637,12 +668,18 @@ fn wait_io(timeout: Option<Duration>) -> Vec<(v8::Global<v8::Function>, v8::Glob
             .collect()
     });
     // a hooked signal ends the sleep too (`deliver_signals` reads the pipe); it does not keep the program alive
-    let idle = fds.is_empty();
-    fds.extend(crate::process::wake_fd().map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }));
+    // another thread's message ends the sleep too, and a live worker is something to sleep for
+    let idle = fds.is_empty() && !crate::workers::active();
+    fds.extend(
+        crate::process::wake_fd()
+            .into_iter()
+            .chain(crate::workers::wake_fd())
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }),
+    );
     let timeout = if idle {
         Some(timeout.unwrap_or_default())
     } else {
@@ -660,6 +697,7 @@ fn wait_io(timeout: Option<Duration>) -> Vec<(v8::Global<v8::Function>, v8::Glob
     if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } <= 0 {
         return Vec::new();
     }
+    crate::workers::drain_wake();
     WATCHES.with(|w| {
         let watches = &mut w.borrow_mut().1;
         let mut ready = fds.iter();
@@ -708,6 +746,9 @@ fn deliver_signals(scope: Scope) {
 /// One round of the loop: the ready sockets, then one due timer (so sockets are polled between timers). `false`
 /// when nothing ref'd is left or an error ended the program.
 pub(crate) fn loop_turn(scope: Scope) -> bool {
+    if crate::workers::interrupted() {
+        return false;
+    }
     // script jobs queue native continuations and those settle script promises: until all queues are empty
     let servers = loop {
         // what V8 posted to this thread (a finished compile, a notified `Atomics.waitAsync`) settles its promise here
@@ -722,7 +763,12 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
             return false;
         }
     };
-    if EXIT.get().is_some() || crate::bridge::native_failed() || !(servers || pending()) {
+    let delivered = crate::workers::dispatch(scope);
+    if crate::workers::interrupted()
+        || EXIT.get().is_some()
+        || crate::bridge::native_failed()
+        || !(servers || delivered || pending())
+    {
         return false;
     }
     let next = TIMERS.with(|t| t.borrow().order.keys().next().map(|k| k.0));
@@ -734,7 +780,14 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
         }));
     }
     // a zlib job's thread, a child process and V8's compile threads wake no fd here: look again shortly
-    let jobs = crate::zlib::active_for(crate::node::REALM) || crate::child::active();
+    if crate::workers::watches_shared_memory() {
+        let tick = Duration::from_millis(5);
+        wait = Some(wait.map_or(tick, |w| w.min(tick)));
+    }
+    if delivered {
+        wait = Some(Duration::ZERO);
+    }
+    let jobs = crate::zlib::active_for(crate::node::realm()) || crate::child::active();
     if jobs || v8_tasks() {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
@@ -776,11 +829,7 @@ pub(crate) fn run_loop(scope: Scope) -> i32 {
         if pending() || crate::bridge::native_work_pending() || crate::bridge::native_failed() {
             return 0;
         }
-        // `beforeExit`, again for as long as its listeners bring the loop back to life
-        if let Some(emit) = global_function(scope, "__thaw_before_exit_event") {
-            turn(scope, &emit);
-        }
-        drain(scope);
+        before_exit(scope);
         if !(pending() || crate::bridge::native_work_pending()) {
             break;
         }
@@ -788,8 +837,16 @@ pub(crate) fn run_loop(scope: Scope) -> i32 {
     exit_event(scope)
 }
 
+/// `beforeExit`, again for as long as its listeners bring the loop back to life.
+pub(crate) fn before_exit(scope: Scope) {
+    if let Some(emit) = global_function(scope, "__thaw_before_exit_event") {
+        turn(scope, &emit);
+    }
+    drain(scope);
+}
+
 /// Emits `process`'s `exit` (once) and returns the program's status.
-fn exit_event(scope: Scope) -> i32 {
+pub(crate) fn exit_event(scope: Scope) -> i32 {
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
     let key = v8::String::new(tc, "__thaw_exit_event").unwrap();
@@ -802,11 +859,16 @@ fn exit_event(scope: Scope) -> i32 {
     match run.call(tc, global.into(), &[]) {
         Some(status) => status.int32_value(tc).unwrap_or(0),
         None => {
+            if crate::workers::interrupted() {
+                return 1;
+            }
             let why = tc
                 .stack_trace()
                 .or_else(|| tc.exception())
                 .map(|e| e.to_rust_string_lossy(tc));
-            uncaught(&why.unwrap_or_default());
+            let exception = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            tc.reset();
+            uncaught(tc, exception, &why.unwrap_or_default());
             EXIT.take().unwrap_or(1)
         }
     }

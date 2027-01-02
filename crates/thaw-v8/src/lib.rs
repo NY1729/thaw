@@ -20,6 +20,7 @@ mod process;
 mod vm;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod vmem;
+mod workers;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/dns.rs"]
 mod dns;
@@ -72,8 +73,8 @@ use std::sync::Once;
 /// The preludes, already run (build.rs). Empty in a cross build.
 static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preludes.snapshot"));
 
-/// One isolate and context per thread. Never disposed: tearing V8 down from a thread-local destructor at process
-/// exit is not safe.
+/// One isolate and context per thread. Never disposed from a thread-local destructor: tearing V8 down at process
+/// exit is not safe. A worker thread disposes its own before it ends (`dispose`).
 struct Runtime {
     isolate: *mut v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
@@ -89,6 +90,15 @@ thread_local! {
 /// This thread's runtime, built on first use.
 fn runtime() -> &'static Runtime {
     RUNTIME.with(|cell| *cell.get_or_init(|| Box::leak(Box::new(Runtime::new()))))
+}
+
+/// Disposes a worker thread's isolate, its last use of the engine. The `Global`s still held by thread-locals
+/// check for a disposed isolate and do nothing.
+fn dispose() {
+    let isolate = runtime().isolate;
+    host::forget();
+    // SAFETY: `Runtime::new` boxed it, no scope on it is live, and nothing on this thread enters it again.
+    drop(unsafe { Box::from_raw(isolate) });
 }
 
 /// Whether this thread's runtime exists. Every compiled program that links the engine makes the lifecycle calls
@@ -126,7 +136,11 @@ impl Runtime {
             // SAFETY: SIG_IGN installs no handler.
             unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         });
-        let params = v8::CreateParams::default();
+        let mut params = v8::CreateParams::default();
+        let limit = workers::HEAP_LIMIT.get();
+        if limit > 0 {
+            params = params.heap_limits(0, limit);
+        }
         let mut isolate = v8::Isolate::new(if SNAPSHOT.is_empty() {
             params
         } else {

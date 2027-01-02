@@ -119,6 +119,16 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         ("performance.js", wrapped(thaw_js!("web/performance.js"))),
         ("navigator.js", wrapped(thaw_js!("web/navigator.js"))),
         ("messaging.js", wrapped(thaw_js!("web/messaging.js"))),
+        // as thaw-js installs them: the wire of a message, the stdio shim, then `node:worker_threads`
+        (
+            "worker_stream.js",
+            thaw_js!("web/worker_stream.js").to_string(),
+        ),
+        ("worker_wire.js", wrapped(thaw_js!("web/worker_wire.js"))),
+        (
+            "worker_threads.js",
+            thaw_js!("web/worker_threads.js").to_string(),
+        ),
         ("abort.js", thaw_js!("web/abort.js").to_string()),
         ("blob.js", thaw_js!("web/blob.js").to_string()),
         ("headers.js", include_str!("../js/headers.js").to_string()),

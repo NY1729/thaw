@@ -365,6 +365,11 @@
   // the realm `fetch` (thaw-js's web/fetch.js) takes its HTTP client from the linked node:http / node:https bundles
   globalThis.__thaw_fetch_transport = (name) => packages.get(`node:${name}`);
   const register = (name, bundle) => {
+    // the prelude's module (the bundle is thaw-js's plain-script form of it)
+    if (name === 'node:worker_threads') {
+      packages.set(name, globalThis.__thaw_worker_side_exports || globalThis.__thaw_worker_threads_exports);
+      return;
+    }
     const module = { exports: {} };
     // Packages (the bundled node:* modules above all) deliver I/O with `queueMicrotask`; compiled code reached from
     // there may wait synchronously, which inside a microtask never ends. Theirs goes to the host's tick queue.
@@ -376,6 +381,23 @@
     // Node's `process` is an EventEmitter: link its prototype once the program has the class
     const emitter = (name === 'events' || name === 'node:events') && module.exports?.EventEmitter;
     if (emitter) Object.setPrototypeOf(Object.getPrototypeOf(process), emitter.prototype);
+  };
+  // the global `require` of an `eval` worker: `worker_threads`, then the `node:*` bundles the program carries
+  const workerRequire = (load) => {
+    const side = globalThis.__thaw_worker_side_exports;
+    globalThis.require = (name) => {
+      const text = String(name);
+      const key = `node:${text.replace(/^node:/, '')}`;
+      if (key === 'node:worker_threads') return side;
+      if (!packages.has(key)) {
+        const bundle = load(key);
+        if (bundle !== undefined) register(key, bundle);
+      }
+      if (packages.has(key)) return packages.get(key);
+      const builtin = text.startsWith('node:');
+      throw Object.assign(new Error(builtin ? `No such built-in module: ${text}` : `Cannot find module '${text}'`),
+        { code: builtin ? 'ERR_UNKNOWN_BUILTIN_MODULE' : 'MODULE_NOT_FOUND' });
+    };
   };
   const walk = (from, path) => {
     let self, at = from;
@@ -958,7 +980,7 @@
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
     ...aot,
-    slots, describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
+    slots, describe, classCall, store, reclaim, release, releaseAll, register, workerRequire, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
       if (typeof f !== 'function') throw new TypeError(name + ' is not a function');

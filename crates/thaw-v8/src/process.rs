@@ -37,7 +37,11 @@ fn listen(name: &str, on: bool) {
     let Some(&(_, sig)) = PROCESS_SIGNALS.iter().find(|(n, _)| *n == name) else {
         return;
     };
-    if signal_not_hookable(sig) || (LISTENED.get() & (1 << sig) != 0) == on {
+    // signals reach the main thread only
+    if crate::workers::is_worker()
+        || signal_not_hookable(sig)
+        || (LISTENED.get() & (1 << sig) != 0) == on
+    {
         return;
     }
     if on {
@@ -208,6 +212,9 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_abort" => |s, a, r| { std::process::abort(); }
         "__thaw_really_exit" => |s, a, r| {
             let code = a.get(0).number_value(s).unwrap_or(0.0);
+            if crate::workers::exit(s, if code.is_finite() { code as i32 } else { 0 }) {
+                return;
+            }
             let _ = std::io::stdout().flush();
             std::process::exit(if code.is_finite() { code as i32 } else { 0 });
         }
