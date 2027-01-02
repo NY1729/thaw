@@ -820,8 +820,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         b.build_conditional_branch(ok, range_bb, slow_bb).map_err(e)?;
         b.position_at_end(range_bb);
-        let idx = b.build_float_to_unsigned_int(index, i64_type, "inl_idx").map_err(e)?;
-        let back = b.build_unsigned_int_to_float(idx, f64_type, "inl_back").map_err(e)?;
+        // the range is checked above, and signed conversions are far cheaper than unsigned ones on x86-64
+        let idx = b.build_float_to_signed_int(index, i64_type, "inl_idx").map_err(e)?;
+        let back = b.build_signed_int_to_float(idx, f64_type, "inl_back").map_err(e)?;
         let integral = b.build_float_compare(FloatPredicate::OEQ, back, index, "inl_int").map_err(e)?;
         let length = b.build_load(i64_type, data, "inl_len").map_err(e)?.into_int_value();
         let below = b.build_int_compare(IntPredicate::ULT, idx, length, "inl_below").map_err(e)?;

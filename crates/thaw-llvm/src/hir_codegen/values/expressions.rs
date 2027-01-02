@@ -579,7 +579,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder
                     .build_store(elem_ptr, val)
                     .map_err(|e| e.to_string())?;
-                let index = self.builder.build_float_to_unsigned_int(index, self.context.i64_type(), "array_write_index")
+                let index = self.builder.build_float_to_signed_int(index, self.context.i64_type(), "array_write_index")
                     .map_err(|error| error.to_string())?;
                 let presence = self.compile_array_presence(handle)?;
                 let mark_bb = self.context.append_basic_block(self.current_function(), "array_mark_present");
