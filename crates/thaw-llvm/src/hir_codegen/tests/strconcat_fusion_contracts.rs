@@ -782,3 +782,18 @@ fn a_ternary_of_two_classes_fills_an_interface_slot() {
     "#;
     assert_eq!(compile_and_run(source, "ternary_interface"), "0,3,4,27 12 27 25\n");
 }
+
+#[test]
+fn a_generic_function_declared_inside_a_function_is_specialized() {
+    let source = r#"
+        function main(): void {
+            console.log(id(5), id("b"));
+            function id<T>(x: T): T { return x; }
+            function count<T>(xs: T[], i: number): number { return i < xs.length ? 1 + count(xs, i + 1) : 0; }
+            const k = 3;
+            function plus<T>(x: T) { return [x, x].length + k; }
+            console.log(count([1, 2, 3], 0), count(["q"], 0), plus(true));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "nested_generic_function"), "5 b\n3 1 5\n");
+}
