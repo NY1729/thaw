@@ -5750,7 +5750,13 @@ impl<'a> FnLowerer<'a> {
                                     )),
                                 ));
                             };
-                            let mut entries = self.lower_expr(&argument.expr)?;
+                            let pairs = explicit_types.as_ref().map(|(key, value)| {
+                                HirType::Array(Box::new(HirType::Tuple(vec![key.clone(), value.clone()])))
+                            });
+                            let pairs = pairs.filter(|_| {
+                                matches!(&explicit_types, Some((_, HirType::Function(..) | HirType::CallableFunction(..))))
+                            });
+                            let mut entries = self.lower_expr_with_expected_type(&argument.expr, pairs.as_ref())?;
                             entries = self.native_collection_entries(entries)?;
                             let actual_type = self.infer_expr_type(&entries)?;
                             // `[[1, 2], [3, 4]]` infers `number[][]`; a literal of
@@ -7241,15 +7247,32 @@ impl<'a> FnLowerer<'a> {
                 return self.lower_expr(expr);
             }
         }
-        // `const fs: ((n: number) => number)[] = [(n) => n + 1]`: the element type types the arrows.
-        if let (Expr::Array(array), Some(HirType::Array(element))) = (expr, expected) {
-            if matches!(element.as_ref(), HirType::Function(..) | HirType::CallableFunction(..))
-                && array.elems.iter().all(|item| item.as_ref().is_some_and(|item| item.spread.is_none()))
-            {
+        // `const fs: ((n: number) => number)[] = [(n) => n + 1]` (also the `[key, fn]` pairs of a
+        // typed `Map`): the declared element types type the arrows.
+        fn holds_function(ty: &HirType) -> bool {
+            match ty {
+                HirType::Function(..) | HirType::CallableFunction(..) => true,
+                HirType::Array(element) => holds_function(element),
+                HirType::Tuple(elements) => elements.iter().any(holds_function),
+                _ => false,
+            }
+        }
+        if let (Expr::Array(array), Some(expected)) = (expr, expected) {
+            let items: Option<Vec<&HirType>> = match expected {
+                HirType::Array(element) => Some(vec![element.as_ref(); array.elems.len()]),
+                HirType::Tuple(elements) if elements.len() == array.elems.len() => {
+                    Some(elements.iter().collect())
+                }
+                _ => None,
+            };
+            if let Some(items) = items.filter(|_| {
+                holds_function(expected)
+                    && array.elems.iter().all(|item| item.as_ref().is_some_and(|item| item.spread.is_none()))
+            }) {
                 let mut elements = Vec::with_capacity(array.elems.len());
-                for item in array.elems.iter().flatten() {
-                    let value = self.lower_expr_with_expected_type(&item.expr, Some(element))?;
-                    elements.push(self.coerce_to_declared(element, value)?);
+                for (item, ty) in array.elems.iter().flatten().zip(items) {
+                    let value = self.lower_expr_with_expected_type(&item.expr, Some(ty))?;
+                    elements.push(self.coerce_to_declared(ty, value)?);
                 }
                 return Ok(HirExpr::ArrayLit(elements));
             }
