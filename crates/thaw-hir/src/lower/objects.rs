@@ -6286,6 +6286,39 @@ impl<'a> FnLowerer<'a> {
                 member(kind, &name, thunk);
             }
         }
+        // `new C'(..)` written in JS (`http.createServer({ ServerResponse: C })`) runs the AOT constructor:
+        // kind 6 forwards the arguments, kind 7 packs them into the constructor's rest array.
+        // ponytail: other parameter types keep the base-only construction; marshal them when a program needs it.
+        let constructor = class_constructor_symbol(class_name);
+        if let Some(signature) = self.signatures.get(&constructor).cloned().filter(|signature| {
+            !signature.abstract_class_constructor
+                && signature.params.iter().all(|ty| match ty {
+                    HirType::F64 | HirType::Str | HirType::Bool | HirType::Json | HirType::JsValue => true,
+                    HirType::Array(element) => signature.native_rest.is_some() && **element == HirType::Json,
+                    _ => false,
+                })
+        }) {
+            let mut params = Vec::new();
+            let mut args = Vec::new();
+            for (index, ty) in signature.params.iter().enumerate() {
+                let arg = format!("__thaw_aot_ctor_arg_{}_{}", self.next_binding, index);
+                self.scope.insert(arg.clone(), ty.clone());
+                args.push(HirExpr::Var(arg.clone()));
+                params.push(HirParam { name: arg, ty: ty.clone() });
+            }
+            self.next_binding += 1;
+            let call = HirExpr::Call(Box::new(HirExpr::Var(constructor)), args);
+            let thunk = HirExpr::Call(
+                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
+                vec![HirExpr::Lambda(
+                    Vec::new(),
+                    params,
+                    HirType::JsValue,
+                    Box::new(self.coerce_to_declared_aliasing(&HirType::JsValue, call)?),
+                )],
+            );
+            member(if signature.native_rest.is_some() { 7.0 } else { 6.0 }, "constructor", thunk);
+        }
         Ok(HirFunction {
             name: symbol,
             params: Vec::new(),
