@@ -1558,6 +1558,9 @@ struct FreshRun {
 }
 
 const MAX_FRESH_RUNS: usize = 32;
+/// A jump down by more than this starts a new run: one run spanning two distant chunks would overlap the runs
+/// between them, and every lookup would then have to search every run.
+const MAX_RUN_GAP: usize = 1 << 20;
 
 fn split_runs(records: &[PendingAllocation]) -> Vec<FreshRun> {
     let mut runs: Vec<FreshRun> = Vec::new();
@@ -1568,7 +1571,7 @@ fn split_runs(records: &[PendingAllocation]) -> Vec<FreshRun> {
     let (mut start, mut lo, mut hi, mut previous) =
         (0, first.base, first.base + first.size, first.base);
     for (index, record) in records.iter().enumerate().skip(1) {
-        if record.base < previous {
+        if record.base < previous && previous - record.base <= MAX_RUN_GAP {
             lo = lo.min(record.base);
             hi = hi.max(record.base + record.size);
         } else {
@@ -3231,6 +3234,22 @@ mod run_sweep_tests {
 
     /// Random pending logs (descending runs, repeated bases, zero-size records), old survivors and live sets: the
     /// run-based sweep and lookup must agree with the sorted reference on every one.
+    // Two distant chunks must not end up in one run, whose extent would overlap every run between them.
+    #[test]
+    fn a_large_gap_starts_a_new_run() {
+        let record = |base, serial| PendingAllocation {
+            base,
+            size: 8,
+            serial,
+        };
+        let log = [
+            record(0x4000_0000, 1),
+            record(0x3fff_fff0, 2),
+            record(0x1000, 3),
+        ];
+        assert_eq!(split_runs(&log).len(), 2);
+    }
+
     #[test]
     fn run_based_sweep_matches_the_sorted_reference() {
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
