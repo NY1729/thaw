@@ -740,7 +740,13 @@ fn v8_runs_itself(text: &str) -> bool {
 fn v8_unseen_script(source: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let function = |(at, _): (usize, &str)| !source[..at].ends_with(ident);
-    if source.split(|c| !ident(c)).any(|word| word == "eval") || source.match_indices("Function(").any(function) {
+    // `{ eval: true }` is a `Worker` option (`v8_serves_workers` checks its source), not a call
+    let eval = |(at, word): (usize, &str)| {
+        !source[..at].ends_with(ident)
+            && !source[at + word.len()..].starts_with(ident)
+            && !source[at + word.len()..].trim_start().strip_prefix(':').is_some_and(|rest| rest.trim_start().starts_with("true"))
+    };
+    if source.match_indices("eval").any(eval) || source.match_indices("Function(").any(function) {
         return true;
     }
     source.match_indices("loadScript").any(|(at, found)| {
@@ -780,6 +786,111 @@ fn default_engine_needs_to_see_every_script() {
     assert_eq!(v8_gap_name("await WebAssembly.compileStreaming(response)"), None);
     assert_eq!(v8_gap_name("atob(a); performance.now(); navigator.language; new WebSocket(u)"), None);
     assert_eq!(v8_gap_name("new ShadowRealm()"), Some("ShadowRealm"));
+}
+
+/// Whether thaw-v8's `node:worker_threads` serves the program's own `sources`: every `Worker` is constructed in place
+/// as `new Worker(<literal source>, { eval: true, .. })`, and nothing names what is not ported yet (`SHARE_ENV`, a
+/// worker's CPU and heap figures, snapshots and profiles, `moveMessagePortToContext`).
+fn v8_serves_workers(sources: &[String]) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    use thaw_parser::ast::{Expr, ImportSpecifier, Lit, MemberProp, ModuleExportName, Prop, PropName, PropOrSpread};
+
+    struct Uses {
+        names: Vec<String>,
+        served: bool,
+    }
+    impl Uses {
+        fn is_worker(&self, expr: &Expr) -> bool {
+            match expr {
+                Expr::Ident(name) => self.names.iter().any(|n| *n == *name.sym),
+                Expr::Member(member) => matches!(&member.prop, MemberProp::Ident(p) if p.sym == *"Worker"),
+                _ => false,
+            }
+        }
+    }
+    fn literal(expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Lit(Lit::Str(text)) => Some(text.value.to_string_lossy().into_owned()),
+            Expr::Tpl(text) if text.exprs.is_empty() => {
+                text.quasis.first()?.cooked.as_ref().map(|c| c.to_string_lossy().into_owned())
+            }
+            _ => None,
+        }
+    }
+    fn eval_true(expr: &Expr) -> bool {
+        let Expr::Object(object) = expr else { return false };
+        object.props.iter().any(|prop| {
+            let PropOrSpread::Prop(prop) = prop else { return false };
+            let Prop::KeyValue(pair) = prop.as_ref() else { return false };
+            matches!(&pair.key, PropName::Ident(key) if key.sym == *"eval")
+                && matches!(pair.value.as_ref(), Expr::Lit(Lit::Bool(b)) if b.value)
+        })
+    }
+    impl Visit for Uses {
+        fn visit_import_specifier(&mut self, specifier: &ImportSpecifier) {
+            if let ImportSpecifier::Named(named) = specifier {
+                if matches!(&named.imported, Some(ModuleExportName::Ident(i)) if i.sym == *"Worker") {
+                    self.names.push(named.local.sym.to_string());
+                }
+            }
+        }
+        fn visit_new_expr(&mut self, new: &thaw_parser::ast::NewExpr) {
+            if !self.is_worker(&new.callee) {
+                return new.visit_children_with(self);
+            }
+            let args = new.args.as_deref().unwrap_or_default();
+            match (args.first().and_then(|a| literal(&a.expr)), args.get(1)) {
+                // the worker's own source may spawn workers too
+                (Some(source), Some(options)) if eval_true(&options.expr) => self.served &= v8_serves_workers(&[source]),
+                _ => self.served = false,
+            }
+            args.visit_with(self);
+        }
+        // the class used any other way (passed on, subclassed, ...)
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.served &= !self.is_worker(expr);
+            expr.visit_children_with(self);
+        }
+    }
+    const UNPORTED: &[&str] = &[
+        "SHARE_ENV", "cpuUsage", "getHeapStatistics", "getHeapSnapshot", "startCpuProfile", "moveMessagePortToContext",
+    ];
+    sources.iter().all(|source| {
+        if UNPORTED.iter().any(|name| source.contains(name)) {
+            return false;
+        }
+        if !source.contains("Worker") {
+            return true;
+        }
+        let Ok(module) = thaw_parser::parse_typescript(source) else { return false };
+        let mut uses = Uses { names: vec!["Worker".into()], served: true };
+        module.visit_with(&mut uses);
+        uses.served
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn v8_serves_eval_workers_only() {
+    let serves = |source: &str| v8_serves_workers(&[source.to_string()]);
+    assert!(serves("import { Worker } from 'node:worker_threads'; new Worker(`1`, { eval: true });"));
+    assert!(serves("import * as wt from 'node:worker_threads'; const w: wt.Worker = new wt.Worker('1', { eval: true, workerData: 1 });"));
+    assert!(serves("import { MessageChannel } from 'node:worker_threads'; new MessageChannel();"));
+    for other in [
+        "new Worker(new URL('./w.js', import.meta.url));",
+        "new Worker('./w.js', { eval: false });",
+        "new Worker(source, { eval: true });",
+        "new Worker('1', options);",
+        "import { Worker as W } from 'node:worker_threads'; new W('./w.js');",
+        "import { Worker } from 'node:worker_threads'; class Pool extends Worker {}",
+        "const W = require('node:worker_threads').Worker;",
+        "new Worker(`new Worker('./w.js')`, { eval: true });",
+        "import { Worker, SHARE_ENV } from 'node:worker_threads';",
+    ] {
+        assert!(!serves(other), "{other}");
+    }
+    assert!(!v8_unseen_script("new Worker(`1`, { eval: true });"));
+    assert!(v8_unseen_script("eval(code)"));
 }
 
 /// Why a program that needs an engine gets thaw-js although none was asked for; `None`: V8 serves it.
@@ -1613,12 +1724,22 @@ fn build_with_native_mode_routed(
                 v8_lacks.push("a Node module only thaw-js has (http2, worker_threads, ...)");
             }
             // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
-            if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {
+            // (bridge.js answers `node:worker_threads` itself)
+            if compiler.thaw_js_bundles().iter().any(|(name, bundle)| {
+                name != "node:worker_threads" && bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")
+            }) {
                 v8_lacks.push("a package that is a plain script");
             }
             let own = module_graph::module_sources(input, &user_source)?;
             if own.iter().any(|source| v8_unseen_script(source)) {
                 v8_lacks.push("a script that is only known at run time (eval, Function, loadScript of a non-literal)");
+            }
+            // a package's own `worker_threads` form is the registry's, which only thaw-js replaces
+            let bundles = compiler.thaw_js_bundles();
+            if bundles.iter().any(|(_, bundle)| bundle.contains("__thaw_worker_spawn"))
+                || (bundles.iter().any(|(name, _)| name == "node:worker_threads") && !v8_serves_workers(&own))
+            {
+                v8_lacks.push("a worker that is not `new Worker(<literal>, { eval: true })`, or a worker_threads feature only thaw-js has");
             }
             // `fork` and running itself again (`process.execPath -e`, a script) need thaw-js's command line
             let spawns = compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_child_process_"));

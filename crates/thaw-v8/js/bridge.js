@@ -340,6 +340,38 @@
     return JSON.stringify({ root, nodes, leases, napiLeases: [] });
   };
 
+  // a message for another thread (host query 60): everything is copied, nothing stays behind a handle
+  const encodeCopy = (result) => {
+    const nodes = [], seen = new Map();
+    const token = (v) => {
+      switch (typeof v) {
+        case 'undefined': return { u: 1 };
+        case 'boolean':
+        case 'string': return { v };
+        case 'number': return Object.is(v, -0) ? { nf: '-0' } : Number.isFinite(v) ? { v } : { nf: String(v) };
+        case 'bigint': return { bi: String(v) };
+      }
+      if (v === null) return { v };
+      // (a SharedArrayBuffer made by a script has no id compiled code could share it by)
+      if (typeof v !== 'object' || v instanceof SharedArrayBuffer) throw new DOMException(`${String(v)} could not be cloned.`, 'DataCloneError');
+      const at = seen.get(v);
+      if (at !== undefined) return { r: at };
+      const index = nodes.push(null) - 1;
+      seen.set(v, index);
+      if (v instanceof Uint8Array) nodes[index] = { b: Array.from(v), k: 'Uint8Array' };
+      else if (v instanceof ArrayBuffer) nodes[index] = { b: Array.from(new Uint8Array(v)), k: 'ArrayBuffer' };
+      else if (v instanceof Date) nodes[index] = { d: Number.isNaN(v.getTime()) ? null : v.getTime() };
+      else if (v instanceof RegExp) nodes[index] = { re: [v.source, v.flags, v.lastIndex] };
+      else if (v instanceof Map) nodes[index] = { m: token([...v]) };
+      else if (v instanceof Set) nodes[index] = { s: token([...v]) };
+      else if (Array.isArray(v)) nodes[index] = { a: Array.from({ length: v.length }, (_, i) => (i in v ? token(v[i]) : { h: 1 })) };
+      else nodes[index] = { o: objectKeys(v).map((k) => [k, token(v[k]), 7]) };
+      return { r: index };
+    };
+    const root = token(result);
+    return JSON.stringify({ root, nodes, leases: [], napiLeases: [] });
+  };
+
   // ----- promises -----
   // held: the value as is. data: a fulfilled promise's value, else the promise. awaited: run until settled.
   const thenable = (v) => isRef(v) && typeof v.then === 'function';
@@ -365,6 +397,11 @@
   // the realm `fetch` (thaw-js's web/fetch.js) takes its HTTP client from the linked node:http / node:https bundles
   globalThis.__thaw_fetch_transport = (name) => packages.get(`node:${name}`);
   const register = (name, bundle) => {
+    // the prelude's module (the bundle is thaw-js's plain-script form of it)
+    if (name === 'node:worker_threads') {
+      packages.set(name, globalThis.__thaw_worker_side_exports || globalThis.__thaw_worker_threads_exports);
+      return;
+    }
     const module = { exports: {} };
     // Packages (the bundled node:* modules above all) deliver I/O with `queueMicrotask`; compiled code reached from
     // there may wait synchronously, which inside a microtask never ends. Theirs goes to the host's tick queue.
@@ -376,6 +413,23 @@
     // Node's `process` is an EventEmitter: link its prototype once the program has the class
     const emitter = (name === 'events' || name === 'node:events') && module.exports?.EventEmitter;
     if (emitter) Object.setPrototypeOf(Object.getPrototypeOf(process), emitter.prototype);
+  };
+  // the global `require` of an `eval` worker: `worker_threads`, then the `node:*` bundles the program carries
+  const workerRequire = (load) => {
+    const side = globalThis.__thaw_worker_side_exports;
+    globalThis.require = (name) => {
+      const text = String(name);
+      const key = `node:${text.replace(/^node:/, '')}`;
+      if (key === 'node:worker_threads') return side;
+      if (!packages.has(key)) {
+        const bundle = load(key);
+        if (bundle !== undefined) register(key, bundle);
+      }
+      if (packages.has(key)) return packages.get(key);
+      const builtin = text.startsWith('node:');
+      throw Object.assign(new Error(builtin ? `No such built-in module: ${text}` : `Cannot find module '${text}'`),
+        { code: builtin ? 'ERR_UNKNOWN_BUILTIN_MODULE' : 'MODULE_NOT_FOUND' });
+    };
   };
   const walk = (from, path) => {
     let self, at = from;
@@ -691,6 +745,7 @@
       case 35: return String(v?.message ?? '');
       case 36: return v instanceof Uint8Array ? Buffer.from(v).toString('hex') : '';
       case 37: return 'null';
+      case 60: return encodeCopy(v);
       // `W<name>` well-known, `R<key>` registered, `U<text>` unique, '' for a non-symbol
       case 61: {
         if (typeof v !== 'symbol') return '';
@@ -958,7 +1013,7 @@
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
     ...aot,
-    slots, describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
+    slots, describe, classCall, store, reclaim, release, releaseAll, register, workerRequire, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
       if (typeof f !== 'function') throw new TypeError(name + ' is not a function');

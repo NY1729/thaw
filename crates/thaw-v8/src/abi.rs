@@ -139,6 +139,7 @@ pub unsafe extern "C" fn thaw_tjs_register(name: *const c_char, bundle: *const c
     let (Some(name), Some(bundle)) = (unsafe { (borrowed(name), borrowed(bundle)) }) else {
         return 0;
     };
+    crate::bridge::keep_builtin(&name, &bundle);
     match bridge::text("register", &[Arg::Text(&name), Arg::Text(&bundle)]) {
         Ok(_) => 1,
         Err(error) => {

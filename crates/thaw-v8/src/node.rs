@@ -7,8 +7,12 @@ use crate::host::{num, ret, Scope};
 use crate::net::With;
 use crate::{fs_native as fs, zlib};
 
-/// The one realm compiled code runs in, as zlib's job table tags it.
-pub(crate) const REALM: usize = 0;
+/// This thread's realm, as zlib's job table tags it: each worker takes the results of its own jobs.
+pub(crate) fn realm() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static ID: usize = NEXT.fetch_add(1, Ordering::Relaxed));
+    ID.with(|id| *id)
+}
 
 fn text(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
@@ -160,8 +164,8 @@ pub(crate) fn install(scope: Scope) {
         // `process.env` writes; no value deletes
         "__thaw_env_set" => |s, a, r| {
             let name = text(s, &a, 0);
-            // the names `setenv` accepts (it panics on the others)
-            if !name.is_empty() && !name.contains(['=', '\0']) {
+            // a worker's `process.env` is its own copy; else the names `setenv` accepts (it panics on the others)
+            if !crate::workers::is_worker() && !name.is_empty() && !name.contains(['=', '\0']) {
                 if a.get(1).is_undefined() {
                     std::env::remove_var(name);
                 } else {
@@ -252,9 +256,9 @@ pub(crate) fn install(scope: Scope) {
                     return fail(s, &e.to_string());
                 }
             }
-            r.set_double(f64::from(zlib::start(op, format, bytes, options, REALM)));
+            r.set_double(f64::from(zlib::start(op, format, bytes, options, realm())));
         }
-        "__thaw_zlib_async_poll" => |s, a, r| { let out = zlib::poll(REALM); ret(s, &mut r, &out); }
+        "__thaw_zlib_async_poll" => |s, a, r| { let out = zlib::poll(realm()); ret(s, &mut r, &out); }
         "__thaw_zlib_async_take" => |s, a, r| {
             let h = num(s, &a, 0);
             let bytes = zlib::DONE.with(|d| d.borrow_mut().remove(&h)).map(|(_, bytes)| bytes).unwrap_or_default();
@@ -312,14 +316,8 @@ mod tests {
         "__thaw_tty_write",
         "__thaw_vm_eval",
         "__thaw_vm_free",
-        // only in node:worker_threads, which `__thaw_worker_spawn` routes
-        "__thaw_worker_decode",
-        "__thaw_worker_encode",
+        // only for file workers, which run on thaw-js
         "__thaw_worker_read_source",
-        "__thaw_worker_ref",
-        "__thaw_worker_send",
-        "__thaw_worker_stdin",
-        "__thaw_worker_terminate",
         // not natives: the builtins and bundles define these themselves (globals, locals, method names, markers);
         // thaw-js only names them too
         "__thaw_",

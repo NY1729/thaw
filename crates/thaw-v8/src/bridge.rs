@@ -112,6 +112,38 @@ macro_rules! thrown {
     }};
 }
 
+/// The `node:*` bundles the program registered: a worker's `require` loads them in its own realm.
+static BUILTINS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn keep_builtin(name: &str, bundle: &str) {
+    if name.starts_with("node:") {
+        BUILTINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into(), bundle.into());
+    }
+}
+
+/// Declares the global `require` of an `eval` worker.
+pub(crate) fn worker_require(scope: &mut v8::PinScope, runtime: &crate::Runtime) {
+    let load = v8::Function::new(
+        scope,
+        |s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut r: v8::ReturnValue| {
+            let name = a.get(0).to_rust_string_lossy(s);
+            let builtins = BUILTINS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bundle) = builtins.get(&name) {
+                r.set(v8::String::new(s, bundle).unwrap().into());
+            }
+        },
+    )
+    .unwrap();
+    v8::tc_scope!(let tc, scope);
+    let declare = function(tc, &runtime.bridge, "workerRequire");
+    let this = v8::undefined(tc).into();
+    declare.call(tc, this, &[load.into()]);
+}
+
 /// Calls `name` and reads its result. A throw becomes the framed error text compiled code receives. Jobs and ticks
 /// the call queued wait for the event loop: compiled code still running (the main module above all) comes first.
 pub(crate) fn call<T>(
