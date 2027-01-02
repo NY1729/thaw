@@ -731,3 +731,21 @@ fn string_indexing_behaves_like_node() {
         "undefined|h|é|l|l|o|undefined\nundefined undefined h none true\n"
     );
 }
+
+// `length` and `charCodeAt` are declared read-only: a string that grows inside the loop is still read afresh.
+#[test]
+fn string_length_is_reread_after_the_string_grows() {
+    let source = r####"function main(): void {
+  let s = "";
+  let i = 0;
+  while (s.length < 100) { s += "ab"; i++; }
+  let t = "x";
+  for (let k = 0; k < t.length && k < 70; k++) t += String.fromCharCode(97 + (t.charCodeAt(k) % 26));
+  console.log(s.length, i, t.length, t.charCodeAt(70), t.slice(0, 6));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "string_length_is_reread_after_the_string_grows"),
+        "100 50 71 98 xqjcvo\n"
+    );
+}

@@ -27,6 +27,8 @@ mod dns;
 #[path = "../../thaw-js/src/hexcodec.rs"]
 #[allow(dead_code)]
 mod hexcodec;
+#[path = "../../thaw-js/src/hpack.rs"]
+mod hpack;
 #[path = "../../thaw-js/src/net.rs"]
 #[allow(dead_code)]
 mod net;
@@ -130,6 +132,9 @@ impl Runtime {
         PLATFORM.call_once(|| {
             v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
             v8::V8::initialize();
+            // as Node and thaw-js: a write to a closed socket or pipe is EPIPE, not death
+            // SAFETY: SIG_IGN installs no handler.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         });
         let mut params = v8::CreateParams::default();
         let limit = workers::HEAP_LIMIT.get();

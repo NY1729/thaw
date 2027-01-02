@@ -1,7 +1,7 @@
 //! The script-facing half of `net.rs`, which holds no engine types and is shared with `thaw-v8`.
 
 use crate::net::*;
-use crate::zlib::{hex_decode, hex_encode};
+use crate::zlib::hex_decode;
 use crate::*;
 
 pub(crate) fn s(it: &mut Interp, a: &[Value], i: usize) -> String {
@@ -167,21 +167,15 @@ pub(crate) fn install(it: &mut Interp) {
 
     // ----- HPACK huffman (node:http2), hash, timer refs -----
     def!("__thaw_hpack_huffman_encode", |it, _, a| {
-        let mut out = Vec::new();
-        match httlib_huffman::encode(&hex_decode(&s(it, a, 0)), &mut out) {
-            Ok(()) => Ok(Value::str(&hex_encode(&out))),
-            Err(e) => it.throw_error("Error", &e.to_string()),
+        match crate::hpack::huffman_encode(&s(it, a, 0)) {
+            Ok(out) => Ok(Value::str(&out)),
+            Err(e) => it.throw_error("Error", &e),
         }
     });
     def!("__thaw_hpack_huffman_decode", |it, _, a| {
-        let mut out = Vec::new();
-        match httlib_huffman::decode(
-            &hex_decode(&s(it, a, 0)),
-            &mut out,
-            httlib_huffman::DecoderSpeed::FourBits,
-        ) {
-            Ok(()) => Ok(Value::str(&hex_encode(&out))),
-            Err(e) => it.throw_error("Error", &e.to_string()),
+        match crate::hpack::huffman_decode(&s(it, a, 0)) {
+            Ok(out) => Ok(Value::str(&out)),
+            Err(e) => it.throw_error("Error", &e),
         }
     });
     let _ = it.run_builtin(

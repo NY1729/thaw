@@ -3745,6 +3745,7 @@ dependencies = [
  "ed448-goldilocks",
  "elliptic-curve 0.13.8",
  "flate2",
+ "httlib-huffman",
  "libc",
  "md-5",
  "p256",

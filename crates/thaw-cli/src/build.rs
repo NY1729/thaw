@@ -1721,7 +1721,7 @@ fn build_with_native_mode_routed(
         None if lib_mode.is_some() || !compiler.uses_thaw_js() => false,
         None => {
             if gated_needed.contains("needs-thaw-js") {
-                v8_lacks.push("a Node module only thaw-js has (http2, worker_threads, ...)");
+                v8_lacks.push("a Node module only thaw-js has (worker_threads, ...)");
             }
             // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
             // (bridge.js answers `node:worker_threads` itself)

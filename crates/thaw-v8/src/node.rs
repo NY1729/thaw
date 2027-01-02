@@ -52,7 +52,7 @@ fn output(scope: Scope, rv: &mut v8::ReturnValue, bytes: Vec<u8>, binary: bool) 
     }
 }
 
-fn fail(scope: Scope, message: &str) {
+pub(crate) fn fail(scope: Scope, message: &str) {
     let message = v8::String::new(scope, message).unwrap();
     let error = v8::Exception::error(scope, message);
     scope.throw_exception(error);

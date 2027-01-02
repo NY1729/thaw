@@ -43,6 +43,18 @@ pub(crate) fn install(scope: Scope) {
     crate::tls_natives::install(scope);
     let global = scope.get_current_context().global(scope);
     crate::host::natives!(scope, global,
+        "__thaw_hpack_huffman_encode" => |s, a, r| {
+            match crate::hpack::huffman_encode(&text(s, &a, 0)) {
+                Ok(out) => ret(s, &mut r, &out),
+                Err(e) => crate::node::fail(s, &e),
+            }
+        }
+        "__thaw_hpack_huffman_decode" => |s, a, r| {
+            match crate::hpack::huffman_decode(&text(s, &a, 0)) {
+                Ok(out) => ret(s, &mut r, &out),
+                Err(e) => crate::node::fail(s, &e),
+            }
+        }
         "__thaw_dns_lookup" => |s, a, r| { let out = dns_lookup_json(text(s, &a, 0)); ret(s, &mut r, &out); }
         "__thaw_dns_lookup_start" => |s, a, r| { r.set_double(f64::from(dns_lookup_start(text(s, &a, 0)))); }
         "__thaw_dns_query_start" => |s, a, r| {
