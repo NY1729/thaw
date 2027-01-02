@@ -1,0 +1,5 @@
+{
+  "name": "node test default import is the test function",
+  "expect": "matched",
+  "source": "import test from 'node:test'; function main(): void { console.log(typeof test); }"
+}
