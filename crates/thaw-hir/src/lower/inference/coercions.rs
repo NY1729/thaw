@@ -1461,6 +1461,12 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn coerce_to_declared(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        let value = match value {
+            HirExpr::Var(ref name) if self.index_read_bindings.contains(name) => {
+                self.unwrap_element_read_for_field(declared, value)?
+            }
+            value => value,
+        };
         // A thaw-js value cannot become a native typed array parameter without a copy (which would break aliasing), so a
         // program that passes one stays entirely on thaw-js.
         if let HirType::TypedArray(_) = declared {
