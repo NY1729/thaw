@@ -1101,7 +1101,7 @@ fn build_with_native_mode_routed(
         }
     }
     // A program that spawns itself as a worker thread runs `node:worker_threads` natively.
-    let (user_source, _native_workers) = match crate::native_workers::install(input, &user_source) {
+    let (user_source, native_workers) = match crate::native_workers::install(input, &user_source) {
         Some((source, guard)) => (source, Some(guard)),
         None => (user_source, None),
     };
@@ -1611,6 +1611,11 @@ fn build_with_native_mode_routed(
         None => {
             if gated_needed.contains("needs-thaw-js") {
                 v8_lacks.push("a Node module only thaw-js has (worker_threads, ...)");
+            }
+            // temporary, until thaw-v8 aliases compiled byte stores: on V8 a compiled worker's messages fail (host
+            // query 60), its `SharedArrayBuffer` is a copy, and its limits and `process.exit` do not work
+            if native_workers.is_some() {
+                v8_lacks.push("a worker thread compiled natively");
             }
             // thaw-js's loader runs the form it wraps a plain script into; on V8 such a package exports nothing
             if compiler.thaw_js_bundles().iter().any(|(_, bundle)| bundle.contains("__thaw_bundle_entry_key = \"thaw-js:script\"")) {
