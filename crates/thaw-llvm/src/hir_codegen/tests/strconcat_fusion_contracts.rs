@@ -204,6 +204,17 @@ function main(): void {
 
 // spread, Array.from and Array.fromAsync append each yielded value; expected output from node.
 #[test]
+fn arrows_in_a_typed_function_array_take_their_parameter_types() {
+    let source = r#"
+        function main(): void {
+            const fs: ((n: number) => number)[] = [(n) => n + 1, (n) => n * 10];
+            console.log(fs.map((f) => f(2)));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "typed_function_array_literal"), "[ 3, 20 ]\n");
+}
+
+#[test]
 fn collecting_generators_into_arrays_matches_node() {
     let source = r##"
 function* g(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
