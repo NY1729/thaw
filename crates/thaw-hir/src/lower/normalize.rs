@@ -4135,6 +4135,187 @@ pub fn hoist_top_level_const_arrows(module: &Module, untyped_too: bool) -> Modul
     module
 }
 
+/// A top-level generic function or arrow without a return annotation has no module-level
+/// signature, but the per-call templates of function bodies infer one. Move each such
+/// declaration to the start of every function that uses it. A module stays unchanged for
+/// any declaration used elsewhere (top-level statements, classes, globals), whose free
+/// globals a user shadows, or that is mutually recursive. Recursive ones are not moved.
+pub fn sink_unannotated_generics(module: &Module) -> Module {
+    use std::collections::{HashMap, HashSet};
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitWith};
+    #[derive(Default)]
+    struct Names {
+        referenced: HashSet<String>,
+        bound: HashSet<String>,
+    }
+    impl Visit for Names {
+        fn visit_ident(&mut self, ident: &Ident) {
+            self.referenced.insert(ident.sym.to_string());
+        }
+        fn visit_binding_ident(&mut self, binding: &BindingIdent) {
+            self.bound.insert(binding.id.sym.to_string());
+            binding.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, decl: &FnDecl) {
+            self.bound.insert(decl.ident.sym.to_string());
+            decl.function.visit_with(self);
+        }
+    }
+    fn names<N: VisitWith<Names>>(node: &N) -> Names {
+        let mut names = Names::default();
+        node.visit_with(&mut names);
+        names
+    }
+    fn template(item: &ModuleItem) -> Option<(String, Names)> {
+        let ModuleItem::Stmt(Stmt::Decl(decl)) = item else { return None };
+        match decl {
+            Decl::Fn(decl) => {
+                let function = &decl.function;
+                (function.type_params.is_some()
+                    && function.return_type.is_none()
+                    && function.body.is_some()
+                    && !function.is_async)
+                    .then(|| (decl.ident.sym.to_string(), names(function)))
+            }
+            Decl::Var(var) if var.kind == VarDeclKind::Const && !var.declare => {
+                let [declarator] = var.decls.as_slice() else { return None };
+                let Pat::Ident(binding) = &declarator.name else { return None };
+                let init = declarator.init.as_deref()?;
+                let generic = match init {
+                    Expr::Arrow(arrow) => {
+                        arrow.type_params.is_some() && arrow.return_type.is_none() && !arrow.is_async
+                    }
+                    Expr::Fn(function) => {
+                        let function = &function.function;
+                        function.type_params.is_some()
+                            && function.return_type.is_none()
+                            && !function.is_async
+                    }
+                    _ => false,
+                };
+                (generic && binding.type_ann.is_none())
+                    .then(|| (binding.id.sym.to_string(), names(init)))
+            }
+            _ => None,
+        }
+    }
+    let templates: HashMap<String, (usize, Names)> = module
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| template(item).map(|(name, names)| (name, (at, names))))
+        // A recursive local template needs the annotation too.
+        .filter(|(name, (_, names))| !names.referenced.contains(name))
+        .collect();
+    if templates.is_empty() {
+        return module.clone();
+    }
+    let mut globals = HashSet::new();
+    for item in &module.body {
+        match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Fn(decl))) => {
+                globals.insert(decl.ident.sym.to_string());
+            }
+            ModuleItem::Stmt(Stmt::Decl(Decl::Var(var))) => {
+                globals.extend(names(var.as_ref()).bound);
+            }
+            ModuleItem::Stmt(Stmt::Decl(Decl::Class(decl))) => {
+                globals.insert(decl.ident.sym.to_string());
+            }
+            _ => {}
+        }
+    }
+    // `name` after the templates it needs; `None` for a cycle between two templates.
+    fn order(
+        name: &str,
+        templates: &HashMap<String, (usize, Names)>,
+        path: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) -> Option<()> {
+        if out.iter().any(|done| done == name) {
+            return Some(());
+        }
+        if path.iter().any(|open| open == name) {
+            return None;
+        }
+        path.push(name.to_string());
+        let mut needed: Vec<&String> = templates[name]
+            .1
+            .referenced
+            .iter()
+            .filter(|other| *other != name && templates.contains_key(*other))
+            .collect();
+        needed.sort();
+        for other in needed {
+            order(other, templates, path, out)?;
+        }
+        path.pop();
+        out.push(name.to_string());
+        Some(())
+    }
+    let users: Vec<Names> = module.body.iter().map(names).collect();
+    let mut inserted: HashMap<usize, Vec<String>> = HashMap::new();
+    for (at, user) in users.iter().enumerate() {
+        if templates.values().any(|(template, _)| *template == at) {
+            continue;
+        }
+        let mut used: Vec<&String> = templates.keys().filter(|t| user.referenced.contains(*t)).collect();
+        if used.is_empty() {
+            continue;
+        }
+        used.sort();
+        if !matches!(&module.body[at], ModuleItem::Stmt(Stmt::Decl(Decl::Fn(decl))) if decl.function.body.is_some())
+        {
+            return module.clone();
+        }
+        let mut needed = Vec::new();
+        for name in used {
+            if order(name, &templates, &mut Vec::new(), &mut needed).is_none() {
+                return module.clone();
+            }
+        }
+        let shadowed = needed.iter().any(|name| {
+            user.bound.contains(name)
+                || templates[name].1.referenced.iter().any(|free| {
+                    globals.contains(free)
+                        && user.bound.contains(free)
+                        && !templates[name].1.bound.contains(free)
+                })
+        });
+        if shadowed {
+            return module.clone();
+        }
+        inserted.insert(at, needed);
+    }
+    let removed: HashSet<usize> = templates.values().map(|(at, _)| *at).collect();
+    let mut result = module.clone();
+    result.body = module
+        .body
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !removed.contains(at))
+        .map(|(at, item)| {
+            let mut item = item.clone();
+            if let (Some(needed), ModuleItem::Stmt(Stmt::Decl(Decl::Fn(decl)))) =
+                (inserted.get(&at), &mut item)
+            {
+                if let Some(body) = &mut decl.function.body {
+                    let declarations = needed.iter().filter_map(|name| {
+                        match &module.body[templates[name].0] {
+                            ModuleItem::Stmt(stmt) => Some(stmt.clone()),
+                            ModuleItem::ModuleDecl(_) => None,
+                        }
+                    });
+                    body.stmts.splice(0..0, declarations);
+                }
+            }
+            item
+        })
+        .collect();
+    result
+}
+
 /// JS programs: a `const o = { ... }` record that is handed to a closure (`f(o)` where `f` is a
 /// local/parameter/array-element callee, not a top-level function declaration whose parameter is
 /// inferred from its call sites) escapes into an `any` slot. A fixed record would be copied there;

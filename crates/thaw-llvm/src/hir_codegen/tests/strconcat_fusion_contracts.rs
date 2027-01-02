@@ -814,3 +814,21 @@ fn an_enum_declared_inside_a_function_works() {
     "#;
     assert_eq!(compile_and_run(source, "local_enum"), "Red:0 Blue:6 off true\n");
 }
+
+#[test]
+fn a_top_level_generic_without_a_return_annotation_is_inferred_per_use() {
+    let source = r#"
+        const base = 10;
+        function pair<T>(x: T) { return [x, x]; }
+        const wrap = <T>(x: T) => ({ v: x });
+        const plus = function <T>(x: T) { return [x, base]; };
+        function twice<T>(x: T) { return pair(wrap(x).v); }
+        function unused<T>(x: T) { return x; }
+        function helper(): number { return twice(4)[1] + pair(1)[0]; }
+        function main(): void {
+            console.log(pair(1)[1] + 1, pair("a")[0].length, wrap(2).v * 3, wrap("bb").v.length);
+            console.log(plus("q")[1], helper(), twice("zz")[0].length);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "top_level_unannotated_generic"), "2 1 6 2\n10 5 2\n");
+}
