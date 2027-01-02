@@ -340,17 +340,21 @@ pub(crate) fn install(scope: Scope) {
             r.set(out.into());
         }
         "__write" => |s, a, r| {
-            let text = a.get(1).to_rust_string_lossy(s);
+            // a typed array is written as it is: `pipe` splits characters between chunks
+            let bytes = match v8::Local::<v8::ArrayBufferView>::try_from(a.get(1)) {
+                Ok(_) => bytes_of(s, a.get(1)).unwrap_or_default(),
+                Err(_) => a.get(1).to_rust_string_lossy(s).into_bytes(),
+            };
             let fd = num(s, &a, 0);
-            if crate::workers::capture(if fd == 2 { 2 } else { 1 }, text.as_bytes()) {
+            if crate::workers::capture(if fd == 2 { 2 } else { 1 }, &bytes) {
                 return;
             }
             // flushed per call: compiled code writes to the same descriptors
             if fd == 2 {
-                let _ = std::io::stderr().write_all(text.as_bytes());
+                let _ = std::io::stderr().write_all(&bytes);
             } else {
                 let mut out = std::io::stdout();
-                let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+                let _ = out.write_all(&bytes).and_then(|()| out.flush());
             }
         }
         "__exit" => |s, a, r| {
@@ -418,6 +422,12 @@ pub(crate) fn install(scope: Scope) {
             let fd = a.get(0).number_value(s).unwrap_or(0.0) as i32;
             r.set_bool(os::fd_is_tty(fd));
         }
+        // process.stdin (thaw-js's process_stdin.js)
+        "__thaw_process_start_stdin" => |s, a, r| { crate::stdin_native::start_stdin_fd(0); }
+        "__thaw_process_set_stdin_ref" => |s, a, r| { crate::stdin_native::set_stdin_ref(a.get(0).boolean_value(s)); }
+        "__thaw_process_set_raw_mode" => |s, a, r| {
+            r.set_bool(crate::stdin_native::set_stdin_raw_mode(a.get(0).boolean_value(s)));
+        }
     );
     crate::process::install(scope);
     crate::sockets::install(scope);
@@ -432,6 +442,7 @@ pub(crate) fn pending() -> bool {
         || crate::bridge::pending_native()
         || crate::zlib::active_for(crate::node::realm())
         || crate::child::active()
+        || crate::stdin_native::stdin_active()
         || crate::workers::active()
         || v8_tasks()
 }
@@ -722,6 +733,29 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
     })
 }
 
+/// Hands what the `process.stdin` reader has read since the last turn to process_stdin.js. An unref'd stdin still
+/// delivers while something else keeps the loop alive.
+fn deliver_stdin(scope: Scope) {
+    let events = crate::stdin_native::poll_stdin();
+    if events == "[]" {
+        return;
+    }
+    let Some(dispatch) = global_function(scope, "__thaw_stdin_dispatch") else {
+        return;
+    };
+    {
+        v8::scope!(let turn, scope);
+        v8::tc_scope!(let tc, turn);
+        let dispatch = v8::Local::new(tc, &dispatch);
+        let this = v8::undefined(tc).into();
+        let events = v8::String::new(tc, &events).unwrap().into();
+        if dispatch.call(tc, this, &[events]).is_none() {
+            thrown_in_loop(tc);
+        }
+    }
+    drain(scope);
+}
+
 /// Emits `process`'s event for each signal that arrived.
 fn deliver_signals(scope: Scope) {
     for (name, number) in crate::process::take_signals() {
@@ -779,7 +813,8 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
             w.min(Duration::from_millis(1))
         }));
     }
-    // a zlib job's thread, a child process and V8's compile threads wake no fd here: look again shortly
+    // a zlib job's thread, a child process, the stdin reader and V8's compile threads wake no fd here: look again
+    // shortly
     if crate::workers::watches_shared_memory() {
         let tick = Duration::from_millis(5);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
@@ -788,7 +823,7 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
         wait = Some(Duration::ZERO);
     }
     let jobs = crate::zlib::active_for(crate::node::realm()) || crate::child::active();
-    if jobs || v8_tasks() {
+    if jobs || crate::stdin_native::reading() || v8_tasks() {
         let tick = Duration::from_millis(1);
         wait = Some(wait.map_or(tick, |w| w.min(tick)));
     }
@@ -797,6 +832,7 @@ pub(crate) fn loop_turn(scope: Scope) -> bool {
     let (start, idle) = LOOP.get().unwrap_or((waiting, Duration::ZERO));
     LOOP.set(Some((start, idle + waiting.elapsed())));
     deliver_signals(scope);
+    deliver_stdin(scope);
     for (run, frame) in ready {
         let frame = v8::Local::new(scope, &frame);
         let previous = scope.get_continuation_preserved_embedder_data();

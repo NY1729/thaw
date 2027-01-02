@@ -36,6 +36,9 @@ mod net;
 #[allow(dead_code)]
 mod os_native;
 mod sockets;
+#[path = "../../thaw-js/src/stdin_native.rs"]
+#[allow(dead_code)]
+mod stdin_native;
 #[path = "../../thaw-js/src/udp.rs"]
 mod udp;
 /// What `os_native.rs` quotes its JSON with.
@@ -167,6 +170,12 @@ impl Runtime {
             if SNAPSHOT.is_empty() {
                 preludes::run(scope);
             }
+            // not in the snapshot: it asks whether fd 0 is a terminal while loading
+            run(
+                scope,
+                include_str!("../../thaw-js/src/web/process_stdin.js"),
+            )
+            .expect("process_stdin.js");
             let global = context.global(scope);
             let key = v8::String::new(scope, preludes::BRIDGE).unwrap();
             let api = global.get(scope, key.into()).expect("bridge.js");

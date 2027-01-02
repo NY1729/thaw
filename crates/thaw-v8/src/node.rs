@@ -1,5 +1,5 @@
 //! The natives of the `node:fs` and `node:zlib` shims, over thaw-js's engine-free `fs_native.rs` and `zlib.rs`.
-//! ponytail: no `fs.watch` or stdin here.
+//! ponytail: no `fs.watch` here.
 
 use std::sync::atomic::Ordering;
 
