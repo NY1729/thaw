@@ -867,10 +867,20 @@
     return false;
   };
   const registerAotClass = (base, name, layout, members) => {
-    const C = class extends value(base) {};
+    const list = JSON.parse(members);
+    // `new C'(..)` written in JS runs the AOT constructor (kind 6; 7: arguments packed into one array)
+    const ctor = list.find((member) => member[0] >= 6);
+    const construct = ctor && value(ctor[2]);
+    const C = ctor === undefined ? class extends value(base) {} : class extends value(base) {
+      constructor(...args) {
+        if (new.target !== C) { super(...args); return; }
+        return ctor[0] === 7 ? construct(args) : construct(...args);
+      }
+    };
     Object.defineProperty(C, 'name', { value: name, configurable: true });
     Object.defineProperty(C, AOT_LAYOUT, { value: layout });
-    for (const [kind, key, id] of JSON.parse(members)) {
+    for (const [kind, key, id] of list) {
+      if (kind >= 6) continue;
       const f = value(id);
       if (kind > 5 || typeof f !== 'function') throw new TypeError(`register_aot_class: member \`${key}\` is not callable`);
       const { [key]: wrapper } = {

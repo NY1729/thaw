@@ -614,6 +614,21 @@ function main(): void {
 }
 
 #[test]
+fn optional_chains_walk_recursive_types_like_node() {
+    let source = r#"
+        interface Tree { v: number; left?: Tree }
+        class L { constructor(public v: number, public next: L | null = null) {} }
+        function main(): void {
+            const t: Tree = { v: 1, left: { v: 2, left: { v: 4 } } };
+            console.log(t.left?.left?.v, t.left?.left?.left?.v ?? -1);
+            const l = new L(1, new L(2, new L(3)));
+            console.log(l.next?.next?.v, l.next?.next?.next?.v ?? 0, l.next?.next?.next === null);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "recursive_optional_chains"), "4 -1\n3 0 true\n");
+}
+
+#[test]
 fn reduce_with_a_type_argument_types_its_initial_value_like_node() {
     let source = r####"function main(): void {
   const names = ["ann", "bob", "al"];
@@ -816,16 +831,19 @@ fn an_enum_declared_inside_a_function_works() {
 }
 
 #[test]
-fn optional_chains_walk_recursive_types_like_node() {
+fn a_top_level_generic_without_a_return_annotation_is_inferred_per_use() {
     let source = r#"
-        interface Tree { v: number; left?: Tree }
-        class L { constructor(public v: number, public next: L | null = null) {} }
+        const base = 10;
+        function pair<T>(x: T) { return [x, x]; }
+        const wrap = <T>(x: T) => ({ v: x });
+        const plus = function <T>(x: T) { return [x, base]; };
+        function twice<T>(x: T) { return pair(wrap(x).v); }
+        function unused<T>(x: T) { return x; }
+        function helper(): number { return twice(4)[1] + pair(1)[0]; }
         function main(): void {
-            const t: Tree = { v: 1, left: { v: 2, left: { v: 4 } } };
-            console.log(t.left?.left?.v, t.left?.left?.left?.v ?? -1);
-            const l = new L(1, new L(2, new L(3)));
-            console.log(l.next?.next?.v, l.next?.next?.next?.v ?? 0, l.next?.next?.next === null);
+            console.log(pair(1)[1] + 1, pair("a")[0].length, wrap(2).v * 3, wrap("bb").v.length);
+            console.log(plus("q")[1], helper(), twice("zz")[0].length);
         }
     "#;
-    assert_eq!(compile_and_run(source, "recursive_optional_chains"), "4 -1\n3 0 true\n");
+    assert_eq!(compile_and_run(source, "top_level_unannotated_generic"), "2 1 6 2\n10 5 2\n");
 }
