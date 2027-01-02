@@ -157,6 +157,15 @@ pub(crate) fn install(scope: Scope) {
             let values = v8::Array::new_with_elements(s, &values);
             r.set(values.into());
         }
+        // V8's own `.heapsnapshot` JSON; the v8 module chunks it
+        "__thaw_heap_snapshot" => |s, a, r| {
+            let mut json = Vec::new();
+            s.take_heap_snapshot(|chunk| {
+                json.extend_from_slice(chunk);
+                true
+            });
+            ret(s, &mut r, &String::from_utf8_lossy(&json));
+        }
         // `process.env` writes; no value deletes
         "__thaw_env_set" => |s, a, r| {
             let name = text(s, &a, 0);
