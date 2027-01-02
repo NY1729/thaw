@@ -553,6 +553,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     } else {
         hoist_top_level_const_arrows(&normalized, false)
     };
+    let normalized = sink_unannotated_generics(&normalized);
     let normalized = normalize_implicit_returns(&normalized);
     collect_used_as_array(&normalized);
     let normalized = infer_collection_type_args(&normalized);
