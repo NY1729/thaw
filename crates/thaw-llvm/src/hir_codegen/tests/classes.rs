@@ -4023,8 +4023,11 @@ fn arena_polls_stay_only_where_no_runtime_frame_can_sit_below() {
         function fill(n: number): number { const a: number[] = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }
         function spin(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i % 7; return s; }
         function scan(s: string): number { let c = 0; for (let i = 0; i < s.length; i++) if (s[i] === "e" || s.charCodeAt(i) === 111) c++; return c; }
+        function mark(a: boolean[], n: number): void { for (let i = 0; i < n; i++) a[i] = false; }
         function main(): void {
-            console.log(fill(3) + spin(4) + scan("one"));
+            const flags = [true];
+            mark(flags, 3);
+            console.log(fill(3) + spin(4) + scan("one") + flags.length);
             const cb = (n: number): number => { const a: number[] = []; for (let i = 0; i < n; i++) a.push(i); return a.length; };
             console.log([1, 2].map(cb).length);
         }
@@ -4045,7 +4048,13 @@ fn arena_polls_stay_only_where_no_runtime_frame_can_sit_below() {
     assert_eq!(polls("fill("), 1, "{ir}");
     assert_eq!(polls("spin("), 0, "no call in the loop: nothing to reclaim");
     assert_eq!(polls("scan("), 0, "reading a string allocates nothing");
-    assert_eq!(ir.matches("call void @thaw_arena_poll()").count(), 1, "a callback can sit below a runtime frame:\n{ir}");
+    // a write that can grow the array polls after its cold arm, not once per iteration
+    assert_eq!(polls("mark("), 2, "{ir}");
+    let after_growth = ir.split("@thaw_array_ensure_index(").skip(1).any(|rest| {
+        rest.lines().nth(1).is_some_and(|line| line.contains("@thaw_arena_poll()"))
+    });
+    assert!(after_growth, "{ir}");
+    assert_eq!(ir.matches("call void @thaw_arena_poll()").count(), 3, "a callback can sit below a runtime frame:\n{ir}");
     assert!(ir.contains("call void @thaw_arena_enable_safepoints()"));
 }
 
