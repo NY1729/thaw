@@ -2375,6 +2375,70 @@ impl<'a> FnLowerer<'a> {
         self.lower_string_index_optional_from_values(receiver, index).map(Some)
     }
 
+    /// `text[i] === "e"` compares one code unit: no length read, no one-character string, no string compare.
+    /// Only for plain names (and a literal index), which can be read twice and have no effects.
+    pub(super) fn lower_character_comparison(&mut self, bin: &swc_ecma_ast::BinExpr) -> Result<Option<HirExpr>, String> {
+        use swc_ecma_ast::BinaryOp;
+        let negated = match bin.op {
+            BinaryOp::EqEqEq => false,
+            BinaryOp::NotEqEq => true,
+            _ => return Ok(None),
+        };
+        let (read, literal) = match (bin.left.as_ref(), bin.right.as_ref()) {
+            (read @ Expr::Member(_), Expr::Lit(swc_ecma_ast::Lit::Str(literal))) => (read, literal),
+            (Expr::Lit(swc_ecma_ast::Lit::Str(literal)), read @ Expr::Member(_)) => (read, literal),
+            _ => return Ok(None),
+        };
+        let Expr::Member(member) = read else { return Ok(None) };
+        let MemberProp::Computed(computed) = &member.prop else { return Ok(None) };
+        let simple_index = matches!(computed.expr.as_ref(), Expr::Ident(_) | Expr::Lit(swc_ecma_ast::Lit::Num(_)));
+        if !matches!(member.obj.as_ref(), Expr::Ident(_))
+            || !simple_index
+            || !matches!(self.peek_type_without_lowering(&member.obj), Some(HirType::Str | HirType::StrLiteral(_)))
+        {
+            return Ok(None);
+        }
+        let mut units = literal.value.to_ill_formed_utf16();
+        // a surrogate half stays on the general path
+        let (Some(unit), None) = (units.next(), units.next()) else { return Ok(None) };
+        if (0xD800..0xE000).contains(&unit) {
+            return Ok(None);
+        }
+        let receiver = self.lower_member_receiver(&member.obj)?;
+        let index = self.lower_expr(&computed.expr)?;
+        if self.infer_expr_type(&receiver)? != HirType::Str && !matches!(self.infer_expr_type(&receiver)?, HirType::StrLiteral(_)) {
+            return Ok(None);
+        }
+        if self.infer_expr_type(&index)? != HirType::F64 {
+            return Ok(None);
+        }
+        // `charCodeAt` truncates its index, `[]` does not: a fractional index reads `undefined`
+        let integral = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(index.clone()),
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_math_trunc".into())), vec![index.clone()])),
+        );
+        let same_unit = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_string_char_code_at".into())),
+                vec![receiver, index],
+            )),
+            Box::new(HirExpr::Lit(HirLit::F64(f64::from(unit)))),
+        );
+        let equal = HirExpr::Conditional(
+            Box::new(integral),
+            Box::new(same_unit),
+            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+            HirType::Bool,
+        );
+        Ok(Some(if negated {
+            HirExpr::BinOp(BinOp::EqEqEq, Box::new(equal), Box::new(HirExpr::Lit(HirLit::Bool(false))))
+        } else {
+            equal
+        }))
+    }
+
     fn lower_string_index_optional_from_values(
         &mut self,
         receiver: HirExpr,
