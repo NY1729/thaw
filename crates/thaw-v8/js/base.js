@@ -379,13 +379,32 @@ const listening = (target) => {
     return __thaw_emit_uncaught(error, 'unhandledRejection') ? undefined : error;
   };
   globalThis.__thaw_rejection_handled = (promise) => { emit('rejectionHandled', promise); };
-  globalThis.__thaw_before_exit_event = () => { if (!process._exiting) emit('beforeExit', Number(process.exitCode ?? 0)); };
+  // `process.finalization`, as thaw-js's (process_members.rs): each callback runs once, before the event's listeners
+  let finalizers = [];
+  const finalize = (event) => {
+    const due = finalizers.filter((f) => f.event === event);
+    finalizers = finalizers.filter((f) => f.event !== event);
+    for (let i = 0; i < due.length; i++) Reflect.apply(due[i].callback, undefined, [due[i].target, event]);
+  };
+  const registerAt = (event) => (obj, onFinalization) => {
+    if (typeof obj !== 'object' || obj === null) throw __thaw_node_code(new TypeError('The "obj" argument must be of type object.'), 'ERR_INVALID_ARG_TYPE');
+    if (typeof onFinalization !== 'function') throw __thaw_node_code(new TypeError('The "onFinalization" argument must be of type function.'), 'ERR_INVALID_ARG_TYPE');
+    finalizers.push({ target: obj, callback: onFinalization, event });
+  };
+  const register = registerAt('exit'), registerBeforeExit = registerAt('beforeExit');
+  process.finalization = {
+    register: (obj, onFinalization) => register(obj, onFinalization),
+    registerBeforeExit: (obj, onFinalization) => registerBeforeExit(obj, onFinalization),
+    unregister: (obj) => { finalizers = finalizers.filter((f) => f.target !== obj); },
+  };
+  globalThis.__thaw_before_exit_event = () => { if (!process._exiting) { finalize('beforeExit'); emit('beforeExit', Number(process.exitCode ?? 0)); } };
   // the natural end of the program: emits `exit` once and gives the status
   globalThis.__thaw_exit_event = () => {
     if (!process._exiting) {
       // `destroy` for the promises still live, as thaw-js
       if (globalThis.__thaw_async_hook_bus?.enabled) __thaw_async_hooks_promise(4);
       process._exiting = true;
+      finalize('exit');
       emit('exit', Number(process.exitCode ?? 0));
     }
     return Number(process.exitCode ?? 0);
