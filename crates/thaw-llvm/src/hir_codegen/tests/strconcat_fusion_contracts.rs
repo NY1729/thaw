@@ -76,6 +76,18 @@ fn a_number_boxed_into_any_keeps_its_value() {
 
 // `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
 #[test]
+fn spread_drains_a_class_iterator_borrowed_from_an_array() {
+    let source = r#"
+        class B { private a = [1, 2]; [Symbol.iterator]() { return this.a[Symbol.iterator](); } }
+        function main(): void {
+            const xs: number[] = [0, ...new B()];
+            console.log([...new B()], xs, xs[1] + xs[2], Array.from(new B()));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "spread_class_engine_iterator"), "[ 1, 2 ] [ 0, 1, 2 ] 3 [ 1, 2 ]\n");
+}
+
+#[test]
 fn exec_sees_a_subject_that_grew() {
     let source = r##"function main(): void {
   let s = "a1 ".repeat(40); let out = "";
