@@ -396,6 +396,9 @@ impl VisitMut for LocalTypeLifter {
             let name = match &statement {
                 Stmt::Decl(Decl::TsInterface(declaration)) => Some(declaration.id.sym.to_string()),
                 Stmt::Decl(Decl::TsTypeAlias(declaration)) => Some(declaration.id.sym.to_string()),
+                Stmt::Decl(Decl::TsEnum(declaration)) if constant_enum(declaration) => {
+                    Some(declaration.id.sym.to_string())
+                }
                 _ => None,
             };
             match name {
@@ -409,9 +412,71 @@ impl VisitMut for LocalTypeLifter {
     }
 }
 
+/// An enum whose values need nothing from the enclosing function: no initializer names anything.
+fn constant_enum(declaration: &swc_ecma_ast::TsEnumDecl) -> bool {
+    struct Mentions(bool);
+    impl Visit for Mentions {
+        fn visit_ident(&mut self, _: &swc_ecma_ast::Ident) {
+            self.0 = true;
+        }
+    }
+    declaration.members.iter().all(|member| {
+        let mut mentions = Mentions(false);
+        member.init.visit_with(&mut mentions);
+        !mentions.0
+    })
+}
+
+#[derive(Default)]
+struct EnumNames(HashSet<String>);
+
+impl Visit for EnumNames {
+    fn visit_ts_enum_decl(&mut self, declaration: &swc_ecma_ast::TsEnumDecl) {
+        self.0.insert(declaration.id.sym.to_string());
+    }
+}
+
+/// How often each name is declared anywhere in the module, as a value or an enum.
+#[derive(Default)]
+struct DeclaredValues(HashMap<String, usize>);
+
+impl DeclaredValues {
+    fn add(&mut self, name: &str) {
+        *self.0.entry(name.to_string()).or_default() += 1;
+    }
+}
+
+impl Visit for DeclaredValues {
+    fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
+        self.add(&binding.id.sym);
+    }
+    fn visit_simple_assign_target(&mut self, target: &SimpleAssignTarget) {
+        if !matches!(target, SimpleAssignTarget::Ident(_)) {
+            target.visit_children_with(self);
+        }
+    }
+    fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+        self.add(&declaration.ident.sym);
+        declaration.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+        self.add(&declaration.ident.sym);
+        declaration.visit_children_with(self);
+    }
+    fn visit_ts_enum_decl(&mut self, declaration: &swc_ecma_ast::TsEnumDecl) {
+        self.add(&declaration.id.sym);
+    }
+    fn visit_import_decl(&mut self, import: &swc_ecma_ast::ImportDecl) {
+        for specifier in &import.specifiers {
+            self.add(&specifier.local().sym);
+        }
+    }
+}
+
 /// Moves `type`/`interface` declarations nested in function bodies/blocks to module level. Types
 /// are erased and resolved by name, so this is sound when the name is unique in the module; a
-/// colliding name keeps the original statement (and its diagnostic).
+/// colliding name keeps the original statement (and its diagnostic). An `enum` with constant
+/// values moves the same way when no other declaration in the module has its name.
 fn lift_local_type_declarations(module: &Module) -> Module {
     #[derive(Default)]
     struct Names(HashMap<String, usize>);
@@ -422,6 +487,9 @@ fn lift_local_type_declarations(module: &Module) -> Module {
                     *self.0.entry(d.id.sym.to_string()).or_default() += 1;
                 }
                 if let Stmt::Decl(Decl::TsTypeAlias(d)) = statement {
+                    *self.0.entry(d.id.sym.to_string()).or_default() += 1;
+                }
+                if let Stmt::Decl(Decl::TsEnum(d)) = statement {
                     *self.0.entry(d.id.sym.to_string()).or_default() += 1;
                 }
             }
@@ -462,6 +530,12 @@ fn lift_local_type_declarations(module: &Module) -> Module {
             _ => {}
         }
     }
+    // An enum is also a value: any other declaration of its name keeps it where it is.
+    let mut values = DeclaredValues::default();
+    module.visit_with(&mut values);
+    let mut enums = EnumNames::default();
+    module.visit_with(&mut enums);
+    top_names.extend(enums.0.into_iter().filter(|name| values.0.get(name) != Some(&1)));
     let mut lifter = LocalTypeLifter { top_names, counts: names.0, lifted: Vec::new() };
     let mut result = module.clone();
     // Walk function bodies only (statement lists at the module top level are left alone).
