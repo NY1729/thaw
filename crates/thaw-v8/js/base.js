@@ -351,7 +351,7 @@ const listening = (target) => {
     const emitted = listening(stream);
     const done = (cb) => { if (typeof cb === 'function') nextTick(cb); };
     stream.fd = fd;
-    stream.write = (chunk, encoding, cb) => { __write(fd, String(chunk)); done(typeof encoding === 'function' ? encoding : cb); return true; };
+    stream.write = (chunk, encoding, cb) => { __write(fd, ArrayBuffer.isView(chunk) ? chunk : String(chunk)); done(typeof encoding === 'function' ? encoding : cb); return true; };
     // as Node: the standard streams are never closed
     stream.end = (chunk, encoding, cb) => {
       const callback = [chunk, encoding, cb].find((a) => typeof a === 'function');
