@@ -520,7 +520,7 @@ fn reaches_unseen_code(source: &str) -> bool {
 pub fn gated_natives(source: &str) -> Vec<&'static str> {
     // natives only thaw-js registers: V8 is not the default for code that names them
     let thaw_js_only = [
-        "__thaw_hpack_", "__thaw_worker_spawn",
+        "__thaw_worker_spawn",
         "__thaw_heap_snapshot", "__thaw_register_native_bundle",
     ]
     .iter()

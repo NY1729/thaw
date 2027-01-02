@@ -11,6 +11,7 @@ import { gzipSync } from "node:zlib";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { createServer as createNetServer, connect } from "node:net";
 import * as asyncHooks from "node:async_hooks";
+import { createServer as createHttp2Server, connect as connectHttp2 } from "node:http2";
 import { performance as hooksPerformance, createHistogram } from "node:perf_hooks";
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
@@ -343,3 +344,19 @@ als.run("als", () => {
 hook.disable();
 const namespaced: any = asyncHooks;
 process.on("exit", () => { console.log(stores.sort().join(), timeouts, typeof namespaced.executionAsyncId, Number(namespaced.asyncWrapProviders.NONE)); });
+// node:http2 (HPACK huffman natives); printed at exit, so its timing does not reorder the lines above
+const h2Seen: string[] = [];
+const h2Server: any = createHttp2Server();
+h2Server.on("stream", (stream: any, headers: any) => {
+  stream.respond({ ":status": 200, "x-long": String(headers["x-long"]) + "!" });
+  stream.end("hi " + String(headers[":path"]));
+});
+h2Server.listen(0, "127.0.0.1", () => {
+  const session: any = connectHttp2("http://127.0.0.1:" + Number((h2Server.address() as any).port));
+  const h2Request: any = session.request({ ":path": "/h2c", "x-long": "www.example.com" });
+  h2Request.on("response", (h: any) => { h2Seen.push(String(h[":status"]) + " " + String(h["x-long"])); });
+  h2Request.on("data", (chunk: any) => { h2Seen.push(String(chunk)); });
+  h2Request.on("end", () => { session.close(); h2Server.close(); });
+  h2Request.end();
+});
+process.on("exit", () => { console.log(h2Seen.join()); });

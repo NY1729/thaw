@@ -53,3 +53,4 @@ resolve4 192.0.2.7
 beforeExit
 exit 0
 accepted=undefined,await=als,client=als,microtask=als,then=als,tick=als,timeout=als 2 function 0
+200 www.example.com!,hi /h2c
