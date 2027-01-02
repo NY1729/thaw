@@ -330,6 +330,30 @@ fn push_on_a_logical_assignment_of_an_any_member_like_node() {
 }
 
 #[test]
+fn a_for_of_item_of_an_array_parameter_fills_a_number_slot() {
+    let source = r#"
+        function* each(xs: number[]): Generator<number> {
+            for (const x of xs) { yield x; }
+        }
+        function f(xs: number[]): number[] {
+            const out: number[] = [];
+            for (const x of xs) {
+                const y: number = x;
+                const o: { v: number } = { v: x };
+                let z = 0;
+                z = x;
+                out.push(y, o.v, z);
+            }
+            return out;
+        }
+        function main(): void {
+            console.log(f([5]), [...each([6, 7])]);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "for_of_param_item_into_number"), "[ 5, 5, 5 ] [ 6, 7 ]\n");
+}
+
+#[test]
 fn for_of_over_an_any_array_sees_the_body_changes_like_node() {
     let source = r####"function main(): void {
   const a: any = [1, 2, 3]; let r = ""; for (const x of a) { r += x; if (a.length < 5) a.push(x); } console.log(r);
@@ -816,25 +840,19 @@ fn an_enum_declared_inside_a_function_works() {
 }
 
 #[test]
-fn a_for_of_item_of_an_array_parameter_fills_a_number_slot() {
+fn a_top_level_generic_without_a_return_annotation_is_inferred_per_use() {
     let source = r#"
-        function* each(xs: number[]): Generator<number> {
-            for (const x of xs) { yield x; }
-        }
-        function f(xs: number[]): number[] {
-            const out: number[] = [];
-            for (const x of xs) {
-                const y: number = x;
-                const o: { v: number } = { v: x };
-                let z = 0;
-                z = x;
-                out.push(y, o.v, z);
-            }
-            return out;
-        }
+        const base = 10;
+        function pair<T>(x: T) { return [x, x]; }
+        const wrap = <T>(x: T) => ({ v: x });
+        const plus = function <T>(x: T) { return [x, base]; };
+        function twice<T>(x: T) { return pair(wrap(x).v); }
+        function unused<T>(x: T) { return x; }
+        function helper(): number { return twice(4)[1] + pair(1)[0]; }
         function main(): void {
-            console.log(f([5]), [...each([6, 7])]);
+            console.log(pair(1)[1] + 1, pair("a")[0].length, wrap(2).v * 3, wrap("bb").v.length);
+            console.log(plus("q")[1], helper(), twice("zz")[0].length);
         }
     "#;
-    assert_eq!(compile_and_run(source, "for_of_param_item_into_number"), "[ 5, 5, 5 ] [ 6, 7 ]\n");
+    assert_eq!(compile_and_run(source, "top_level_unannotated_generic"), "2 1 6 2\n10 5 2\n");
 }
