@@ -764,3 +764,18 @@ function main(): void {
         "false,true,false,false\nfalse,true,true,false\nfalse,true,false,false\ntrue,false,false,false\nfalse,true,false,false\nfalse,true,false,false\n"
     );
 }
+
+#[test]
+fn a_generic_function_declared_inside_a_function_is_specialized() {
+    let source = r#"
+        function main(): void {
+            console.log(id(5), id("b"));
+            function id<T>(x: T): T { return x; }
+            function count<T>(xs: T[], i: number): number { return i < xs.length ? 1 + count(xs, i + 1) : 0; }
+            const k = 3;
+            function plus<T>(x: T) { return [x, x].length + k; }
+            console.log(count([1, 2, 3], 0), count(["q"], 0), plus(true));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "nested_generic_function"), "5 b\n3 1 5\n");
+}
