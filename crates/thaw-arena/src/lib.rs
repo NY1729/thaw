@@ -285,7 +285,7 @@ pub fn register_capacity(pointer: *const u8, size: usize) {
 }
 
 /// Smallest allocation volume between two automatic resets. Each reset marks
-/// the whole live native graph, so the threshold also doubles with the
+/// the whole live native graph, so the threshold also grows with the
 /// surviving bytes (see `reset_if_grown`) to keep the amortized cost linear.
 const AUTO_RESET_FLOOR: usize = 1 << 20;
 
@@ -1401,7 +1401,7 @@ impl Drop for ResetHold {
 /// with no native frame holding arena pointers), the counterpart of the
 /// per-invocation reset in Lambda programs. It only acts when tracing is on --
 /// a plain bulk reset would free live values -- and only after the arena has
-/// handed out `NEXT_AUTO_RESET` bytes, which then doubles with the surviving
+/// handed out `NEXT_AUTO_RESET` bytes, which then grows with the surviving
 /// bytes so a large live graph is not re-marked on every turn.
 #[no_mangle]
 pub extern "C" fn thaw_arena_reset_if_grown() {
@@ -1426,10 +1426,10 @@ fn thaw_arena_reset_if_grown_forced() {
             .map(|record| record.size)
             .sum()
     });
-    // A reset costs time proportional to what survives, and at least twice that much must be allocated before the
-    // next one, so the amortised cost per allocated byte does not grow with the live graph (no thrashing on a large
+    // A reset costs time proportional to what survives, and at least four times that much must be allocated before
+    // the next one, so the amortised cost per allocated byte does not grow with the live graph (no thrashing on a large
     // live Map): the record extra only changes how fast small allocations (36 B + 24 B record) reach the threshold.
-    let next = AUTO_RESET_FLOOR.max(surviving.saturating_mul(2));
+    let next = AUTO_RESET_FLOOR.max(surviving.saturating_mul(4));
     NEXT_AUTO_RESET.with(|cell| cell.set(next));
     RECORD_EXTRA.with(|extra| extra.set(record_extra_for(next)));
 }
