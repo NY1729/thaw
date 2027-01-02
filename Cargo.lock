@@ -3765,6 +3765,7 @@ dependencies = [
  "signature 2.2.0",
  "thaw-arena",
  "thaw-bridge",
+ "thaw-sqlite",
  "url",
  "v8",
  "webpki-roots",

@@ -16,14 +16,17 @@ default = ["zstd", "tls"]
 # always on, like zstd; for thaw-js's `cfg`s
 tls = []
 zstd = ["dep:zstd-safe", "zstd-safe/zstdmt"]
+# node:sqlite natives; off by default, so programs without it link no SQLite.
+sqlite = ["dep:thaw-sqlite"]
 
 [dependencies]
 v8 = "=158.1.0"
 thaw-arena = { path = "../thaw-arena" }
+thaw-sqlite = { path = "../thaw-sqlite", optional = true }
 url = "2.5.8"
 libc = "0.2"
 # thaw-js's os_native.rs
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # thaw-js's zlib.rs
 flate2 = { version = "1", features = ["zlib-rs"] }
 brotli = "8"

@@ -224,10 +224,24 @@ fn lower_class_constructor(
                         HirExpr::OptionalIsNone(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
                         HirExpr::OptionalValue(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
                     ),
-                    HirType::Nullish(payload) => (
-                        HirExpr::NullishIsUndefined(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
-                        HirExpr::Var(raw.name.clone()),
-                    ),
+                    HirType::Nullish(payload) => {
+                        let held = || Box::new(HirExpr::Var(raw.name.clone()));
+                        // `p: T | null = d`: a provided argument is `T` or `null`, never `undefined`.
+                        let provided = if parameter.ty == HirType::Nullable(payload.clone()) {
+                            HirExpr::Conditional(
+                                Box::new(HirExpr::NullishIsNone(held(), payload.as_ref().clone())),
+                                Box::new(HirExpr::NullableNone(payload.as_ref().clone())),
+                                Box::new(HirExpr::NullableSome(
+                                    Box::new(HirExpr::NullishValue(held(), payload.as_ref().clone())),
+                                    payload.as_ref().clone(),
+                                )),
+                                parameter.ty.clone(),
+                            )
+                        } else {
+                            HirExpr::Var(raw.name.clone())
+                        };
+                        (HirExpr::NullishIsUndefined(held(), payload.as_ref().clone()), provided)
+                    }
                     other => return Err(format!("defaulted constructor parameter needs an undefined-capable ABI type, got {other:?}")),
                 };
                 // a class used as an `any` value takes its parameters as `Json`: decode the provided one to the declared type
@@ -939,6 +953,13 @@ fn lower_class_methods(
                         unbound_declared_ret.clone()
                     }
                 }
+            };
+            // A generator whose yields read `this` infers nothing detached: take the bound type.
+            let unbound_ret = if method.function.is_generator && hir_type_contains_dynamic(&unbound_ret)
+            {
+                method_ret.clone()
+            } else {
+                unbound_ret
             };
             record_fn_loc(&unbound_symbol, method.span);
             functions.push(HirFunction {

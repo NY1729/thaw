@@ -2695,6 +2695,11 @@ impl<'a> FnLowerer<'a> {
                                     format!("{source_name}__thaw_{}", self.next_binding);
                                 self.next_binding += 1;
                                 self.scope.insert(item_name.clone(), item_ty.clone());
+                                // Optional only for a possible hole: a `number`/`string` slot takes the
+                                // value, as it does for `const v = xs[i]`.
+                                if array_holes_possible && matches!(item_ty, HirType::Optional(_)) {
+                                    self.index_read_bindings.insert(item_name.clone());
+                                }
                                 self.bindings
                                     .entry(source_name)
                                     .or_default()

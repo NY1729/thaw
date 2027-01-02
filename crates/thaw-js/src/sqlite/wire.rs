@@ -133,7 +133,7 @@ pub(crate) fn decode_params(json: &str) -> Result<Vec<(Key, Value)>, String> {
     if json.is_empty() {
         return Ok(Vec::new());
     }
-    let Native::Array(pairs) = parse_native(json)? else {
+    let Native::Array(pairs) = parse_native(json).map_err(|e| e.to_string())? else {
         return Err("params must be an array".to_string());
     };
     pairs

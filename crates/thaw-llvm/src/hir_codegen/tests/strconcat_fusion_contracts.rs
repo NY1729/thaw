@@ -76,6 +76,18 @@ fn a_number_boxed_into_any_keeps_its_value() {
 
 // `exec` keeps the decoded subject between calls; a string grown in place must be decoded again. Output from node.
 #[test]
+fn spread_drains_a_class_iterator_borrowed_from_an_array() {
+    let source = r#"
+        class B { private a = [1, 2]; [Symbol.iterator]() { return this.a[Symbol.iterator](); } }
+        function main(): void {
+            const xs: number[] = [0, ...new B()];
+            console.log([...new B()], xs, xs[1] + xs[2], Array.from(new B()));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "spread_class_engine_iterator"), "[ 1, 2 ] [ 0, 1, 2 ] 3 [ 1, 2 ]\n");
+}
+
+#[test]
 fn exec_sees_a_subject_that_grew() {
     let source = r##"function main(): void {
   let s = "a1 ".repeat(40); let out = "";
@@ -349,6 +361,30 @@ fn push_on_a_logical_assignment_of_an_any_member_like_node() {
 }
 
 #[test]
+fn a_for_of_item_of_an_array_parameter_fills_a_number_slot() {
+    let source = r#"
+        function* each(xs: number[]): Generator<number> {
+            for (const x of xs) { yield x; }
+        }
+        function f(xs: number[]): number[] {
+            const out: number[] = [];
+            for (const x of xs) {
+                const y: number = x;
+                const o: { v: number } = { v: x };
+                let z = 0;
+                z = x;
+                out.push(y, o.v, z);
+            }
+            return out;
+        }
+        function main(): void {
+            console.log(f([5]), [...each([6, 7])]);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "for_of_param_item_into_number"), "[ 5, 5, 5 ] [ 6, 7 ]\n");
+}
+
+#[test]
 fn for_of_over_an_any_array_sees_the_body_changes_like_node() {
     let source = r####"function main(): void {
   const a: any = [1, 2, 3]; let r = ""; for (const x of a) { r += x; if (a.length < 5) a.push(x); } console.log(r);
@@ -453,6 +489,16 @@ fn group_by_takes_any_items_and_keys_like_node() {
         compile_and_run(source, "group_by_takes_any_items_and_keys_like_node"),
         "[Object: null prototype] {\n  x: [ { t: 'x', n: 1 }, { t: 'x', n: 3 } ],\n  y: [ { t: 'y', n: 2 } ]\n}\n[Object: null prototype] { '0': [ 2 ], '1': [ 1, 3 ] }\n2\n"
     );
+}
+
+#[test]
+fn a_record_constraint_accepts_a_plain_object() {
+    let source = r#"
+        function size<E extends Record<string, unknown>>(e: E): number { return Object.keys(e).length; }
+        function sum<N extends Record<string, number>>(n: N): number { return Object.values(n).length; }
+        function main(): void { console.log(size({ a: 1, b: "x" }), sum({ c: 2 })); }
+    "#;
+    assert_eq!(compile_and_run(source, "record_constraint_object"), "2 1\n");
 }
 
 #[test]
@@ -633,6 +679,21 @@ function main(): void {
 }
 
 #[test]
+fn optional_chains_walk_recursive_types_like_node() {
+    let source = r#"
+        interface Tree { v: number; left?: Tree }
+        class L { constructor(public v: number, public next: L | null = null) {} }
+        function main(): void {
+            const t: Tree = { v: 1, left: { v: 2, left: { v: 4 } } };
+            console.log(t.left?.left?.v, t.left?.left?.left?.v ?? -1);
+            const l = new L(1, new L(2, new L(3)));
+            console.log(l.next?.next?.v, l.next?.next?.next?.v ?? 0, l.next?.next?.next === null);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "recursive_optional_chains"), "4 -1\n3 0 true\n");
+}
+
+#[test]
 fn reduce_with_a_type_argument_types_its_initial_value_like_node() {
     let source = r####"function main(): void {
   const names = ["ann", "bob", "al"];
@@ -710,6 +771,19 @@ fn one_character_reads_behave_like_node() {
         compile_and_run(source, "one_character_reads_behave_like_node"),
         "az a true ab ab\n1 1 é é\n"
     );
+}
+
+#[test]
+fn an_unannotated_generator_method_may_read_this() {
+    let source = r#"
+        class B {
+            a = [1, 2];
+            *items() { for (const x of this.a) yield x; }
+            *[Symbol.iterator]() { yield this.a[1]; }
+        }
+        function main(): void { console.log([...new B().items()], [...new B()]); }
+    "#;
+    assert_eq!(compile_and_run(source, "unannotated_generator_method_this"), "[ 1, 2 ] [ 2 ]\n");
 }
 
 #[test]

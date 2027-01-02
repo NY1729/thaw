@@ -5150,7 +5150,16 @@ impl<'a> FnLowerer<'a> {
                             let iterator_type = self.infer_expr_type(&iterator)?;
                             let name = format!("__thaw_iterator_{}", self.next_binding);
                             self.next_binding += 1;
-                            if let Some((collected, _)) =
+                            if iterator_type == HirType::JsValue {
+                                // `return this.items[Symbol.iterator]()`: drain the engine iterator.
+                                let iterator = self.coerce_to_declared(&HirType::Json, iterator)?;
+                                let (producer, producer_type) = self.dynamic_iterator_adapter(
+                                    iterator, name, HirType::Json, false, false, true)?;
+                                value = self
+                                    .collect_generator_for_array_spread(producer, &producer_type)?
+                                    .ok_or("spread of an engine iterator")?
+                                    .0;
+                            } else if let Some((collected, _)) =
                                 self.collect_generator_for_array_spread(iterator.clone(), &iterator_type)?
                             {
                                 value = collected;
