@@ -80,6 +80,32 @@ fn node_authorization_error(error: &RustlsError) -> String {
     .to_string()
 }
 
+/// OpenSSL tells a self-signed leaf apart from a missing issuer; rustls does not.
+fn self_signed_code(error: &RustlsError, leaf: &CertificateDer<'_>) -> Option<&'static str> {
+    use rustls::CertificateError as C;
+    // `Other` covers webpki's CaUsedAsEndEntity, what `openssl req -x509` leaves behind
+    if !matches!(
+        error,
+        RustlsError::InvalidCertificate(C::UnknownIssuer | C::Other(_))
+    ) {
+        return None;
+    }
+    let (_, certificate) = x509_parser::parse_x509_certificate(leaf.as_ref()).ok()?;
+    (certificate.issuer().as_raw() == certificate.subject().as_raw())
+        .then_some("DEPTH_ZERO_SELF_SIGNED_CERT")
+}
+
+/// OpenSSL's text for an X509 verify code, which Node uses as the error message.
+fn verify_message(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "DEPTH_ZERO_SELF_SIGNED_CERT" => "self-signed certificate",
+        "UNABLE_TO_VERIFY_LEAF_SIGNATURE" => "unable to verify the first certificate",
+        "CERT_HAS_EXPIRED" => "certificate has expired",
+        "CERT_NOT_YET_VALID" => "certificate is not yet valid",
+        _ => return None,
+    })
+}
+
 impl std::fmt::Debug for RecordingServerVerifier {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -131,7 +157,10 @@ impl rustls::client::danger::ServerCertVerifier for RecordingServerVerifier {
             }
             Ok(())
         })();
-        let error = validation.as_ref().err().map(node_authorization_error);
+        let error = validation.as_ref().err().map(|error| {
+            self_signed_code(error, end_entity)
+                .map_or_else(|| node_authorization_error(error), str::to_string)
+        });
         if let Ok(mut result) = self.result.lock() {
             *result = error.clone();
         }
@@ -498,9 +527,20 @@ impl TlsClientJob {
         let mut connection = ClientConnection::new(self.config, self.name)
             .map_err(|error| format!("err:{error}"))?;
         while connection.is_handshaking() {
-            connection
-                .complete_io(&mut socket)
-                .map_err(|error| format!("err:{error}"))?;
+            connection.complete_io(&mut socket).map_err(|error| {
+                let code = self
+                    .verifier_result
+                    .lock()
+                    .ok()
+                    .and_then(|result| result.clone());
+                match code
+                    .as_deref()
+                    .and_then(|code| Some((code, verify_message(code)?)))
+                {
+                    Some((code, message)) => format!("err:cert:{code}:{message}"),
+                    None => format!("err:{error}"),
+                }
+            })?;
         }
         Ok(TlsClientDone {
             connection,
@@ -1402,5 +1442,44 @@ pub(crate) fn client_options<'a>(
         report_alpn: true,
         reject_unauthorized: verification != "0",
         defer_name_verification,
+    }
+}
+
+#[cfg(test)]
+mod self_signed_code_tests {
+    use super::*;
+
+    const SELF_SIGNED_CA: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIC/jCCAeagAwIBAgIUOHppKwXGa8ETEoHbdCEvnTDw0XkwDQYJKoZIhvcNAQEL\n\
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI3MDEwMjA1MjQzMloXDTI3MDEw\n\
+NDA1MjQzMlowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF\n\
+AAOCAQ8AMIIBCgKCAQEAjeURlUSmK5Aut/vsdvCDffvQ9CexftBXbDbuJZQJr2IY\n\
+mbLX6p2zWzbRBZwLcsUEOG7hIAIHtwUnRQo/dWrrzrBoH1QB8zc997MS+0kv3vax\n\
+BGJKYViL+1f+uzLZIowIhF+JUyQedawZ9d7NTT2SefVmtgJIZ0aZdk8cyBH0fQxU\n\
+SAbSGBY63NWADenWDYnMRbpR8zH8acMidNCUeDqUMyVKgqcD5tWGndjB7a/TcKSQ\n\
+hwY+VeWPXyhF/Ym3Bx0aT81SRuZeZNzunPriucC8jBMTf3NEaIoDZ1UMJAWjHWLS\n\
+NCjZ1MP5srw235DaN+AItZJWEek9GxIOK6hYDmsH6QIDAQABo0gwRjAdBgNVHQ4E\n\
+FgQUJAnHeok7KVyrK6aQu5tjd2rgUNIwDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREE\n\
+DTALgglsb2NhbGhvc3QwDQYJKoZIhvcNAQELBQADggEBAAtZYhvzqRuwJRymUCYC\n\
+p0R83Cml09qwSs7SJGvRFayxpWpHbK/HvrFWeU+fjUJsME7lehipn1qUtfFCgImC\n\
+2XC5GtDPj1FPzwnmGnS3VGmEKSJR2O/dikmZ95PJcfhZFI1MPMJVL8vwktoZKsNO\n\
+YXCDldS/A0PxNn2T6SKmebbMknxu553DpF8G7HaiTO2doHzWXjqw/JfOOa+UICpo\n\
+nhlDyre/zJ+E5kTbpjypHN2RWVMjllthi8NqomFBc9jr/HrUPrNShRfCc5V8bTQb\n\
+kzpS8vgdiqNZCd+hOuHl1OeXlCjhTfmt0mS5pQnU93J/YIEHW236zB9XPMPbh1gB\n\
+WZc=\n\
+-----END CERTIFICATE-----\n\
+";
+
+    #[test]
+    fn a_self_signed_leaf_has_its_own_verify_code() {
+        let der = decode_pem_blocks(SELF_SIGNED_CA, "CERTIFICATE").unwrap();
+        let leaf = CertificateDer::from(der[0].clone());
+        let unknown = RustlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert_eq!(
+            self_signed_code(&unknown, &leaf),
+            Some("DEPTH_ZERO_SELF_SIGNED_CERT")
+        );
+        let expired = RustlsError::InvalidCertificate(rustls::CertificateError::Expired);
+        assert_eq!(self_signed_code(&expired, &leaf), None);
     }
 }
