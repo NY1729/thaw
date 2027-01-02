@@ -2,7 +2,7 @@
 // thread (sysio.rs) and the event loop hands each batch to globalThis.__thaw_stdin_dispatch.
 (function () {
   const stdinListeners = new Map();
-  let stdinEncoding;
+  let stdinEncoding, stdinDecoder;
   let stdinStarted = false;
   let stdinPaused = false;
   let stdinPending = [];
@@ -14,12 +14,19 @@
       const event = stdinPending.shift();
       if (event.type === 'data') {
         const value = Buffer.from(event.value, 'hex');
-        const chunk = stdinEncoding ? value.toString(stdinEncoding) : value;
-        for (const listener of (stdinListeners.get('data') || []).slice()) listener(chunk);
+        // a character may be split between two reads: the decoder keeps its first bytes for the next one
+        const chunk = stdinDecoder ? stdinDecoder.decode(value, { stream: true }) : stdinEncoding ? value.toString(stdinEncoding) : value;
+        if (chunk.length) emitData(chunk);
       } else {
+        // as Node's StringDecoder, an odd last byte of utf16le is dropped
+        const rest = stdinDecoder && stdinDecoder.encoding === 'utf-8' ? stdinDecoder.decode() : '';
+        if (rest) emitData(rest);
         for (const listener of (stdinListeners.get('end') || []).slice()) listener();
       }
     }
+  };
+  const emitData = chunk => {
+    for (const listener of (stdinListeners.get('data') || []).slice()) listener(chunk);
   };
   const startStdin = () => {
     if (stdinStarted) return;
@@ -29,7 +36,14 @@
   const stdin = {
     fd: 0,
     isTTY: globalThis.__thaw_process_is_tty(0) ? true : undefined,
-    setEncoding(encoding) { stdinEncoding = String(encoding); return this; },
+    // ponytail: only utf8 and utf16le carry split characters; base64 would need its own carry
+    setEncoding(encoding) {
+      stdinEncoding = String(encoding);
+      const name = stdinEncoding.toLowerCase().replace('-', '');
+      const label = name === 'utf8' ? 'utf-8' : name === 'utf16le' || name === 'ucs2' ? 'utf-16le' : undefined;
+      stdinDecoder = label && new TextDecoder(label, { ignoreBOM: true });
+      return this;
+    },
     on(name, listener) {
       const key = String(name), listeners = stdinListeners.get(key) || [];
       listeners.push(listener);

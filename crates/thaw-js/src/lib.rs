@@ -110,6 +110,7 @@ mod reflect;
 pub mod scan;
 pub mod scan_names;
 mod shared_globals;
+mod stdin_native;
 mod strict;
 mod symbol_table;
 mod sys;
