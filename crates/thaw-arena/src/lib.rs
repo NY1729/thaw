@@ -289,6 +289,19 @@ pub fn register_capacity(pointer: *const u8, size: usize) {
 /// surviving bytes (see `reset_if_grown`) to keep the amortized cost linear.
 const AUTO_RESET_FLOOR: usize = 1 << 20;
 
+/// Up to this threshold the next reset waits for four times the surviving bytes, beyond it for twice: on a
+/// large live graph the extra headroom would be resident memory.
+const EAGER_GROWTH_BYTES: usize = 32 << 20;
+
+/// The bytes to allocate before the next automatic reset.
+fn next_reset_after(surviving: usize) -> usize {
+    surviving
+        .saturating_mul(4)
+        .min(EAGER_GROWTH_BYTES)
+        .max(surviving.saturating_mul(2))
+        .max(AUTO_RESET_FLOOR)
+}
+
 /// Resident size of one tracing record (`PendingAllocation`, and about the same once settled into `ALLOCATIONS`).
 const RECORD_BYTES: usize = std::mem::size_of::<PendingAllocation>();
 
@@ -1426,10 +1439,10 @@ fn thaw_arena_reset_if_grown_forced() {
             .map(|record| record.size)
             .sum()
     });
-    // A reset costs time proportional to what survives, and at least four times that much must be allocated before
-    // the next one, so the amortised cost per allocated byte does not grow with the live graph (no thrashing on a large
+    // A reset costs time proportional to what survives, and at least twice that much must be allocated before the
+    // next one (four times while that stays under `EAGER_GROWTH_BYTES`: small heaps spend less time collecting), so the amortised cost per allocated byte does not grow with the live graph (no thrashing on a large
     // live Map): the record extra only changes how fast small allocations (36 B + 24 B record) reach the threshold.
-    let next = AUTO_RESET_FLOOR.max(surviving.saturating_mul(4));
+    let next = next_reset_after(surviving);
     NEXT_AUTO_RESET.with(|cell| cell.set(next));
     RECORD_EXTRA.with(|extra| extra.set(record_extra_for(next)));
 }
@@ -3326,5 +3339,14 @@ mod run_sweep_tests {
                 reference_sweep(&table, &sorted, &live_starts, generation);
             check_sweep_equivalence(&survivors, &ranges, &expected_survivors, &expected_ranges);
         }
+    }
+
+    #[test]
+    fn only_small_heaps_grow_four_times() {
+        let mb = 1 << 20;
+        assert_eq!(next_reset_after(0), AUTO_RESET_FLOOR);
+        assert_eq!(next_reset_after(5 * mb), 20 * mb);
+        assert_eq!(next_reset_after(12 * mb), 32 * mb);
+        assert_eq!(next_reset_after(100 * mb), 200 * mb);
     }
 }
