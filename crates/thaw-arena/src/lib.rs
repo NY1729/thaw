@@ -28,8 +28,8 @@ mod strings;
 #[cfg(test)]
 mod weak_pin_tests;
 pub use string_cache::{
-    lookup as cached_string, set_oracle as set_string_cache_oracle, shared_bytes as cached_bytes,
-    units as cached_units, Cached,
+    known_ascii_length, lookup as cached_string, set_oracle as set_string_cache_oracle,
+    shared_bytes as cached_bytes, units as cached_units, Cached,
 };
 pub use strings::*;
 pub mod error_wire;

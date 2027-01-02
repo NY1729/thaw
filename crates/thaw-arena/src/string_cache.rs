@@ -178,6 +178,15 @@ pub unsafe fn shared_bytes(pointer: *const c_char) -> Option<Rc<[u8]>> {
     })
 }
 
+/// The length of `pointer` when the cache already knows it is ASCII: one load, for `length` and `charCodeAt`.
+/// `None` also under the oracle, so a checked run goes through `lookup`.
+#[inline]
+pub fn known_ascii_length(pointer: *const c_char) -> Option<usize> {
+    let (key, length) = KEYS.with(|keys| keys[index(pointer as usize)].get());
+    (key == pointer as usize && length != 0 && ORACLE.load(Ordering::Relaxed) == 1)
+        .then(|| length - 1)
+}
+
 /// The cached view of `pointer`, when it is a string built by one of the noting producers in this generation.
 ///
 /// # Safety
