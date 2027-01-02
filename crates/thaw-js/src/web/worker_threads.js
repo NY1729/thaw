@@ -253,7 +253,7 @@
         online: false,
         cpuPending: new Map(),
         // 'message', 'exit' and the rest keep the AsyncLocalStorage store of this construction
-        asyncScope: __thaw_async_hooks_exports.AsyncLocalStorage.snapshot(),
+        asyncScope: __thaw_async_hooks_exports.AsyncLocalStorage.bind(function(run) { run(); }),
       };
       states.set(this, state);
       byHandle.set(handle, this);
