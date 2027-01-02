@@ -716,7 +716,7 @@ fn v8_missing_symbol(ir: &str) -> Option<&'static str> {
 // thaw-v8 gains them.
 fn v8_gap_name(text: &str) -> Option<&'static str> {
     const WORDS: [&str; 1] = ["ShadowRealm"];
-    const PROCESS: [&str; 3] = ["dlopen", "execve", "finalization"];
+    const PROCESS: [&str; 2] = ["dlopen", "execve"];
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let words: std::collections::HashSet<&str> = text.split(|c| !ident(c)).collect();
     WORDS.into_iter().find(|word| words.contains(word)).or_else(|| {
