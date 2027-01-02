@@ -60,44 +60,62 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// Drops the poll `emit_arena_poll` put in the header of a finished loop when nothing from
     /// the header on calls a function: such a loop allocates nothing, and the poll's call would
-    /// only slow it down.
+    /// only slow it down. When the only calls that can allocate are the cold arms of an array
+    /// write, the poll moves to just after them.
     fn drop_idle_arena_poll(&mut self, index: usize, header: BasicBlock<'ctx>) {
         let Some(function) = header.get_parent() else { return };
-        let calls = function
-            .get_basic_blocks()
-            .into_iter()
-            .skip_while(|block| *block != header)
-            .any(|block| {
+        if index >= self.arena_polls.len() {
+            return;
+        }
+        let callee_name = |instruction: inkwell::values::InstructionValue<'ctx>| {
+            let last = instruction.get_num_operands() - 1;
+            let Some(Operand::Value(BasicValueEnum::PointerValue(pointer))) = instruction.get_operand(last) else {
+                return None;
+            };
+            let value = inkwell::values::AnyValueEnum::from(BasicValueEnum::PointerValue(pointer));
+            FunctionValue::try_from(value).ok().map(|callee| callee.get_name().to_string_lossy().into_owned())
+        };
+        let mut cold = Vec::new();
+        for block in function.get_basic_blocks().into_iter().skip_while(|block| *block != header) {
+            // the `length` of a null string only throws
+            if block.get_name().to_bytes().starts_with(b"string_length_type_error") {
+                continue;
+            }
+            for instruction in
                 std::iter::successors(block.get_first_instruction(), |i| i.get_next_instruction())
-                    .any(|instruction| {
-                        // the `length` of a null string only throws
-                        if block.get_name().to_bytes().starts_with(b"string_length_type_error") {
-                            return false;
-                        }
-                        if instruction.get_opcode() != InstructionOpcode::Call {
-                            return false;
-                        }
-                        let last = instruction.get_num_operands() - 1;
-                        let callee = match instruction.get_operand(last) {
-                            Some(Operand::Value(BasicValueEnum::PointerValue(pointer))) => {
-                                FunctionValue::try_from(inkwell::values::AnyValueEnum::from(BasicValueEnum::PointerValue(pointer))).ok()
-                            }
-                            _ => None,
-                        };
-                        callee.is_none_or(|callee| {
-                            let name = callee.get_name().to_string_lossy();
-                            // these only read and allocate nothing in the arena: the out-of-range arm
-                            // of an inline `number[]` read, `s.length` and `s.charCodeAt(i)`
-                            name != "thaw_arena_poll"
-                                && name != "thaw_array_read_ptr_num"
-                                && name != "thaw_string_length"
-                                && name != "thaw_string_char_code_at"
-                                && !name.starts_with("llvm.")
-                        })
-                    })
-            });
-        if !calls && index < self.arena_polls.len() {
-            self.arena_polls.remove(index).erase_from_basic_block();
+            {
+                if instruction.get_opcode() != InstructionOpcode::Call {
+                    continue;
+                }
+                match callee_name(instruction).as_deref() {
+                    // these only read and allocate nothing in the arena: the out-of-range arm
+                    // of an inline `number[]` read, `s.length` and `s.charCodeAt(i)`
+                    Some("thaw_arena_poll" | "thaw_array_read_ptr_num" | "thaw_string_length"
+                        | "thaw_string_char_code_at") => {}
+                    Some("thaw_array_ensure_index" | "thaw_array_presence_mark") => cold.push(instruction),
+                    Some(name) if name.starts_with("llvm.") => {}
+                    _ => return,
+                }
+            }
+        }
+        self.arena_polls.remove(index).erase_from_basic_block();
+        let Some(poll) = self.module.get_function("thaw_arena_poll") else { return };
+        let resume = self.builder.get_insert_block();
+        for call in cold {
+            let Some(next) = call.get_next_instruction() else { continue };
+            // an inner loop already moved its poll here
+            if next.get_opcode() == InstructionOpcode::Call
+                && callee_name(next).as_deref() == Some("thaw_arena_poll")
+            {
+                continue;
+            }
+            self.builder.position_before(&next);
+            if self.builder.build_call(poll, &[], "arena_poll").is_ok() {
+                self.arena_polls.extend(next.get_previous_instruction());
+            }
+        }
+        if let Some(block) = resume {
+            self.builder.position_at_end(block);
         }
     }
 
