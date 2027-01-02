@@ -749,3 +749,18 @@ fn string_length_is_reread_after_the_string_grows() {
         "100 50 71 98 xqjcvo\n"
     );
 }
+
+// `text[i] === "e"` compares code units, and is still false outside the string or at a fractional index.
+#[test]
+fn comparing_one_character_behaves_like_node() {
+    let source = r####"function probe(t: string, i: number): string { return [t[i] === "e", t[i] !== "e", "é" === t[i], t[i] === "ee"].join(","); }
+function main(): void {
+  const t = "héllo🎉e";
+  for (const i of [-1, 1, 1.5, 7, 8, NaN]) console.log(probe(t, i));
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "comparing_one_character_behaves_like_node"),
+        "false,true,false,false\nfalse,true,true,false\nfalse,true,false,false\ntrue,false,false,false\nfalse,true,false,false\nfalse,true,false,false\n"
+    );
+}

@@ -6,11 +6,12 @@ import vm from "node:vm";
 import { Resolver } from "node:dns";
 import * as osNamespace from "node:os";
 import { createServer as createTlsServer, request as tlsRequest } from "node:https";
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { createServer as createNetServer, connect } from "node:net";
 import * as asyncHooks from "node:async_hooks";
+import v8 from "node:v8";
 import { createServer as createHttp2Server, connect as connectHttp2 } from "node:http2";
 import { performance as hooksPerformance, createHistogram } from "node:perf_hooks";
 import { Worker, MessageChannel } from "node:worker_threads";
@@ -365,6 +366,10 @@ als.run("als", () => {
 hook.disable();
 const namespaced: any = asyncHooks;
 process.on("exit", () => { console.log(stores.sort().join(), timeouts, typeof namespaced.executionAsyncId, Number(namespaced.asyncWrapProviders.NONE)); });
+// node:v8 heap snapshot: V8's own graph
+const snapshot: any = JSON.parse(readFileSync(String(v8.writeHeapSnapshot("/tmp/thaw-smoke.heapsnapshot")), "utf8"));
+console.log(Number(snapshot.snapshot.node_count) > 1000, snapshot.nodes.length === snapshot.snapshot.node_count * snapshot.snapshot.meta.node_fields.length);
+unlinkSync("/tmp/thaw-smoke.heapsnapshot");
 // node:http2 (HPACK huffman natives); printed at exit, so its timing does not reorder the lines above
 const h2Seen: string[] = [];
 const h2Server: any = createHttp2Server();

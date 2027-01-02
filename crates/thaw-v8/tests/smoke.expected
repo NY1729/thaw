@@ -40,6 +40,7 @@ perf_hooks number 1
 true,true,true,ERR_UNKNOWN_SIGNAL,true,EPERM,node,true,true,false,ENOENT,threw
 6 7 undefinedx,y,z
 ERR_SCRIPT_EXECUTION_TIMEOUT
+true true
 tick
 signal SIGUSR2
 received 4194304 bytes, then eof

@@ -1133,6 +1133,9 @@ pub unsafe extern "C" fn thaw_string_length(value: *const c_char) -> f64 {
     if value.is_null() {
         return 0.0;
     }
+    if let Some(length) = thaw_arena::known_ascii_length(value) {
+        return length as f64;
+    }
     // a recently built arena string: its length is cached (the string cache, `thaw_arena::cached_string`)
     match unsafe { thaw_arena::cached_string(value) } {
         Some(thaw_arena::Cached::Ascii(length)) => return length as f64,
@@ -1162,6 +1165,9 @@ pub unsafe extern "C" fn thaw_string_char_code_at(value: *const c_char, index: f
         return f64::NAN;
     }
     let index = index as usize;
+    if let Some(length) = thaw_arena::known_ascii_length(value) {
+        return if index < length { f64::from(unsafe { value.cast::<u8>().add(index).read() }) } else { f64::NAN };
+    }
     // a recently built arena string: the unit at `index` in O(1) (the string cache)
     match unsafe { thaw_arena::cached_string(value) } {
         Some(thaw_arena::Cached::Ascii(length)) => {
