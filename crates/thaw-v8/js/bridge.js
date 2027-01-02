@@ -340,38 +340,6 @@
     return JSON.stringify({ root, nodes, leases, napiLeases: [] });
   };
 
-  // a message for another thread (host query 60): everything is copied, nothing stays behind a handle
-  const encodeCopy = (result) => {
-    const nodes = [], seen = new Map();
-    const token = (v) => {
-      switch (typeof v) {
-        case 'undefined': return { u: 1 };
-        case 'boolean':
-        case 'string': return { v };
-        case 'number': return Object.is(v, -0) ? { nf: '-0' } : Number.isFinite(v) ? { v } : { nf: String(v) };
-        case 'bigint': return { bi: String(v) };
-      }
-      if (v === null) return { v };
-      // (a SharedArrayBuffer made by a script has no id compiled code could share it by)
-      if (typeof v !== 'object' || v instanceof SharedArrayBuffer) throw new DOMException(`${String(v)} could not be cloned.`, 'DataCloneError');
-      const at = seen.get(v);
-      if (at !== undefined) return { r: at };
-      const index = nodes.push(null) - 1;
-      seen.set(v, index);
-      if (v instanceof Uint8Array) nodes[index] = { b: Array.from(v), k: 'Uint8Array' };
-      else if (v instanceof ArrayBuffer) nodes[index] = { b: Array.from(new Uint8Array(v)), k: 'ArrayBuffer' };
-      else if (v instanceof Date) nodes[index] = { d: Number.isNaN(v.getTime()) ? null : v.getTime() };
-      else if (v instanceof RegExp) nodes[index] = { re: [v.source, v.flags, v.lastIndex] };
-      else if (v instanceof Map) nodes[index] = { m: token([...v]) };
-      else if (v instanceof Set) nodes[index] = { s: token([...v]) };
-      else if (Array.isArray(v)) nodes[index] = { a: Array.from({ length: v.length }, (_, i) => (i in v ? token(v[i]) : { h: 1 })) };
-      else nodes[index] = { o: objectKeys(v).map((k) => [k, token(v[k]), 7]) };
-      return { r: index };
-    };
-    const root = token(result);
-    return JSON.stringify({ root, nodes, leases: [], napiLeases: [] });
-  };
-
   // ----- promises -----
   // held: the value as is. data: a fulfilled promise's value, else the promise. awaited: run until settled.
   const thenable = (v) => isRef(v) && typeof v.then === 'function';
@@ -745,7 +713,6 @@
       case 35: return String(v?.message ?? '');
       case 36: return v instanceof Uint8Array ? Buffer.from(v).toString('hex') : '';
       case 37: return 'null';
-      case 60: return encodeCopy(v);
       // `W<name>` well-known, `R<key>` registered, `U<text>` unique, '' for a non-symbol
       case 61: {
         if (typeof v !== 'symbol') return '';
