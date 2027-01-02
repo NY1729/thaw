@@ -1534,6 +1534,33 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(promise, &[(name, actual, value)])
     }
 
+    fn convert_union_members(&mut self, declared: &HirType, value: HirExpr, source: Vec<HirType>) -> Result<HirExpr, String> {
+        let parameter = format!("__thaw_union_member_{}", self.next_binding);
+        self.next_binding += 1;
+        let union = HirType::Union(source.clone());
+        self.scope.insert(parameter.clone(), union.clone());
+        let mut statements = Vec::with_capacity(source.len());
+        for index in 0..source.len() {
+            let member = HirExpr::UnionValue(Box::new(HirExpr::Var(parameter.clone())), index, source.clone());
+            let converted = HirStmt::Return(Some(self.coerce_to_declared(declared, member)?));
+            if index + 1 == source.len() {
+                statements.push(converted);
+            } else {
+                let tag = HirExpr::UnionTag(Box::new(HirExpr::Var(parameter.clone())), source.clone());
+                let test = HirExpr::BinOp(BinOp::EqEqEq, Box::new(tag), Box::new(HirExpr::Lit(HirLit::F64(index as f64))));
+                statements.push(HirStmt::If(test, vec![converted], Vec::new()));
+            }
+        }
+        self.scope.remove(&parameter);
+        let adapter = HirExpr::Lambda(
+            Vec::new(),
+            vec![HirParam { name: parameter, ty: union }],
+            declared.clone(),
+            Box::new(HirExpr::Block(statements)),
+        );
+        Ok(HirExpr::Call(Box::new(adapter), vec![value]))
+    }
+
     fn coerce_to_declared_expanded(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
         // A `node:*` builtin named as a value (`[assert.fail]`) is boxed into a dynamic slot as the real function,
         // the same one `e.on('x', assert.fail)` passes, not as the typed wrapper around it.
@@ -2867,6 +2894,14 @@ impl<'a> FnLowerer<'a> {
                 if elements.contains(&actual));
             if actual != *declared && !direct_member && (nested_wrapper || union_into_wrapper || union_with_nested_wrapper) {
                 return self.coerce_composite_to_declared(declared, value, actual);
+            }
+        }
+        // `c ? new Square() : new Circle()` where the interface is expected: convert whichever member it holds.
+        if let HirType::Object(_) = declared {
+            if let Ok(HirType::Union(source)) = self.infer_expr_type(&value) {
+                if source.iter().all(|member| matches!(member, HirType::Object(_))) {
+                    return self.convert_union_members(declared, value, source);
+                }
             }
         }
         if let HirType::Union(elements) = declared {
