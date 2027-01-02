@@ -766,6 +766,24 @@ function main(): void {
 }
 
 #[test]
+fn a_ternary_of_two_classes_fills_an_interface_slot() {
+    let source = r#"
+        interface Shape { area(): number }
+        class Sq implements Shape { constructor(public s: number) {} area(): number { return this.s * this.s; } }
+        class Ci implements Shape { constructor(public r: number) {} area(): number { return 3 * this.r * this.r; } }
+        function one(i: number): Shape { return i % 2 === 0 ? new Sq(i) : new Ci(i); }
+        function read(s: Shape): number { return s.area(); }
+        function main(): void {
+            const a: Shape[] = [];
+            for (let i = 0; i < 4; i++) a.push(i % 2 === 0 ? new Sq(i) : new Ci(i));
+            const s: Shape = a.length > 0 ? new Ci(2) : new Sq(2);
+            console.log(a.map(x => x.area()).join(","), s.area(), one(3).area(), read(a.length === 0 ? new Ci(1) : new Sq(5)));
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "ternary_interface"), "0,3,4,27 12 27 25\n");
+}
+
+#[test]
 fn a_generic_function_declared_inside_a_function_is_specialized() {
     let source = r#"
         function main(): void {
