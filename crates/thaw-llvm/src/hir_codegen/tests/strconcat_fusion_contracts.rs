@@ -797,3 +797,20 @@ fn a_generic_function_declared_inside_a_function_is_specialized() {
     "#;
     assert_eq!(compile_and_run(source, "nested_generic_function"), "5 b\n3 1 5\n");
 }
+
+#[test]
+fn an_enum_declared_inside_a_function_works() {
+    let source = r#"
+        function pick(n: number): string {
+            enum Color { Red, Green = 5, Blue }
+            const c: Color = n === 0 ? Color.Red : Color.Blue;
+            return Color[c] + ":" + c;
+        }
+        function main(): void {
+            enum Mode { On = "on", Off = "off" }
+            const m: Mode = Mode.Off;
+            console.log(pick(0), pick(1), m, m === Mode.Off);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "local_enum"), "Red:0 Blue:6 off true\n");
+}
