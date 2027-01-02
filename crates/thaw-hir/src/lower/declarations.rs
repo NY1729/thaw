@@ -954,6 +954,13 @@ fn lower_class_methods(
                     }
                 }
             };
+            // A generator whose yields read `this` infers nothing detached: take the bound type.
+            let unbound_ret = if method.function.is_generator && hir_type_contains_dynamic(&unbound_ret)
+            {
+                method_ret.clone()
+            } else {
+                unbound_ret
+            };
             record_fn_loc(&unbound_symbol, method.span);
             functions.push(HirFunction {
                 name: unbound_symbol,

@@ -774,6 +774,19 @@ fn one_character_reads_behave_like_node() {
 }
 
 #[test]
+fn an_unannotated_generator_method_may_read_this() {
+    let source = r#"
+        class B {
+            a = [1, 2];
+            *items() { for (const x of this.a) yield x; }
+            *[Symbol.iterator]() { yield this.a[1]; }
+        }
+        function main(): void { console.log([...new B().items()], [...new B()]); }
+    "#;
+    assert_eq!(compile_and_run(source, "unannotated_generator_method_this"), "[ 1, 2 ] [ 2 ]\n");
+}
+
+#[test]
 fn class_instances_push_into_an_interface_array_like_node() {
     let source = r####"interface Shape { name: string; area(): number }
 class Sq implements Shape { name = "sq"; constructor(public s: number) {} area(): number { return this.s * this.s; } }
