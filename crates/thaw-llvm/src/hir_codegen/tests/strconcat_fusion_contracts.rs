@@ -814,3 +814,18 @@ fn an_enum_declared_inside_a_function_works() {
     "#;
     assert_eq!(compile_and_run(source, "local_enum"), "Red:0 Blue:6 off true\n");
 }
+
+#[test]
+fn optional_chains_walk_recursive_types_like_node() {
+    let source = r#"
+        interface Tree { v: number; left?: Tree }
+        class L { constructor(public v: number, public next: L | null = null) {} }
+        function main(): void {
+            const t: Tree = { v: 1, left: { v: 2, left: { v: 4 } } };
+            console.log(t.left?.left?.v, t.left?.left?.left?.v ?? -1);
+            const l = new L(1, new L(2, new L(3)));
+            console.log(l.next?.next?.v, l.next?.next?.next?.v ?? 0, l.next?.next?.next === null);
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "recursive_optional_chains"), "4 -1\n3 0 true\n");
+}
