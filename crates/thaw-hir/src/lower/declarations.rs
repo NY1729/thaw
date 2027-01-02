@@ -224,10 +224,24 @@ fn lower_class_constructor(
                         HirExpr::OptionalIsNone(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
                         HirExpr::OptionalValue(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
                     ),
-                    HirType::Nullish(payload) => (
-                        HirExpr::NullishIsUndefined(Box::new(HirExpr::Var(raw.name.clone())), payload.as_ref().clone()),
-                        HirExpr::Var(raw.name.clone()),
-                    ),
+                    HirType::Nullish(payload) => {
+                        let held = || Box::new(HirExpr::Var(raw.name.clone()));
+                        // `p: T | null = d`: a provided argument is `T` or `null`, never `undefined`.
+                        let provided = if parameter.ty == HirType::Nullable(payload.clone()) {
+                            HirExpr::Conditional(
+                                Box::new(HirExpr::NullishIsNone(held(), payload.as_ref().clone())),
+                                Box::new(HirExpr::NullableNone(payload.as_ref().clone())),
+                                Box::new(HirExpr::NullableSome(
+                                    Box::new(HirExpr::NullishValue(held(), payload.as_ref().clone())),
+                                    payload.as_ref().clone(),
+                                )),
+                                parameter.ty.clone(),
+                            )
+                        } else {
+                            HirExpr::Var(raw.name.clone())
+                        };
+                        (HirExpr::NullishIsUndefined(held(), payload.as_ref().clone()), provided)
+                    }
                     other => return Err(format!("defaulted constructor parameter needs an undefined-capable ABI type, got {other:?}")),
                 };
                 // a class used as an `any` value takes its parameters as `Json`: decode the provided one to the declared type

@@ -4834,7 +4834,8 @@ impl<'a> FnLowerer<'a> {
             Some(property) => self.read_class_getter(&unwrapped, &payload, &property)?,
             None => None,
         };
-        let (access, field_type) = match payload.as_ref() {
+        // A back-edge type (`next?: Node`) reads as the layout it names.
+        let (access, field_type) = match &payload.expand() {
             _ if getter.is_some() => {
                 let access = getter.expect("checked above");
                 let ty = self.infer_expr_type_inner(&access)?;
@@ -5010,7 +5011,13 @@ impl<'a> FnLowerer<'a> {
                 ))
             }
         };
+        let field_type = field_type.expand();
         let (missing_value, present_value) = match &field_type {
+            // `a?.next` of a `T | null` field is `T | null | undefined`, one wrapper, not two.
+            HirType::Nullable(inner) => (
+                HirExpr::NullishUndefined(inner.as_ref().clone()),
+                self.coerce_to_declared(&HirType::Nullish(inner.clone()), access)?,
+            ),
             HirType::Optional(inner) => (
                 HirExpr::OptionalNone(inner.as_ref().clone()),
                 access,
