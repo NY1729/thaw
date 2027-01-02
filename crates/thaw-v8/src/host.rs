@@ -108,6 +108,10 @@ macro_rules! natives {
 
 pub(crate) use natives;
 
+pub(crate) fn mark_start() {
+    STARTED.with(|_| {});
+}
+
 /// Registers the natives the preludes (preludes.rs) and the bridge call.
 pub(crate) fn install(scope: Scope) {
     STARTED.with(|_| {});
@@ -417,7 +421,7 @@ pub(crate) fn pending() -> bool {
 
 /// V8 has work of its own under way (an async `WebAssembly` compile), which keeps the program alive as in Node.
 fn v8_tasks() -> bool {
-    crate::enter(|scope, _| scope.has_pending_background_tasks())
+    crate::started() && crate::enter(|scope, _| scope.has_pending_background_tasks())
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.

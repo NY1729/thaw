@@ -89,6 +89,18 @@ fn runtime() -> &'static Runtime {
     RUNTIME.with(|cell| *cell.get_or_init(|| Box::leak(Box::new(Runtime::new()))))
 }
 
+/// Whether this thread's runtime exists. Every compiled program that links the engine makes the lifecycle calls
+/// (event loop, next ticks, handle release); until it has run some script they must not build one, which costs
+/// tens of MB and milliseconds.
+fn started() -> bool {
+    RUNTIME.with(|cell| cell.get().is_some())
+}
+
+/// No runtime, and serving the compiled program's own continuations and servers did not need one.
+fn idle_without_runtime() -> bool {
+    !started() && bridge::run_native() == 0 && bridge::poll_servers() == 0 && !started()
+}
+
 /// Runs `work` in this thread's context. Reentrant: compiled code calls back into the engine from inside an engine
 /// call (a callback), and each level gets its own handle scope on the same isolate.
 fn enter<T>(work: impl FnOnce(&mut v8::PinScope, &'static Runtime) -> T) -> T {
@@ -214,6 +226,9 @@ fn call(name: &str, wire: &str) -> Result<String, String> {
 
 /// Runs this thread's pending jobs and timers to the end; the exit status.
 fn run_event_loop() -> i32 {
+    if idle_without_runtime() && (bridge::native_failed() || !bridge::native_work_pending()) {
+        return 0;
+    }
     enter(|scope, _| host::run_loop(scope))
 }
 
@@ -260,6 +275,15 @@ mod tests {
         });
         let out = super::call("outer", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
         assert!(out.starts_with(r#"{"root":{"v":9900}"#), "{out}");
+    }
+
+    #[test]
+    fn lifecycle_calls_do_not_build_a_runtime() {
+        crate::abi::thaw_tjs_drain_next_ticks();
+        assert_eq!(crate::abi::thaw_tjs_terminal_work_pending(), 0);
+        assert_eq!(super::run_event_loop(), 0);
+        assert_eq!(crate::abi::thaw_tjs_release_all_handles(), 0);
+        assert!(!super::started());
     }
 
     #[test]
