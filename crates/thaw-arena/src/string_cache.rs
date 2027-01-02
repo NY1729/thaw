@@ -43,11 +43,11 @@ thread_local! {
     static TABLE: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
     /// `TABLE`'s pointers again: nearly every string is short and in no slot, and finding that out here costs one
     /// load instead of borrowing the table.
-    static KEYS: [Cell<usize>; SLOTS] = const { [const { Cell::new(0) }; SLOTS] };
+    static KEYS: [Cell<(usize, usize)>; SLOTS] = const { [const { Cell::new((0, 0)) }; SLOTS] };
 }
 
 fn key_at(at: usize) -> usize {
-    KEYS.with(|keys| keys[at].get())
+    KEYS.with(|keys| keys[at].get().0)
 }
 
 /// What the cache knows about a string.
@@ -90,7 +90,7 @@ fn prune(tracing: bool) {
         for (at, slot) in table.borrow_mut().iter_mut().enumerate() {
             if !tracing || slot.pointer == 0 || crate::was_reclaimed(slot.pointer) {
                 *slot = Slot::default();
-                KEYS.with(|keys| keys[at].set(0));
+                KEYS.with(|keys| keys[at].set((0, 0)));
             }
         }
     });
@@ -119,7 +119,7 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
             // a short string is cheap to scan: do not let a stream of them (the pieces of a `slice` loop) evict the
             // long strings the cache is for; an older entry for this very address would be stale, drop it
             *slot = Slot::default();
-            KEYS.with(|keys| keys[at].set(0));
+            KEYS.with(|keys| keys[at].set((0, 0)));
             return;
         }
         *slot = Slot {
@@ -129,7 +129,7 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
             utf16: None,
             bytes: None,
         };
-        KEYS.with(|keys| keys[at].set(pointer as usize));
+        KEYS.with(|keys| keys[at].set((pointer as usize, 0)));
     });
 }
 
@@ -184,28 +184,38 @@ pub unsafe fn shared_bytes(pointer: *const c_char) -> Option<Rc<[u8]>> {
 /// `pointer` must be null or a valid NUL-terminated string, or a registered string of its registered length.
 pub unsafe fn lookup(pointer: *const c_char) -> Option<Cached> {
     let at = index(pointer as usize);
-    if pointer.is_null() || key_at(at) != pointer as usize {
+    // the second word of a key is `length + 1` once the string is known to be ASCII: the common case, answered
+    // without borrowing the table
+    let (key, ascii_length) = KEYS.with(|keys| keys[at].get());
+    if pointer.is_null() || key != pointer as usize {
         return None;
     }
-    let hit = TABLE.with(|table| {
-        let mut table = table.borrow_mut();
-        let slot = table.get_mut(at)?;
-        if slot.pointer != pointer as usize {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), slot.length) };
-        let ascii = *slot.ascii.get_or_insert_with(|| bytes.is_ascii());
-        if ascii {
-            return Some(Cached::Ascii(slot.length));
-        }
-        if slot.length < MIN_UTF16_BYTES {
-            return None;
-        }
-        let units = slot
-            .utf16
-            .get_or_insert_with(|| crate::wtf8_decode_utf16(bytes).into());
-        Some(Cached::Utf16(units.clone()))
-    });
+    let slow = || {
+        TABLE.with(|table| {
+            let mut table = table.borrow_mut();
+            let slot = table.get_mut(at)?;
+            if slot.pointer != pointer as usize {
+                return None;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), slot.length) };
+            let ascii = *slot.ascii.get_or_insert_with(|| bytes.is_ascii());
+            if ascii {
+                KEYS.with(|keys| keys[at].set((slot.pointer, slot.length + 1)));
+                return Some(Cached::Ascii(slot.length));
+            }
+            if slot.length < MIN_UTF16_BYTES {
+                return None;
+            }
+            let units = slot
+                .utf16
+                .get_or_insert_with(|| crate::wtf8_decode_utf16(bytes).into());
+            Some(Cached::Utf16(units.clone()))
+        })
+    };
+    let hit = match ascii_length {
+        0 => slow(),
+        length => Some(Cached::Ascii(length - 1)),
+    };
     if let (true, Some(hit)) = (oracle_on(), &hit) {
         let bytes = unsafe { crate::NativeStr::from_ptr(pointer) }.to_bytes();
         match hit {
