@@ -3429,7 +3429,17 @@ impl<'ctx> HirCompiler<'ctx> {
             "thaw_json_own_number",
             "thaw_json_element_number",
             "thaw_json_field_length",
+            // strings are immutable (an in-place append is a call that writes, so reads do not move across it)
+            "thaw_string_length",
+            "thaw_string_char_code_at",
         ] {
+            for kind in ["nounwind", "willreturn"] {
+                let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(kind);
+                self.module.get_function(name).unwrap().add_attribute(
+                    inkwell::attributes::AttributeLoc::Function,
+                    self.context.create_enum_attribute(kind, 0),
+                );
+            }
             self.module.get_function(name).unwrap().add_attribute(
                 inkwell::attributes::AttributeLoc::Function,
                 self.context.create_enum_attribute(memory, READ_ONLY),
