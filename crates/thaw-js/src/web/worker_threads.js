@@ -252,6 +252,8 @@
         resolveExit,
         online: false,
         cpuPending: new Map(),
+        // 'message', 'exit' and the rest keep the AsyncLocalStorage store of this construction
+        asyncScope: __thaw_async_hooks_exports.AsyncLocalStorage.snapshot(),
       };
       states.set(this, state);
       byHandle.set(handle, this);
@@ -439,63 +441,65 @@
       const worker = byHandle.get(event.handle);
       if (worker === undefined) continue;
       const state = states.get(worker);
-      if (event.type === 'online') {
-        state.online = true;
-        worker.emit('online');
-      } else if (event.type === 'cpu' || event.type === 'heap' || event.type === 'profile') {
-        const request = state.cpuPending.get(event.ack);
-        if (request !== undefined) {
-          state.cpuPending.delete(event.ack);
-          request.resolve(event.type === 'cpu' ? { user: event.user, system: event.system } : event.type === 'profile' ? { status: event.status, value: event.value } : event.usage);
+      state.asyncScope(() => {
+        if (event.type === 'online') {
+          state.online = true;
+          worker.emit('online');
+        } else if (event.type === 'cpu' || event.type === 'heap' || event.type === 'profile') {
+          const request = state.cpuPending.get(event.ack);
+          if (request !== undefined) {
+            state.cpuPending.delete(event.ack);
+            request.resolve(event.type === 'cpu' ? { user: event.user, system: event.system } : event.type === 'profile' ? { status: event.status, value: event.value } : event.usage);
+          }
+        } else if (event.type === 'chunk') {
+          const request = state.cpuPending.get(event.ack);
+          if (request !== undefined) {
+            if (event.done) state.cpuPending.delete(event.ack);
+            request.chunk(event.value, event.done);
+          }
+        } else if (event.type === 'message') {
+          let value;
+          try {
+            value = decode(event.value);
+          } catch (error) {
+            worker.emit('messageerror', error);
+            return;
+          }
+          worker.emit('message', value);
+        } else if (event.type === 'error') {
+          worker.emit('error', decode(event.value));
+        } else if (event.type === 'thread') {
+          deliverThreadMessage(event.ack, state.threadId, event.value, (ack, status, wire) => __thaw_thread_reply(state.threadId, ack, status, wire));
+        } else if (event.type === 'threadAck') {
+          settleSend(event.ack, event.status, event.value);
+        } else if (event.type === 'stdout' || event.type === 'stderr') {
+          // stdio: captured output goes to worker.stdout / worker.stderr; the rest is written to this process's own
+          // stdout / stderr (its write, so a parent that overrode it sees the Buffers)
+          const bytes = hexToBytes(event.value);
+          if (event.type === 'stdout' ? state.captureOut : state.captureErr) {
+            const stream = event.type === 'stdout' ? worker.stdout : worker.stderr;
+            stream.__thawPush(bytes);
+            stream.__thawFlush();
+          } else {
+            (event.type === 'stdout' ? process.stdout : process.stderr).write(Buffer.from(bytes));
+          }
+        } else if (event.type === 'exit') {
+          state.exited = true;
+          state.exitCode = event.code;
+          // Node: resourceLimits reads as an empty object after exit
+          state.resourceLimits = {};
+          byHandle.delete(event.handle);
+          for (const request of state.cpuPending.values()) request.reject(threadError('ERR_WORKER_NOT_RUNNING', 'Worker instance not running'));
+          state.cpuPending.clear();
+          // stdio ends before 'exit', as in Node (the events share one channel, so the data came first)
+          for (const stream of [worker.stdout, worker.stderr]) {
+            stream.__thawEnd();
+            stream.__thawFlush();
+          }
+          worker.emit('exit', event.code);
+          state.resolveExit(event.code);
         }
-      } else if (event.type === 'chunk') {
-        const request = state.cpuPending.get(event.ack);
-        if (request !== undefined) {
-          if (event.done) state.cpuPending.delete(event.ack);
-          request.chunk(event.value, event.done);
-        }
-      } else if (event.type === 'message') {
-        let value;
-        try {
-          value = decode(event.value);
-        } catch (error) {
-          worker.emit('messageerror', error);
-          continue;
-        }
-        worker.emit('message', value);
-      } else if (event.type === 'error') {
-        worker.emit('error', decode(event.value));
-      } else if (event.type === 'thread') {
-        deliverThreadMessage(event.ack, state.threadId, event.value, (ack, status, wire) => __thaw_thread_reply(state.threadId, ack, status, wire));
-      } else if (event.type === 'threadAck') {
-        settleSend(event.ack, event.status, event.value);
-      } else if (event.type === 'stdout' || event.type === 'stderr') {
-        // stdio: captured output goes to worker.stdout / worker.stderr; the rest is written to this process's own
-        // stdout / stderr (its write, so a parent that overrode it sees the Buffers)
-        const bytes = hexToBytes(event.value);
-        if (event.type === 'stdout' ? state.captureOut : state.captureErr) {
-          const stream = event.type === 'stdout' ? worker.stdout : worker.stderr;
-          stream.__thawPush(bytes);
-          stream.__thawFlush();
-        } else {
-          (event.type === 'stdout' ? process.stdout : process.stderr).write(Buffer.from(bytes));
-        }
-      } else if (event.type === 'exit') {
-        state.exited = true;
-        state.exitCode = event.code;
-        // Node: resourceLimits reads as an empty object after exit
-        state.resourceLimits = {};
-        byHandle.delete(event.handle);
-        for (const request of state.cpuPending.values()) request.reject(threadError('ERR_WORKER_NOT_RUNNING', 'Worker instance not running'));
-        state.cpuPending.clear();
-        // stdio ends before 'exit', as in Node (the events share one channel, so the data came first)
-        for (const stream of [worker.stdout, worker.stderr]) {
-          stream.__thawEnd();
-          stream.__thawFlush();
-        }
-        worker.emit('exit', event.code);
-        state.resolveExit(event.code);
-      }
+      });
     }
   };
 
