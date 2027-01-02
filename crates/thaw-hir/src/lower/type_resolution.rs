@@ -1396,6 +1396,14 @@ fn type_satisfies_constraint(actual: &HirType, constraint: &HirType) -> bool {
             };
             actual_field.is_some_and(|actual| type_satisfies_constraint(actual, ty))
         }),
+        // `E extends Record<string, V>`: an object or record whose every value is a `V`.
+        HirType::Dictionary(value) => match actual {
+            HirType::Object(fields) => {
+                fields.iter().all(|(_, ty)| type_satisfies_constraint(ty, value))
+            }
+            HirType::Dictionary(actual) => type_satisfies_constraint(actual, value),
+            _ => false,
+        },
         _ => false,
     }
 }
